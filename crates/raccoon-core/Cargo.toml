@@ -1,0 +1,34 @@
+[package]
+name = "raccoon-core"
+description = "Scanning, rules, policy and safe deletion engine for raccoon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+globset.workspace = true
+hex.workspace = true
+humantime.workspace = true
+libc.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+trash.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

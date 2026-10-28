@@ -1,0 +1,68 @@
+//! `raccoon`: find and clean reclaimable disk space, safely.
+
+mod args;
+mod commands;
+mod output;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use clap::error::ErrorKind;
+use raccoon_core::session::SessionError;
+use raccoon_core::util::sanitize_display;
+
+/// Process exit codes; documented in `--help`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Ok = 0,
+    Error = 1,
+    Usage = 2,
+    /// Some items were not removed: they need approval, changed, or failed.
+    Partial = 3,
+    /// Refused: by policy, or because the caller is not a human.
+    Refused = 4,
+}
+
+impl From<Exit> for ExitCode {
+    fn from(e: Exit) -> Self {
+        Self::from(e as u8)
+    }
+}
+
+fn main() -> ExitCode {
+    let json = std::env::args_os().any(|a| a == "--json");
+    let cli = match args::Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e)
+            if json && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) =>
+        {
+            let message = e.render().to_string();
+            let first = message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("error: ");
+            let _ = output::error("usage", first);
+            return Exit::Usage.into();
+        }
+        Err(e) => e.exit(),
+    };
+    match commands::run(cli) {
+        Ok(exit) => exit.into(),
+        Err(err) => {
+            let (code, exit) = match err.downcast_ref::<SessionError>() {
+                Some(SessionError::NotHuman(_)) => ("not_human", Exit::Refused),
+                Some(SessionError::UnknownPending(_)) => ("not_found", Exit::Error),
+                _ => ("error", Exit::Error),
+            };
+            let message = format!("{err:#}");
+            if json {
+                // Keep stdout parseable for agents even on failure.
+                let _ = output::error(code, &message);
+            } else {
+                eprintln!("raccoon: {}", sanitize_display(&message));
+            }
+            exit.into()
+        }
+    }
+}

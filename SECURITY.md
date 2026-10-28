@@ -1,0 +1,62 @@
+# Security model
+
+raccoon deletes files, so its main job is to not delete the wrong ones. This file covers what it defends against and what it doesn't.
+
+## Guarantees
+
+These are enforced by the binary, not by documentation or prompts. Each has tests.
+
+1. **Hard protections** that no config, remembered answer, AI suggestion or agent can override:
+   - the home directory and its ancestors;
+   - system locations;
+   - credentials: `~/.ssh`, `~/.gnupg`, keychains, cloud CLI configs;
+   - iCloud and cloud-storage folders;
+   - mail and messages;
+   - media libraries;
+   - raccoon's own state;
+   - symlinks, and paths that go through a symlink;
+   - build directories that contain git-tracked files or a nested git repository;
+   - anything that contains a mount point.
+
+   Items whose contents could not be fully inspected (unreadable, or iCloud cloud-only) always need a human.
+
+   In Documents, Desktop, Downloads and the media folders, only rule-matched build artifacts can ever be removed.
+2. **Agents get less authority than a human.** A caller without an interactive terminal is an agent. So is anything using `--as-agent` or a plan piped on stdin. An agent can remove only items whose policy action is `auto`. Approving or rejecting queued items and recording remembered answers need a human. The check is in the core library (`Session`), so every frontend inherits it.
+3. **Plans are re-validated.** Before removing anything, each item is checked again:
+   - its path must still match its rule and pass the protections;
+   - its directory identity (device, inode, mtime) must match what the scan recorded;
+   - it is measured again for age, nested repositories and mount points;
+   - it is decided again under the current policy.
+
+   Risk and removal mode come from the rule, never from the plan file. A plan can only make removal safer (trash instead of delete).
+4. **Reversible by default.** Only regenerable items are deleted permanently by default; everything else goes to the trash and is journaled.
+5. **No telemetry.** Scanning never reads file contents. raccoon makes no network calls; the AI backends you configure later are the only exception.
+6. **Untrusted repositories.** git runs without a shell, under a timeout, with `core.fsmonitor` disabled and `LC_ALL=C`. If git cannot answer, the item is asked about instead of being cleaned.
+
+## Accepted residual risks
+
+The owner accepted these on 2026-10-28 (gates G-M1-R1 and G-M1-ACC).
+
+- **Shell-capable agents.** An agent with arbitrary shell or PTY access can pretend to be a human at the prompts. It can also edit `~/.config/raccoon/config.toml` or `decisions.toml`, or point `RACCOON_HOME` at a config it controls. The terminal check and the typed confirmation are defense in depth, not a boundary. For agents, use the MCP server (milestone M4), which runs every call with agent authority.
+- **Parent-directory swap race.** Swapping a *parent* directory for a symlink in the moment between the final check and `remove_dir_all` is not fully closed. Removal relative to file descriptors is planned.
+- **Final-check race**. A mount point or `.git` created inside an item between the final check and the removal is not caught. This is the same class of race as the parent swap.
+- **Restore race**. Restore checks that the original path is free, then renames. A file created in between can be replaced.
+- **Unicode normalization**. Path override globs compare bytes. On macOS, an NFC glob may not match an NFD path. Hard protections are not affected, because they compare canonical paths returned by the filesystem.
+- **Broken gitfiles**. A parent repository with a broken `.git` file is treated as "not a repository", so its artifacts count as untracked.
+- **Plan hashes detect edits, not authorship.** A plan's hash shows whether it changed. It does not prove who made it. This is acceptable because everything is re-validated at apply time (guarantee 3).
+- **Config rules are trusted.** Rules in your own config are trusted, within the protections above.
+- **Linux** is not yet verified in CI.
+- **Journal paths on restore (SEC-11b).** A hand-edited journal entry containing `..` can make `restore` move a file within the home directory; nothing is deleted. Scheduled to be fixed at the start of M2: canonicalize the path, require a trash location, and make restore human-only.
+
+## `RACCOON_HOME`
+
+Setting `RACCOON_HOME` isolates raccoon from your real home:
+
+- config and state are read from that directory;
+- trashed items go to a private trash under its state directory, not the system trash.
+
+raccoon refuses to run as root, and when the home directory is `/`, a system location, or a directory that holds every user's home (`/Users`, `/home`).
+
+## Reporting
+
+Please report vulnerabilities privately to the maintainer. Do not open public issues for them.

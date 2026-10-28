@@ -1,0 +1,33 @@
+//! Core engine for raccoon: finds reclaimable disk space, decides what may be
+//! removed under the user's policy, and removes it safely.
+//!
+//! The crate has no UI and no async runtime. Frontends (CLI, TUI, MCP, web)
+//! drive it through [`scan`], [`plan`] and [`exec`].
+
+#[cfg(not(unix))]
+compile_error!("raccoon currently supports Unix-like systems (macOS and Linux) only");
+
+pub mod config;
+pub mod env;
+pub mod exec;
+pub mod explore;
+pub mod git;
+pub mod journal;
+pub mod pending;
+pub mod plan;
+pub mod policy;
+pub mod process;
+pub mod protect;
+pub mod remove;
+pub mod restore;
+pub mod rules;
+pub mod scan;
+pub mod session;
+pub mod size;
+pub mod util;
+
+pub use config::Config;
+pub use env::Env;
+pub use rules::{Category, Risk, Rule};
+pub use scan::{Item, ScanOptions, ScanReport};
+pub use session::Session;

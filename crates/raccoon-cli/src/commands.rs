@@ -1,0 +1,892 @@
+//! Subcommand implementations. Logic lives in `raccoon_core::Session`; this
+//! module parses, asks for confirmation and renders.
+
+use std::collections::HashSet;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{Context, bail};
+use clap::CommandFactory;
+use raccoon_core::config::{Action, Config, Profile, Remembered, RemoveMode};
+use raccoon_core::exec::{Actor, ApplyReport};
+use raccoon_core::journal::{Outcome, OutcomeKind, operations};
+use raccoon_core::plan::{Plan, Selection};
+use raccoon_core::policy::Decided;
+use raccoon_core::restore::{RestoreError, RestoreOutcome};
+use raccoon_core::rules::Matcher;
+use raccoon_core::scan::{self, ScanOptions, ScanReport};
+use raccoon_core::session::{SessionError, Totals};
+use raccoon_core::size::Progress;
+use raccoon_core::util::{human_bytes, now, sanitize_display, write_private_atomic};
+use raccoon_core::{Env, Session, explore};
+use serde::Serialize;
+
+use crate::Exit;
+use crate::args::{
+    ApplyArgs, Cli, Command, PendingAction, PendingSelect, PlanArgs, PolicyAction, RememberArg,
+    ScanArgs, SelectMode,
+};
+use crate::output::{self, Table, name};
+
+struct Ctx {
+    session: Session,
+    json: bool,
+}
+
+impl Ctx {
+    fn show(&self, path: &Path) -> String {
+        sanitize_display(&self.session.env.display(path))
+    }
+
+    fn env(&self) -> &Env {
+        &self.session.env
+    }
+
+    /// Resolves a user-supplied path (`~` allowed) to a canonical one.
+    fn resolve(&self, raw: &Path) -> anyhow::Result<PathBuf> {
+        self.env()
+            .expand(&raw.to_string_lossy())
+            .canonicalize()
+            .with_context(|| format!("{}", raw.display()))
+    }
+}
+
+/// The caller is a human only with an interactive terminal on stdin.
+fn terminal_actor(client: &str) -> Actor {
+    if io::stdin().is_terminal() {
+        Actor::Human
+    } else {
+        Actor::agent(client)
+    }
+}
+
+pub fn run(cli: Cli) -> anyhow::Result<Exit> {
+    if let Command::Completions { shell } = cli.command {
+        clap_complete::generate(shell, &mut Cli::command(), "raccoon", &mut io::stdout());
+        return Ok(Exit::Ok);
+    }
+    let session = Session::load(Env::from_process()?)?;
+    let mut ctx = Ctx {
+        session,
+        json: cli.json,
+    };
+    match cli.command {
+        Command::Scan(args) => scan_cmd(&ctx, &args),
+        Command::Explore { path, limit } => explore_cmd(&ctx, path.as_deref(), limit),
+        Command::Plan(args) => plan_cmd(&ctx, &args),
+        Command::Apply(args) => apply_cmd(&ctx, &args),
+        Command::Pending { action } => match action.unwrap_or(PendingAction::List) {
+            PendingAction::List => pending_list(&ctx),
+            PendingAction::Approve(sel) => pending_approve(&mut ctx, &sel),
+            PendingAction::Reject(sel) => pending_reject(&mut ctx, &sel),
+        },
+        Command::History { limit } => history_cmd(&ctx, limit),
+        Command::Restore { op_id } => restore_cmd(&ctx, op_id.as_deref()),
+        Command::Policy { action } => policy_cmd(&mut ctx, action),
+        Command::Rules => rules_cmd(&ctx),
+        Command::Completions { .. } => unreachable!("handled above"),
+    }
+}
+
+/// Asks for a typed `yes` on the terminal.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question} Type 'yes' to continue: ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("yes"))
+}
+
+fn mode_label(mode: RemoveMode) -> &'static str {
+    match mode {
+        RemoveMode::Delete => "delete permanently",
+        RemoveMode::Trash => "move to Trash",
+    }
+}
+
+// ---------------------------------------------------------------- scan ----
+
+fn run_scan(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<ScanReport> {
+    let roots = args
+        .roots
+        .iter()
+        .map(|r| ctx.resolve(r).context("scan root"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let rules =
+        (!args.rules.is_empty()).then(|| args.rules.iter().cloned().collect::<HashSet<_>>());
+    if let Some(ids) = &rules
+        && let Some(id) = ids.iter().find(|id| ctx.session.catalog.get(id).is_none())
+    {
+        bail!("unknown rule {id:?}; see `raccoon rules`");
+    }
+    if !ctx.json && io::stderr().is_terminal() {
+        eprintln!("Scanning…");
+    }
+    let report = ctx.session.scan(&ScanOptions {
+        roots,
+        min_bytes: args.min_size,
+        rules,
+        ..ScanOptions::default()
+    });
+    if !ctx.json {
+        print_warnings(ctx, &report);
+    }
+    Ok(report)
+}
+
+fn print_warnings(ctx: &Ctx, report: &ScanReport) {
+    const SHOWN: usize = 5;
+    for w in report.warnings.iter().take(SHOWN) {
+        eprintln!(
+            "warning: {}: {}",
+            ctx.show(&w.path),
+            sanitize_display(&w.message)
+        );
+    }
+    if report.warnings.len() > SHOWN {
+        eprintln!(
+            "warning: {} more locations could not be fully scanned (see --json)",
+            report.warnings.len() - SHOWN
+        );
+    }
+}
+
+fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
+    let report = run_scan(ctx, args)?;
+    let policy = ctx.session.policy()?;
+    let items = policy.decide_all(&report.items, now());
+    let totals = Totals::of(&items);
+
+    if ctx.json {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            roots: &'a [PathBuf],
+            items: &'a [Decided<'a>],
+            warnings: &'a [scan::ScanWarning],
+            totals: &'a Totals,
+            elapsed_ms: u64,
+        }
+        output::json(
+            "scan",
+            &Out {
+                roots: &report.roots,
+                items: &items,
+                warnings: &report.warnings,
+                totals: &totals,
+                elapsed_ms: report.elapsed_ms,
+            },
+        )?;
+        return Ok(Exit::Ok);
+    }
+
+    if items.is_empty() {
+        println!("Nothing to clean.");
+        return Ok(Exit::Ok);
+    }
+    let mut table = Table::new(&["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"]).right_align(&[1]);
+    for d in &items {
+        table.row([
+            d.item.id.clone(),
+            human_bytes(d.item.bytes),
+            name(&d.item.risk),
+            name(&d.action),
+            d.item.rule_id.clone(),
+            ctx.show(&d.item.path),
+        ]);
+    }
+    table.print();
+    println!();
+    print_totals(&totals);
+    println!(
+        "Scanned in {:.1}s. Sizes are estimates; clones and hard links may free less.",
+        Duration::from_millis(report.elapsed_ms).as_secs_f64()
+    );
+    println!(
+        "auto = removed without asking, ask = needs a human, never = kept. `raccoon policy explain PATH` shows why."
+    );
+    println!(
+        "Next: `raccoon plan` (auto items) or `raccoon plan --select all`, then `raccoon apply PLAN`."
+    );
+    Ok(Exit::Ok)
+}
+
+fn print_totals(totals: &Totals) {
+    let parts: Vec<String> = totals
+        .by_action
+        .iter()
+        .map(|(action, c)| {
+            format!(
+                "{}: {} in {} items",
+                name(action),
+                human_bytes(c.bytes),
+                c.count
+            )
+        })
+        .collect();
+    println!("Total {} ({})", human_bytes(totals.bytes), parts.join(", "));
+}
+
+// ------------------------------------------------------------- explore ----
+
+fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize) -> anyhow::Result<Exit> {
+    let dir = match path {
+        Some(p) => ctx.resolve(p).context("explore")?,
+        None => ctx.env().home.clone(),
+    };
+    let mut entries = explore::children(&dir, &Progress::default(), &AtomicBool::new(false))
+        .with_context(|| format!("cannot read {}", dir.display()))?;
+    let total: u64 = entries.iter().map(|e| e.bytes).sum();
+    let total_entries = entries.len();
+    entries.truncate(limit);
+    if ctx.json {
+        output::json(
+            "explore",
+            &serde_json::json!({
+                "path": dir,
+                "total_bytes": total,
+                "total_entries": total_entries,
+                "entries": entries,
+            }),
+        )?;
+        return Ok(Exit::Ok);
+    }
+    let mut table = Table::new(&["SIZE", "FILES", "PATH"]).right_align(&[0, 1]);
+    for e in &entries {
+        let suffix = if e.is_dir { "/" } else { "" };
+        table.row([
+            human_bytes(e.bytes),
+            e.files.to_string(),
+            format!("{}{suffix}", ctx.show(&e.path)),
+        ]);
+    }
+    table.print();
+    println!(
+        "\n{} in {} ({total_entries} entries)",
+        human_bytes(total),
+        ctx.show(&dir)
+    );
+    Ok(Exit::Ok)
+}
+
+// ---------------------------------------------------------------- plan ----
+
+fn plan_cmd(ctx: &Ctx, args: &PlanArgs) -> anyhow::Result<Exit> {
+    let report = run_scan(ctx, &args.scan)?;
+    let policy = ctx.session.policy()?;
+    let at = now();
+    let selection = if args.ids.is_empty() {
+        match args.select {
+            SelectMode::Auto => Selection::Auto,
+            SelectMode::All => Selection::All,
+        }
+    } else {
+        Selection::Ids(args.ids.clone())
+    };
+    let env = ctx.env();
+    let plan = Plan::build(
+        env,
+        &ctx.session.config,
+        &policy,
+        &report.items,
+        &selection,
+        at,
+    )?;
+    let totals = Totals::of(&policy.decide_all(&report.items, at));
+    let path = match &args.output {
+        Some(out) => {
+            let text = serde_json::to_vec_pretty(&plan)?;
+            write_private_atomic(out, &text)
+                .with_context(|| format!("cannot write {}", out.display()))?;
+            out.clone()
+        }
+        None => plan.save(env)?,
+    };
+
+    if ctx.json {
+        output::json(
+            "plan",
+            &serde_json::json!({ "plan_path": path, "plan": plan, "scan_totals": totals }),
+        )?;
+        return Ok(Exit::Ok);
+    }
+    if plan.items.is_empty() {
+        let count = |a: Action| totals.by_action.get(&a).map_or(0, |c| c.count);
+        println!(
+            "The plan is empty. Scan found {} auto, {} ask and {} never items.",
+            count(Action::Auto),
+            count(Action::Ask),
+            count(Action::Never)
+        );
+        if args.select == SelectMode::Auto && count(Action::Ask) > 0 {
+            println!(
+                "Use `raccoon plan --select all` to include items that need a human's approval."
+            );
+        }
+        return Ok(Exit::Ok);
+    }
+    let mut table = Table::new(&["SIZE", "ACTION", "REMOVAL", "PATH"]).right_align(&[0]);
+    for p in &plan.items {
+        table.row([
+            human_bytes(p.item.bytes),
+            name(&p.action),
+            mode_label(p.mode).to_owned(),
+            ctx.show(&p.item.path),
+        ]);
+    }
+    table.print();
+    println!(
+        "\nPlan {}: {} items, {}.\nApply with: raccoon apply {}",
+        plan.id,
+        plan.items.len(),
+        human_bytes(plan.total_bytes),
+        path.display()
+    );
+    Ok(Exit::Ok)
+}
+
+// --------------------------------------------------------------- apply ----
+
+fn read_plan(ctx: &Ctx, source: &Path) -> anyhow::Result<Plan> {
+    if source == Path::new("-") {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .context("cannot read plan from stdin")?;
+        Ok(Plan::from_json(ctx.env(), &text)?)
+    } else {
+        Ok(Plan::load(ctx.env(), source)?)
+    }
+}
+
+fn items(n: usize) -> String {
+    if n == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// Shows what a human is about to approve, grouped by how it is removed,
+/// with the policy's reason for each item.
+fn describe_plan(ctx: &Ctx, plan: &Plan) -> anyhow::Result<()> {
+    let policy = ctx.session.policy()?;
+    let at = now();
+    for mode in [RemoveMode::Delete, RemoveMode::Trash] {
+        let planned: Vec<_> = plan.items.iter().filter(|p| p.mode == mode).collect();
+        if planned.is_empty() {
+            continue;
+        }
+        let bytes: u64 = planned.iter().map(|p| p.item.bytes).sum();
+        let heading = match mode {
+            RemoveMode::Delete => "Deleted permanently (cannot be restored)",
+            RemoveMode::Trash => "Moved to Trash (restore with `raccoon restore`)",
+        };
+        eprintln!(
+            "{heading}: {}, {}",
+            items(planned.len()),
+            human_bytes(bytes)
+        );
+        for p in planned {
+            let reason = policy.decide(&p.item, at).reason().to_owned();
+            eprintln!(
+                "  {:>10}  {:<14}  {}  ({})",
+                human_bytes(p.item.bytes),
+                name(&p.item.risk),
+                ctx.show(&p.item.path),
+                sanitize_display(&reason)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_cmd(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<Exit> {
+    let interactive = io::stdin().is_terminal() && args.plan != Path::new("-");
+    let actor = if args.as_agent || !interactive {
+        Actor::agent(&args.client)
+    } else {
+        Actor::Human
+    };
+    let plan = read_plan(ctx, &args.plan)?;
+    if plan.items.is_empty() {
+        if ctx.json {
+            output::json(
+                "apply",
+                &serde_json::json!({ "plan_id": plan.id, "results": [] }),
+            )?;
+        } else {
+            println!("The plan is empty; nothing to do.");
+        }
+        return Ok(Exit::Ok);
+    }
+
+    if actor.is_human() && !args.dry_run && !args.yes {
+        eprintln!("Plan {}:", plan.id);
+        describe_plan(ctx, &plan)?;
+        if !confirm(&format!("Remove {}?", items(plan.items.len())))? {
+            eprintln!("Cancelled; nothing was removed.");
+            return Ok(Exit::Ok);
+        }
+    } else if args.yes && !actor.is_human() && !ctx.json {
+        eprintln!("note: --yes is ignored without an interactive terminal; acting as an agent.");
+    }
+
+    let report = ctx.session.apply(&plan, &actor, args.dry_run, now())?;
+    print_apply(ctx, &report)?;
+    Ok(apply_exit(&report))
+}
+
+fn apply_exit(report: &ApplyReport) -> Exit {
+    let total = report.results.len();
+    let done = report
+        .results
+        .iter()
+        .filter(|r| r.outcome.removed() || r.outcome.kind() == OutcomeKind::DryRun)
+        .count();
+    if total > 0 && report.count(OutcomeKind::Refused) == total {
+        Exit::Refused
+    } else if done < total {
+        Exit::Partial
+    } else {
+        Exit::Ok
+    }
+}
+
+fn approval_command(ids: &[String]) -> String {
+    format!("raccoon pending approve {}", ids.join(" "))
+}
+
+fn print_apply(ctx: &Ctx, report: &ApplyReport) -> anyhow::Result<()> {
+    let queued = report.ids(OutcomeKind::NeedsApproval);
+    if ctx.json {
+        #[derive(Serialize)]
+        struct Next {
+            needs_approval: Vec<String>,
+            human_command: String,
+            note: &'static str,
+        }
+        #[derive(Serialize)]
+        struct Out<'a> {
+            #[serde(flatten)]
+            report: &'a ApplyReport,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            next: Option<Next>,
+        }
+        let next = (!queued.is_empty() && !report.dry_run).then(|| Next {
+            human_command: approval_command(&queued),
+            needs_approval: queued,
+            note: "these items need a human; ask the user to run human_command in a terminal",
+        });
+        output::json("apply", &Out { report, next })?;
+        return Ok(());
+    }
+
+    let mut table = Table::new(&["RESULT", "SIZE", "PATH", "DETAIL"]).right_align(&[1]);
+    for r in &report.results {
+        let (label, detail) = match &r.outcome {
+            Outcome::Refused { reason } => ("refused".to_owned(), reason.clone()),
+            Outcome::ChangedSincePlan { detail } => ("changed".to_owned(), detail.clone()),
+            Outcome::Failed { error } => ("failed".to_owned(), error.clone()),
+            Outcome::Trashed { .. } => (
+                "trashed".to_owned(),
+                "restore with `raccoon restore`".to_owned(),
+            ),
+            Outcome::DryRun { mode } => (format!("would {}", mode_label(*mode)), String::new()),
+            Outcome::NeedsApproval { reason } if report.dry_run => {
+                ("would need approval".to_owned(), reason.clone())
+            }
+            Outcome::NeedsApproval { reason } => ("needs approval".to_owned(), reason.clone()),
+            other => (other.kind().as_str().to_owned(), String::new()),
+        };
+        table.row([label, human_bytes(r.bytes), ctx.show(&r.path), detail]);
+    }
+    table.print();
+    if report.dry_run {
+        let would: u64 = report
+            .results
+            .iter()
+            .filter(|r| r.outcome.kind() == OutcomeKind::DryRun)
+            .map(|r| r.bytes)
+            .sum();
+        println!(
+            "\nDry run: would free {}. Nothing was changed.",
+            human_bytes(would)
+        );
+        return Ok(());
+    }
+    let op = report.op_id.as_deref().unwrap_or_default();
+    println!(
+        "\nFreed {} (operation {op}).",
+        human_bytes(report.freed_bytes)
+    );
+    if !queued.is_empty() {
+        if report.actor.is_human() {
+            println!("{} item(s) were queued for approval.", queued.len());
+        } else {
+            println!(
+                "{} item(s) need a human's approval. Ask the user to run in a terminal:\n  {}",
+                queued.len(),
+                approval_command(&queued)
+            );
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- pending ----
+
+fn pending_list(ctx: &Ctx) -> anyhow::Result<Exit> {
+    let queue = ctx.session.pending().load()?;
+    if ctx.json {
+        output::json("pending", &queue)?;
+        return Ok(Exit::Ok);
+    }
+    if queue.entries.is_empty() {
+        println!("No items are waiting for approval.");
+        return Ok(Exit::Ok);
+    }
+    let mut table =
+        Table::new(&["ID", "SIZE", "RISK", "REQUESTED BY", "PATH", "WHY"]).right_align(&[1]);
+    for e in &queue.entries {
+        let gone = if e.item.path.exists() { "" } else { " (gone)" };
+        table.row([
+            e.item.id.clone(),
+            human_bytes(e.item.bytes),
+            name(&e.item.risk),
+            e.requested_by.to_string(),
+            format!("{}{gone}", ctx.show(&e.item.path)),
+            e.reason.clone(),
+        ]);
+    }
+    table.print();
+    println!(
+        "\nApprove with `raccoon pending approve ID…` (or --all); drop with `raccoon pending reject ID…`."
+    );
+    Ok(Exit::Ok)
+}
+
+/// The ids a pending command acts on. `--all` means the queue as it is
+/// now; the same ids are shown to the human and passed to the core, so an
+/// item queued after the prompt is never included.
+fn pending_ids(ctx: &Ctx, sel: &PendingSelect) -> anyhow::Result<Vec<String>> {
+    if sel.all {
+        let queue = ctx.session.pending().load()?;
+        Ok(queue.entries.into_iter().map(|e| e.item.id).collect())
+    } else {
+        Ok(sel.ids.clone())
+    }
+}
+
+/// Shows the selected queue entries and asks for confirmation.
+fn confirm_pending(ctx: &Ctx, ids: &[String], verb: &str) -> anyhow::Result<bool> {
+    let queue = ctx.session.pending().load()?;
+    let chosen: Vec<_> = queue
+        .entries
+        .iter()
+        .filter(|e| ids.contains(&e.item.id))
+        .collect();
+    if chosen.len() < ids.len() {
+        // Unknown ids: let the session report which one.
+        return Ok(true);
+    }
+    for e in &chosen {
+        eprintln!(
+            "  {:>10}  {:<14}  {:<20}  {}  ({})",
+            human_bytes(e.item.bytes),
+            name(&e.item.risk),
+            mode_label(ctx.session.config.remove_mode(e.item.risk)),
+            ctx.show(&e.item.path),
+            sanitize_display(&e.reason)
+        );
+    }
+    let ok = confirm(&format!("{verb} {}?", items(chosen.len())))?;
+    if !ok {
+        eprintln!("Cancelled; nothing changed.");
+    }
+    Ok(ok)
+}
+
+fn pending_approve(ctx: &mut Ctx, sel: &PendingSelect) -> anyhow::Result<Exit> {
+    let actor = terminal_actor("cli");
+    let ids = pending_ids(ctx, sel)?;
+    if ids.is_empty() {
+        println!("No items are waiting for approval.");
+        return Ok(Exit::Ok);
+    }
+    if actor.is_human() && !confirm_pending(ctx, &ids, "Remove")? {
+        return Ok(Exit::Ok);
+    }
+    let report = ctx
+        .session
+        .approve_pending(&ids, sel.remember, &actor, now())?;
+    if ctx.json {
+        output::json("pending_approve", &report)?;
+    } else {
+        print_apply(ctx, &report.apply)?;
+        if !report.dropped.is_empty() {
+            println!(
+                "{} left the queue without being removed (refused by policy, changed, or gone).",
+                items(report.dropped.len())
+            );
+        }
+        if !report.kept.is_empty() {
+            println!("{} failed and stay queued.", items(report.kept.len()));
+        }
+    }
+    Ok(apply_exit(&report.apply))
+}
+
+fn pending_reject(ctx: &mut Ctx, sel: &PendingSelect) -> anyhow::Result<Exit> {
+    let actor = terminal_actor("cli");
+    let ids = pending_ids(ctx, sel)?;
+    if ids.is_empty() {
+        println!("No items are waiting for approval.");
+        return Ok(Exit::Ok);
+    }
+    if actor.is_human() && !confirm_pending(ctx, &ids, "Reject")? {
+        return Ok(Exit::Ok);
+    }
+    let taken = ctx.session.reject_pending(&ids, sel.remember, &actor)?;
+    if ctx.json {
+        output::json("pending_reject", &serde_json::json!({ "rejected": taken }))?;
+    } else {
+        println!("Rejected {}; nothing was removed.", items(taken.len()));
+    }
+    Ok(Exit::Ok)
+}
+
+// ------------------------------------------------------ history/restore ----
+
+fn history_cmd(ctx: &Ctx, limit: usize) -> anyhow::Result<Exit> {
+    let records = ctx.session.journal().read()?;
+    let ops = operations(&records.entries);
+    let ops = &ops[ops.len().saturating_sub(limit)..];
+
+    if ctx.json {
+        output::json(
+            "history",
+            &serde_json::json!({ "operations": ops, "skipped_lines": records.skipped }),
+        )?;
+        return Ok(Exit::Ok);
+    }
+    if ops.is_empty() {
+        println!("No cleanup history yet.");
+        return Ok(Exit::Ok);
+    }
+    let mut table =
+        Table::new(&["OP", "WHEN", "ACTOR", "ITEMS", "FREED", "OUTCOMES"]).right_align(&[3, 4]);
+    for op in ops.iter().rev() {
+        let when = u64::try_from(op.at)
+            .map(|s| {
+                humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(s)).to_string()
+            })
+            .unwrap_or_default();
+        let outcomes: Vec<String> = op
+            .counts
+            .iter()
+            .map(|(k, v)| format!("{} {v}", k.as_str()))
+            .collect();
+        table.row([
+            op.op_id.clone(),
+            when,
+            op.actor.to_string(),
+            op.entries.len().to_string(),
+            human_bytes(op.freed_bytes),
+            outcomes.join(", "),
+        ]);
+    }
+    table.print();
+    if records.skipped > 0 {
+        eprintln!(
+            "warning: {} unreadable journal line(s) skipped",
+            records.skipped
+        );
+    }
+    Ok(Exit::Ok)
+}
+
+fn restore_cmd(ctx: &Ctx, op_id: Option<&str>) -> anyhow::Result<Exit> {
+    let actor = terminal_actor("cli");
+    let report = match ctx.session.restore(op_id, &actor, now()) {
+        Ok(report) => report,
+        Err(SessionError::Restore(RestoreError::Nothing)) => {
+            if ctx.json {
+                output::json(
+                    "restore",
+                    &serde_json::json!({ "op_id": null, "results": [] }),
+                )?;
+            } else {
+                println!("Nothing to restore.");
+            }
+            return Ok(Exit::Ok);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if ctx.json {
+        output::json("restore", &report)?;
+    } else {
+        let mut table = Table::new(&["RESULT", "PATH", "DETAIL"]);
+        for r in &report.results {
+            let (label, detail) = match &r.outcome {
+                RestoreOutcome::Restored => ("restored", String::new()),
+                RestoreOutcome::NotRestorable { reason } => ("skipped", reason.clone()),
+                RestoreOutcome::Failed { error } => ("failed", error.clone()),
+            };
+            table.row([label.to_owned(), ctx.show(&r.path), detail]);
+        }
+        table.print();
+    }
+    let all_restored = report
+        .results
+        .iter()
+        .all(|r| r.outcome == RestoreOutcome::Restored);
+    Ok(if all_restored {
+        Exit::Ok
+    } else {
+        Exit::Partial
+    })
+}
+
+// -------------------------------------------------------------- policy ----
+
+fn policy_cmd(ctx: &mut Ctx, action: PolicyAction) -> anyhow::Result<Exit> {
+    match action {
+        PolicyAction::Show => {
+            let file = ctx.env().config_file();
+            if ctx.json {
+                output::json(
+                    "policy",
+                    &serde_json::json!({ "config_file": file, "config": ctx.session.config }),
+                )?;
+            } else {
+                println!("# {}\n{}", file.display(), ctx.session.config.to_toml()?);
+            }
+        }
+        PolicyAction::Init => {
+            let path = Config::init(ctx.env())?;
+            if ctx.json {
+                output::json("policy_init", &serde_json::json!({ "config_file": path }))?;
+            } else {
+                println!("Config: {}", path.display());
+            }
+        }
+        PolicyAction::Explain { path } => return explain(ctx, &path),
+        PolicyAction::Remember { path, answer } => {
+            let path = ctx.resolve(&path)?;
+            let remembered = match answer {
+                RememberArg::Always => Some(Remembered::Always),
+                RememberArg::Never => Some(Remembered::Never),
+                RememberArg::Forget => None,
+            };
+            let label = format!("{answer:?}").to_lowercase();
+            let actor = terminal_actor("cli");
+            if actor.is_human() && !confirm(&format!("Remember {label} for {}?", ctx.show(&path)))?
+            {
+                eprintln!("Cancelled; nothing changed.");
+                return Ok(Exit::Ok);
+            }
+            ctx.session.remember(&path, remembered, &actor)?;
+            if ctx.json {
+                output::json(
+                    "policy_remember",
+                    &serde_json::json!({ "path": path, "answer": remembered }),
+                )?;
+            } else {
+                println!("Remembered {label} for {}", ctx.show(&path));
+                if remembered == Some(Remembered::Always)
+                    && ctx.session.config.policy.profile != Profile::PerDirectory
+                {
+                    println!(
+                        "Note: \"always\" answers only take effect in the per-directory profile; \
+                         the current profile is {}.",
+                        name(&ctx.session.config.policy.profile)
+                    );
+                }
+            }
+        }
+    }
+    Ok(Exit::Ok)
+}
+
+fn explain(ctx: &Ctx, raw: &Path) -> anyhow::Result<Exit> {
+    let path = ctx.resolve(raw)?;
+    let catalog = &ctx.session.catalog;
+    let Some(rule) = catalog
+        .rules()
+        .iter()
+        .find(|r| r.matches_path(ctx.env(), &path))
+    else {
+        if ctx.json {
+            output::json(
+                "explain",
+                &serde_json::json!({ "path": path, "matched": false }),
+            )?;
+        } else {
+            println!(
+                "No rule matches {}; raccoon will not clean it.",
+                ctx.show(&path)
+            );
+        }
+        return Ok(Exit::Ok);
+    };
+    let item = scan::inspect(rule, &path, &AtomicBool::new(false))?;
+    let decision = ctx.session.policy()?.decide(&item, now());
+    if ctx.json {
+        output::json(
+            "explain",
+            &serde_json::json!({ "path": path, "matched": true, "item": item, "decision": decision }),
+        )?;
+        return Ok(Exit::Ok);
+    }
+    println!(
+        "{}\n  rule {}: {} ({}), {}",
+        ctx.show(&path),
+        rule.id,
+        sanitize_display(&rule.description),
+        name(&rule.risk),
+        human_bytes(item.bytes)
+    );
+    for (n, step) in decision.trace.iter().enumerate() {
+        println!(
+            "  {}. {:<18} {:<5}  {}",
+            n + 1,
+            step.source.as_str(),
+            name(&step.action),
+            sanitize_display(&step.detail)
+        );
+    }
+    println!("Action: {}", name(&decision.action));
+    Ok(Exit::Ok)
+}
+
+// --------------------------------------------------------------- rules ----
+
+fn rules_cmd(ctx: &Ctx) -> anyhow::Result<Exit> {
+    let rules = ctx.session.catalog.rules();
+    if ctx.json {
+        output::json("rules", &serde_json::json!({ "rules": rules }))?;
+        return Ok(Exit::Ok);
+    }
+    let mut table = Table::new(&["ID", "RISK", "CATEGORY", "MATCHES"]);
+    for rule in rules {
+        let target = match &rule.matcher {
+            Matcher::KnownPath { path } => path.clone(),
+            Matcher::ProjectArtifact { dir_name, markers } if markers.is_empty() => {
+                format!("{dir_name}/")
+            }
+            Matcher::ProjectArtifact { dir_name, markers } => {
+                format!("{dir_name}/ next to {}", markers.join(" | "))
+            }
+        };
+        table.row([
+            rule.id.clone(),
+            name(&rule.risk),
+            name(&rule.category),
+            target,
+        ]);
+    }
+    table.print();
+    Ok(Exit::Ok)
+}

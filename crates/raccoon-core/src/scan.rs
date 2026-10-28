@@ -1,0 +1,673 @@
+//! Finding cleanup candidates: known cache locations plus build artifacts found
+//! by walking the scan roots in parallel.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::env::Env;
+use crate::git::{self, GitStatus};
+use crate::protect;
+use crate::rules::{Catalog, Category, Risk, Rule, markers_present};
+use crate::size::{self, Progress};
+use crate::util;
+
+/// Directory identity used to detect that an item changed between scan and
+/// removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime: i64,
+}
+
+impl Identity {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    /// Stable id: derived from the path and rule.
+    pub id: String,
+    pub path: PathBuf,
+    pub rule_id: String,
+    pub category: Category,
+    pub risk: Risk,
+    pub artifact: bool,
+    pub bytes: u64,
+    pub files: u64,
+    /// Newest modification time (Unix seconds) in the tree.
+    pub newest_mtime: i64,
+    pub identity: Identity,
+    /// Only checked for build artifacts; `None` for cache locations.
+    pub git: Option<GitStatus>,
+    /// A `.git` directory or file exists somewhere inside the tree.
+    pub contains_git: bool,
+    /// Mount points (other devices) found inside the tree.
+    pub foreign_mounts: u64,
+    /// Entries that could not be read while measuring.
+    pub unreadable: u64,
+}
+
+#[cfg(test)]
+impl Item {
+    /// A synthetic item on the home device, old enough not to be "recent".
+    pub(crate) fn fixture(env: &Env, path: PathBuf, risk: Risk, artifact: bool) -> Self {
+        Self {
+            id: item_id(&path, "test"),
+            path,
+            rule_id: "test".to_owned(),
+            category: Category::Other,
+            risk,
+            artifact,
+            bytes: 10,
+            files: 1,
+            newest_mtime: 0,
+            identity: Identity {
+                dev: env.home_dev,
+                ino: 0,
+                mtime: 0,
+            },
+            git: artifact.then_some(GitStatus::Untracked),
+            contains_git: false,
+            foreign_mounts: 0,
+            unreadable: 0,
+        }
+    }
+}
+
+pub fn item_id(path: &Path, rule_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(rule_id.as_bytes());
+    hex::encode(&hasher.finalize()[..8])
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// Directories to search for build artifacts. Empty means the home dir.
+    pub roots: Vec<PathBuf>,
+    /// Drop items smaller than this.
+    pub min_bytes: u64,
+    /// Restrict to these rule ids.
+    pub rules: Option<HashSet<String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<Progress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanWarning {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub roots: Vec<PathBuf>,
+    pub items: Vec<Item>,
+    pub warnings: Vec<ScanWarning>,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+
+/// Home-relative directories never descended into while looking for
+/// artifacts: they are large, hold no projects, and are covered by
+/// known-path rules where relevant.
+const WALK_SKIP: &[&str] = &[
+    "Library",
+    ".Trash",
+    ".cache",
+    ".local/share/Trash",
+    ".local/state/raccoon",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".gradle",
+    ".m2",
+    ".bun",
+    ".ollama",
+    ".docker",
+    ".vscode/extensions",
+    "go/pkg/mod",
+    // Media folders: no projects, and listing them triggers macOS privacy
+    // prompts. Pass them as explicit roots to include them.
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+/// Removes roots nested inside other roots so nothing is walked twice.
+fn distinct_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots.sort();
+    roots.dedup();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !kept.iter().any(|k| root.starts_with(k)) {
+            kept.push(root);
+        }
+    }
+    kept
+}
+
+pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
+    let started = Instant::now();
+    let roots = if opts.roots.is_empty() {
+        vec![env.home.clone()]
+    } else {
+        distinct_roots(opts.roots.clone())
+    };
+    let wanted = |rule: &Rule| opts.rules.as_ref().is_none_or(|ids| ids.contains(&rule.id));
+    let sink = Sink::default();
+
+    let mut known: Vec<(&Rule, PathBuf)> = catalog
+        .known_paths()
+        .filter(|(rule, _)| wanted(rule))
+        .map(|(rule, rel)| (rule, env.expand(rel)))
+        .filter(|(_, path)| roots.iter().any(|root| path.starts_with(root)))
+        .collect();
+    known.sort_by(|a, b| a.1.cmp(&b.1));
+    let known_paths: HashSet<PathBuf> = known.iter().map(|(_, p)| p.clone()).collect();
+
+    let artifacts: Vec<ArtifactRule<'_>> = catalog
+        .artifacts()
+        .filter(|(rule, _, _)| wanted(rule))
+        .map(|(rule, name, markers)| ArtifactRule {
+            rule,
+            name: OsString::from(name),
+            markers,
+        })
+        .collect();
+
+    let walker = Walker {
+        env,
+        opts,
+        artifacts: &artifacts,
+        skip: WALK_SKIP
+            .iter()
+            .map(|rel| env.home.join(rel))
+            .filter(|p| !roots.contains(p))
+            .chain(known_paths)
+            .collect(),
+        sink: &sink,
+    };
+
+    rayon::scope(|s| {
+        s.spawn(|_| {
+            known.par_iter().for_each(|(rule, path)| {
+                if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                    walker.add(rule, path);
+                }
+            });
+        });
+        for root in &roots {
+            let walker = &walker;
+            s.spawn(move |_| match fs::symlink_metadata(root) {
+                Ok(meta) if meta.is_dir() => walker.walk(root, meta.dev()),
+                Ok(_) => walker.sink.warn(root, "not a directory"),
+                Err(e) => walker.sink.warn(root, &e.to_string()),
+            });
+        }
+    });
+
+    let Sink { items, warnings } = sink;
+    let mut items = items.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut warnings = warnings
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    let mut seen = HashSet::new();
+    items.retain(|i| seen.insert(i.id.clone()));
+    warnings.sort_by(|a, b| a.path.cmp(&b.path));
+    ScanReport {
+        roots,
+        items,
+        warnings,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cancelled: opts.cancel.load(Ordering::Relaxed),
+    }
+}
+
+/// Builds a fresh [`Item`] for one path, including its git status. Used to
+/// re-check plan entries right before removal.
+pub fn inspect(rule: &Rule, path: &Path, cancel: &AtomicBool) -> std::io::Result<Item> {
+    let mut item = measure_item(rule, path, &Progress::default(), cancel)?;
+    item.git = item.artifact.then(|| git::tracked_status(path));
+    Ok(item)
+}
+
+/// Like [`inspect`] but without asking git; `git` is left `None`.
+fn measure_item(
+    rule: &Rule,
+    path: &Path,
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> std::io::Result<Item> {
+    let identity = Identity::of(path)?;
+    let usage = size::measure(path, progress, cancel);
+    let artifact = rule.is_project_artifact();
+    Ok(Item {
+        id: item_id(path, &rule.id),
+        path: path.to_path_buf(),
+        rule_id: rule.id.clone(),
+        category: rule.category,
+        risk: rule.risk,
+        artifact,
+        bytes: usage.bytes,
+        files: usage.files,
+        newest_mtime: usage.newest_mtime,
+        identity,
+        git: None,
+        contains_git: usage.contains_git,
+        foreign_mounts: usage.foreign_mounts,
+        unreadable: usage.unreadable,
+    })
+}
+
+struct ArtifactRule<'a> {
+    rule: &'a Rule,
+    name: OsString,
+    markers: &'a [String],
+}
+
+#[derive(Default)]
+struct Sink {
+    items: Mutex<Vec<Item>>,
+    warnings: Mutex<Vec<ScanWarning>>,
+}
+
+impl Sink {
+    fn warn(&self, path: &Path, message: &str) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ScanWarning {
+                path: path.to_path_buf(),
+                message: message.to_owned(),
+            });
+    }
+}
+
+struct Walker<'a> {
+    env: &'a Env,
+    opts: &'a ScanOptions,
+    artifacts: &'a [ArtifactRule<'a>],
+    skip: HashSet<PathBuf>,
+    sink: &'a Sink,
+}
+
+impl Walker<'_> {
+    fn cancelled(&self) -> bool {
+        self.opts.cancel.load(Ordering::Relaxed)
+    }
+
+    fn add(&self, rule: &Rule, path: &Path) {
+        if self.cancelled() {
+            return;
+        }
+        // Plans, journals and JSON output carry paths as UTF-8 strings.
+        if path.to_str().is_none() {
+            self.sink.warn(path, "skipped: path is not valid UTF-8");
+            return;
+        }
+        // Protections are checked again at removal; filtering here keeps
+        // refused paths out of the results entirely.
+        if protect::check_static(self.env, path, rule.is_project_artifact()).is_err() {
+            return;
+        }
+        match measure_item(rule, path, &self.opts.progress, &self.opts.cancel) {
+            Ok(mut item) => {
+                // Size filtering happens before the git check so small items
+                // do not each cost a process spawn.
+                if item.bytes < self.opts.min_bytes {
+                    return;
+                }
+                if item.artifact {
+                    item.git = Some(git::tracked_status(path));
+                }
+                if item.unreadable > 0 {
+                    self.sink.warn(
+                        path,
+                        &format!("{} entries could not be read", item.unreadable),
+                    );
+                }
+                self.sink
+                    .items
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(item);
+            }
+            Err(e) => self.sink.warn(path, &e.to_string()),
+        }
+    }
+
+    fn walk(&self, dir: &Path, dev: u64) {
+        if self.cancelled() {
+            return;
+        }
+        self.opts.progress.dirs.fetch_add(1, Ordering::Relaxed);
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // Unreadable directories are expected (macOS privacy
+                // controls, other users' files): report, do not fail.
+                self.sink.warn(dir, &format!("not scanned: {e}"));
+                return;
+            }
+        };
+        let mut names = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // `file_type` does not follow symlinks, so links are never walked.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                subdirs.push(name.clone());
+            }
+            names.push(name);
+        }
+
+        subdirs.into_par_iter().for_each(|name| {
+            let path = dir.join(&name);
+            if name == ".git" || self.skip.contains(&path) {
+                return;
+            }
+            let matched = self.artifacts.iter().find(|a| {
+                a.name == name
+                    && (a.markers.is_empty()
+                        || markers_present(a.markers, names.iter().map(OsString::as_os_str)))
+            });
+            if let Some(a) = matched {
+                self.add(a.rule, &path);
+                return;
+            }
+            // Stay on one device, and never list cloud-only directories.
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == dev && !util::is_dataless(&m)) {
+                self.walk(&path, dev);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Platform;
+    use std::os::unix::fs::symlink;
+
+    fn setup() -> (tempfile::TempDir, Env, Catalog) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::with_home(dir.path()).unwrap();
+        let catalog = Catalog::new(Platform::current(), &[]);
+        (dir, env, catalog)
+    }
+
+    fn write(path: &Path, bytes: usize) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![7u8; bytes]).unwrap();
+    }
+
+    fn rule_ids(report: &ScanReport) -> Vec<(&str, String)> {
+        report
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.rule_id.as_str(),
+                    i.path
+                        .strip_prefix(&report.roots[0])
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_artifacts_with_markers_only() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("code/app/package.json"), 10);
+        write(&env.home.join("code/app/node_modules/x/index.js"), 50_000);
+        write(&env.home.join("code/rs/Cargo.toml"), 10);
+        write(&env.home.join("code/rs/target/debug/bin"), 50_000);
+        write(&env.home.join("code/notrust/target/file"), 50_000);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        let mut found = rule_ids(&report);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("cargo-target", "code/rs/target".to_owned()),
+                ("node-modules", "code/app/node_modules".to_owned()),
+            ]
+        );
+        assert!(report.items.iter().all(|i| i.bytes >= 50_000 && i.artifact));
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| i.git == Some(GitStatus::Untracked))
+        );
+    }
+
+    #[test]
+    fn does_not_descend_into_matched_artifacts() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("app/package.json"), 10);
+        write(&env.home.join("app/node_modules/dep/package.json"), 10);
+        write(
+            &env.home
+                .join("app/node_modules/dep/node_modules/inner/a.js"),
+            10,
+        );
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items.len(), 1);
+    }
+
+    #[test]
+    fn finds_known_cache_paths() {
+        let (_d, env, catalog) = setup();
+        let (rule, rel) = catalog
+            .known_paths()
+            .find(|(r, _)| r.id == "npm-cache")
+            .unwrap();
+        write(&env.expand(rel).join("index-v5/aa"), 4096);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].rule_id, rule.id);
+        assert!(!report.items[0].artifact);
+        assert_eq!(report.items[0].git, None);
+    }
+
+    #[test]
+    fn known_path_that_is_a_symlink_is_ignored() {
+        let (_d, env, catalog) = setup();
+        let elsewhere = env.home.join("elsewhere");
+        write(&elsewhere.join("big"), 10_000);
+        fs::create_dir_all(env.home.join(".npm")).unwrap();
+        symlink(&elsewhere, env.home.join(".npm/_cacache")).unwrap();
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert!(report.items.is_empty(), "{:?}", report.items);
+    }
+
+    #[test]
+    fn does_not_walk_through_symlinked_directories() {
+        let (_d, env, catalog) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("p/package.json"), 1);
+        write(&outside.path().join("p/node_modules/a"), 1);
+        symlink(outside.path(), env.home.join("linked")).unwrap();
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items, []);
+    }
+
+    #[test]
+    fn filters_by_rule_and_size() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("a/package.json"), 1);
+        write(&env.home.join("a/node_modules/x"), 100_000);
+        write(&env.home.join("b/Cargo.toml"), 1);
+        write(&env.home.join("b/target/x"), 1);
+        let opts = ScanOptions {
+            min_bytes: 50_000,
+            ..ScanOptions::default()
+        };
+        assert_eq!(scan(&env, &catalog, &opts).items.len(), 1);
+        let opts = ScanOptions {
+            rules: Some(HashSet::from(["cargo-target".to_owned()])),
+            ..ScanOptions::default()
+        };
+        let report = scan(&env, &catalog, &opts);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].rule_id, "cargo-target");
+    }
+
+    #[test]
+    fn skips_protected_and_library_subtrees() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join(".ssh/proj/package.json"), 1);
+        write(&env.home.join(".ssh/proj/node_modules/a"), 1);
+        write(&env.home.join("Library/Foo/package.json"), 1);
+        write(&env.home.join("Library/Foo/node_modules/a"), 1);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert!(report.items.is_empty(), "{:?}", report.items);
+    }
+
+    #[test]
+    fn media_folders_are_skipped_unless_given_as_roots() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("Movies/edit/package.json"), 1);
+        write(&env.home.join("Movies/edit/node_modules/a"), 1);
+        assert_eq!(scan(&env, &catalog, &ScanOptions::default()).items, []);
+        let opts = ScanOptions {
+            roots: vec![env.home.join("Movies")],
+            ..ScanOptions::default()
+        };
+        assert_eq!(scan(&env, &catalog, &opts).items.len(), 1);
+    }
+
+    #[test]
+    fn small_items_are_dropped_before_git_runs() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("a/package.json"), 1);
+        write(&env.home.join("a/node_modules/x"), 100);
+        let opts = ScanOptions {
+            min_bytes: 1 << 30,
+            ..ScanOptions::default()
+        };
+        assert_eq!(scan(&env, &catalog, &opts).items, []);
+    }
+
+    #[test]
+    fn artifacts_inside_documents_are_found() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("Documents/site/package.json"), 1);
+        write(&env.home.join("Documents/site/node_modules/a"), 1);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items.len(), 1);
+    }
+
+    #[test]
+    fn missing_root_is_a_warning() {
+        let (_d, env, catalog) = setup();
+        let opts = ScanOptions {
+            roots: vec![env.home.join("nope")],
+            ..ScanOptions::default()
+        };
+        let report = scan(&env, &catalog, &opts);
+        assert_eq!(report.items, []);
+        assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn item_ids_are_stable_and_distinct() {
+        let a = item_id(Path::new("/x/node_modules"), "node-modules");
+        assert_eq!(a, item_id(Path::new("/x/node_modules"), "node-modules"));
+        assert_ne!(a, item_id(Path::new("/y/node_modules"), "node-modules"));
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_duplicate_items() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("code/a/package.json"), 1);
+        write(&env.home.join("code/a/node_modules/x"), 1);
+        let opts = ScanOptions {
+            roots: vec![env.home.clone(), env.home.join("code")],
+            ..ScanOptions::default()
+        };
+        let report = scan(&env, &catalog, &opts);
+        assert_eq!(report.roots, vec![env.home.clone()]);
+        assert_eq!(report.items.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_directories_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, env, catalog) = setup();
+        let locked = env.home.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if fs::metadata(&env.home).unwrap().uid() != 0 {
+            assert!(
+                report.warnings.iter().any(|w| w.path == locked),
+                "{:?}",
+                report.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn progress_counters_advance() {
+        let (_d, env, catalog) = setup();
+        write(&env.home.join("a/package.json"), 1);
+        write(&env.home.join("a/node_modules/x"), 10);
+        let opts = ScanOptions::default();
+        scan(&env, &catalog, &opts);
+        assert!(opts.progress.files.load(Ordering::Relaxed) >= 1);
+        assert!(opts.progress.dirs.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn scanner_finds_every_builtin_rule_fixture() {
+        let (_d, env, catalog) = setup();
+        let mut expected = HashSet::new();
+        for rule in catalog.rules() {
+            match &rule.matcher {
+                crate::rules::Matcher::KnownPath { path } => {
+                    write(&env.expand(path).join("f"), 1);
+                }
+                crate::rules::Matcher::ProjectArtifact { dir_name, markers } => {
+                    let project = env.home.join("projects").join(&rule.id);
+                    if let Some(marker) = markers.first() {
+                        write(&project.join(marker.replace('*', "main")), 1);
+                    }
+                    write(&project.join(dir_name).join("f"), 1);
+                }
+            }
+            expected.insert(rule.id.clone());
+        }
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        let found: HashSet<String> = report.items.iter().map(|i| i.rule_id.clone()).collect();
+        let missing: Vec<_> = expected.difference(&found).collect();
+        assert_eq!(missing, Vec::<&String>::new());
+    }
+}

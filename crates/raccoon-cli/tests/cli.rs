@@ -1,0 +1,418 @@
+//! End-to-end tests of the `raccoon` binary against a throwaway home.
+//!
+//! stdin is never a terminal under the test harness, so every command here
+//! runs with agent authority. `RACCOON_HOME` puts raccoon in isolated mode:
+//! trashed items go to a private trash in the fake home, never the user's.
+
+use std::fs;
+use std::path::PathBuf;
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+struct Home {
+    dir: tempfile::TempDir,
+}
+
+impl Home {
+    /// A fake home with `recent_window = "0s"` so fixtures are never
+    /// considered recently modified.
+    fn new() -> Self {
+        let home = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        home.write_config("[policy]\nrecent_window = \"0s\"\n");
+        home
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn file(&self, rel: &str) {
+        let p = self.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // Larger than the default 1 MiB --min-size.
+        fs::write(p, vec![1u8; 1_200_000]).unwrap();
+    }
+
+    fn write_config(&self, text: &str) {
+        let p = self.dir.path().join(".config/raccoon/config.toml");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn projects(&self) {
+        self.file("code/web/package.json");
+        self.file("code/web/node_modules/dep/index.js");
+        self.file("code/api/pyproject.toml");
+        self.file("code/api/.venv/lib/site.py");
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::cargo_bin("raccoon").unwrap();
+        cmd.env("RACCOON_HOME", self.dir.path())
+            .env("HOME", self.dir.path())
+            .env("XDG_DATA_HOME", self.dir.path().join(".local/share"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME");
+        cmd
+    }
+
+    fn json(&self, args: &[&str]) -> (Value, i32) {
+        let out = self.cmd().arg("--json").args(args).output().unwrap();
+        let code = out.status.code().unwrap();
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?}: {e}\nstdout: {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(value["schema"], "raccoon.v1");
+        (value, code)
+    }
+
+    fn plan(&self, select: &str) -> String {
+        let (plan, code) = self.json(&["plan", "--select", select]);
+        assert_eq!(code, 0, "{plan}");
+        plan["plan_path"].as_str().unwrap().to_owned()
+    }
+
+    /// Agent-applies everything; leaves the `.venv` queued.
+    fn queue_venv(&self) -> String {
+        self.projects();
+        let plan = self.plan("all");
+        let (report, code) = self.json(&["apply", &plan]);
+        assert_eq!(code, 3, "{report}");
+        report["next"]["needs_approval"][0]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn actions(scan: &Value) -> Vec<(String, String)> {
+    let mut v: Vec<_> = scan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["item"]["rule_id"].as_str().unwrap().to_owned(),
+                i["action"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn scan_reports_items_with_policy_actions() {
+    let home = Home::new();
+    home.projects();
+    let (scan, code) = home.json(&["scan"]);
+    assert_eq!(code, 0);
+    assert_eq!(scan["kind"], "scan");
+    assert_eq!(
+        actions(&scan),
+        vec![
+            ("node-modules".to_owned(), "auto".to_owned()),
+            ("python-venv".to_owned(), "ask".to_owned()),
+        ]
+    );
+    assert_eq!(scan["totals"]["by_action"]["auto"]["count"], 1);
+    assert!(scan["totals"]["bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn agent_apply_removes_auto_and_queues_ask_with_next_step() {
+    let home = Home::new();
+    home.projects();
+    let plan = home.plan("all");
+    let (report, code) = home.json(&["apply", &plan]);
+    assert_eq!(code, 3, "partial: one item needs approval\n{report}");
+    assert_eq!(report["actor"], "agent:cli");
+    assert_eq!(report["counts"]["deleted"], 1);
+    assert_eq!(report["counts"]["needs_approval"], 1);
+    let command = report["next"]["human_command"].as_str().unwrap();
+    assert!(command.starts_with("raccoon pending approve "), "{command}");
+    assert!(!home.path().join("code/web/node_modules").exists());
+    assert!(home.path().join("code/api/.venv").exists());
+
+    let (pending, _) = home.json(&["pending", "list"]);
+    let entries = pending["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["item"]["rule_id"], "python-venv");
+    assert_eq!(entries[0]["requested_by"], "agent:cli");
+
+    let (history, _) = home.json(&["history"]);
+    assert_eq!(history["operations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn yes_flag_does_not_grant_human_authority_without_a_terminal() {
+    let home = Home::new();
+    home.projects();
+    let plan = home.plan("all");
+    let (_, code) = home.json(&["apply", "--yes", &plan]);
+    assert_eq!(code, 3);
+    assert!(home.path().join("code/api/.venv").exists());
+}
+
+#[test]
+fn agents_cannot_approve_reject_or_remember() {
+    let home = Home::new();
+    let id = home.queue_venv();
+    let venv = home.path().join("code/api/.venv");
+    for args in [
+        vec!["pending", "approve", id.as_str()],
+        vec!["pending", "reject", "--all", "--remember"],
+        vec!["policy", "remember", venv.to_str().unwrap(), "always"],
+    ] {
+        let (out, code) = home.json(&args);
+        assert_eq!(code, 4, "{args:?}: {out}");
+        assert_eq!(out["code"], "not_human");
+    }
+    assert!(venv.exists());
+    let (pending, _) = home.json(&["pending", "list"]);
+    assert_eq!(pending["entries"].as_array().unwrap().len(), 1);
+    assert!(!home.path().join(".config/raccoon/decisions.toml").exists());
+}
+
+#[test]
+fn tampered_plan_is_rejected() {
+    let home = Home::new();
+    home.projects();
+    let plan = home.plan("auto");
+    let text = fs::read_to_string(&plan)
+        .unwrap()
+        .replace("node_modules", "src");
+    fs::write(&plan, text).unwrap();
+    let (out, code) = home.json(&["apply", &plan]);
+    assert_eq!(code, 1);
+    assert_eq!(out["code"], "error");
+    assert!(out["error"].as_str().unwrap().contains("hash"), "{out}");
+    assert!(home.path().join("code/web/node_modules").exists());
+}
+
+#[test]
+fn plan_from_stdin_is_agent_authority() {
+    let home = Home::new();
+    home.projects();
+    let plan = fs::read_to_string(home.plan("all")).unwrap();
+    let out = home
+        .cmd()
+        .args(["--json", "apply", "-"])
+        .write_stdin(plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(home.path().join("code/api/.venv").exists());
+}
+
+#[test]
+fn refused_everything_exits_4() {
+    let home = Home::new();
+    home.projects();
+    let plan = home.plan("auto");
+    home.write_config(
+        "[policy]\nrecent_window = \"0s\"\n[[policy.paths]]\nglob = \"~/code/**\"\naction = \"never\"\n",
+    );
+    let (report, code) = home.json(&["apply", &plan]);
+    assert_eq!(code, 4, "{report}");
+    assert!(home.path().join("code/web/node_modules").exists());
+}
+
+#[test]
+fn dry_run_changes_nothing_and_queues_nothing() {
+    let home = Home::new();
+    home.projects();
+    let plan = home.plan("all");
+    let (report, code) = home.json(&["apply", "--dry-run", &plan]);
+    assert_eq!(code, 3, "one item would need approval");
+    assert_eq!(report["op_id"], Value::Null);
+    assert_eq!(report["counts"]["dry_run"], 1);
+    assert!(report.get("next").is_none());
+    assert!(home.path().join("code/web/node_modules").exists());
+    let (history, _) = home.json(&["history"]);
+    assert_eq!(history["operations"].as_array().unwrap().len(), 0);
+    let (pending, _) = home.json(&["pending", "list"]);
+    assert_eq!(pending["entries"].as_array().unwrap().len(), 0);
+
+    let out = home
+        .cmd()
+        .args(["apply", "--dry-run", &plan])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("would need approval") && text.contains("Nothing was changed"),
+        "{text}"
+    );
+    assert!(!text.contains("raccoon pending"), "{text}");
+}
+
+#[test]
+fn explain_shows_decision_trace() {
+    let home = Home::new();
+    home.projects();
+    let nm = home.path().join("code/web/node_modules");
+    let (out, code) = home.json(&["policy", "explain", nm.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert_eq!(out["matched"], true);
+    assert_eq!(out["decision"]["action"], "auto");
+    assert_eq!(out["decision"]["trace"][0]["source"], "profile");
+
+    let human = home
+        .cmd()
+        .args(["policy", "explain", "~/code/api/.venv"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("rule python-venv"), "{text}");
+    assert!(
+        text.contains("the auto profile asks before cleaning redownloadable items"),
+        "{text}"
+    );
+    assert!(text.trim_end().ends_with("Action: ask"), "{text}");
+
+    let (none, _) = home.json(&["policy", "explain", "~/code/web"]);
+    assert_eq!(none["matched"], false);
+}
+
+#[test]
+fn invalid_config_is_reported() {
+    let home = Home::new();
+    home.write_config("[policy.risk]\nreview = \"auto\"\n");
+    let out = home.cmd().arg("scan").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("review"));
+}
+
+#[test]
+fn unknown_rule_and_bad_root_are_errors() {
+    let home = Home::new();
+    let out = home
+        .cmd()
+        .args(["scan", "--rule", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = home
+        .cmd()
+        .args(["scan", "/definitely/not/here"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn usage_errors_exit_2_and_are_json_with_flag() {
+    let home = Home::new();
+    let out = home
+        .cmd()
+        .args(["plan", "--select", "everything"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let (doc, code) = home.json(&["plan", "--select", "everything"]);
+    assert_eq!(code, 2);
+    assert_eq!(doc["kind"], "error");
+    assert_eq!(doc["code"], "usage");
+}
+
+#[test]
+fn restore_with_nothing_to_restore_is_not_an_error() {
+    let home = Home::new();
+    let (doc, code) = home.json(&["restore"]);
+    assert_eq!(code, 0);
+    assert_eq!(doc["results"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn rules_explore_and_completions() {
+    let home = Home::new();
+    home.projects();
+    let (rules, _) = home.json(&["rules"]);
+    assert!(rules["rules"].as_array().unwrap().len() >= 15);
+    let (explore, _) = home.json(&["explore", "~/code", "--limit", "1"]);
+    assert_eq!(explore["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(explore["total_entries"], 2);
+    home.cmd().args(["completions", "zsh"]).assert().success();
+}
+
+#[test]
+fn human_output_sanitizes_control_characters_in_paths() {
+    let home = Home::new();
+    home.file("evil\x1b[31m/package.json");
+    home.file("evil\x1b[31m/node_modules/a");
+    let out = home.cmd().arg("scan").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("evil[31m"), "{stdout}");
+    assert!(!stdout.contains('\x1b'));
+}
+
+#[test]
+fn state_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    home.queue_venv();
+    for rel in [
+        ".local/state/raccoon/journal.jsonl",
+        ".local/state/raccoon/pending.json",
+        ".local/state/raccoon",
+        ".local/state/raccoon/plans",
+    ] {
+        let mode = fs::metadata(home.path().join(rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077;
+        assert_eq!(mode, 0, "{rel} is readable by others");
+    }
+}
+
+#[test]
+fn refuses_a_system_directory_as_home() {
+    let out = Command::cargo_bin("raccoon")
+        .unwrap()
+        .env("RACCOON_HOME", "/")
+        .arg("scan")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("system location"));
+}
+
+#[test]
+fn explain_human_output_snapshot() {
+    let home = Home::new();
+    home.projects();
+    let out = home
+        .cmd()
+        .args(["policy", "explain", "~/code/web/node_modules"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let expected = "\
+~/code/web/node_modules
+  rule node-modules: npm/yarn/pnpm dependencies; `npm install` restores them (regenerable), 1.1 MiB
+  1. profile            auto   the auto profile cleans regenerable items without asking
+Action: auto
+";
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn non_utf8_arguments_do_not_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = Home::new();
+    let out = home
+        .cmd()
+        .arg("explore")
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

@@ -1,0 +1,77 @@
+# `--json` output (schema `raccoon.v1`)
+
+Every command accepts `--json` and then prints exactly one JSON document to stdout. Human messages go to stderr. Every document has two fields:
+
+- `schema`: always `"raccoon.v1"`.
+- `kind`: the document type, listed below.
+
+Formal JSON Schema files are planned for M4, shared with the MCP server. The field names below are part of the `raccoon.v1` contract. Tests in `crates/raccoon-cli/tests/cli.rs` check them.
+
+## Common shapes
+
+**Item**: a cleanup candidate.
+
+```json
+{ "id": "3f2a…", "path": "/Users/me/code/app/node_modules", "rule_id": "node-modules",
+  "category": "javascript", "risk": "regenerable", "artifact": true,
+  "bytes": 123456, "files": 42, "newest_mtime": 1761600000,
+  "identity": { "dev": 16777230, "ino": 123, "mtime": 1761600000 },
+  "git": { "state": "untracked" }, "contains_git": false, "foreign_mounts": 0, "unreadable": 0 }
+```
+
+- `risk` is one of `regenerable`, `redownloadable` or `review`.
+- `git` is `null` for cache locations. For build artifacts it is `{ "state": "untracked" | "tracked" | "unknown", "reason"? }`.
+
+**Decided item**: `{ "item": Item, "action": "auto" | "ask" | "never", "reason": "…" }`.
+
+**Actor**: a string, either `"human"` or `"agent:<client>"`.
+
+**Outcome**: `{ "status": S, … }`. The possible values of `S`, with any extra fields:
+
+| `status` | Extra fields | Meaning |
+|---|---|---|
+| `deleted` | | Removed permanently. |
+| `trashed` | `trash_path` | Moved to the trash; `trash_path` is where it went, or `null`. |
+| `restored` | `from_op` | Put back by `raccoon restore`. |
+| `dry_run` | `mode` | Would be removed; `mode` is `delete` or `trash`. |
+| `needs_approval` | `reason` | Queued for a human. |
+| `refused` | `reason` | The policy or a protection refused it. |
+| `changed_since_plan` | `detail` | The directory changed after the plan was made. |
+| `failed` | `error` | The removal failed. |
+
+## Documents by `kind`
+
+| kind | command | fields |
+|---|---|---|
+| `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms` |
+| `explore` | `explore` | `path`, `total_bytes`, `total_entries`, `entries: [{path, is_dir, bytes, files, newest_mtime}]` (limited by `--limit`) |
+| `plan` | `plan` | `plan_path`, `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |
+| `apply` | `apply` | `op_id` (`null` for dry runs), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` |
+| `pending` | `pending list` | `entries: [{item, requested_by: Actor, requested_at, plan_id, reason}]` |
+| `pending_approve` | `pending approve` | `apply` (an `apply` body), `dropped: [id]` (left the queue: refused, changed or gone), `kept: [id]` (failed, still queued) |
+| `pending_reject` | `pending reject` | `rejected: [entry]` |
+| `history` | `history` | `operations: [{op_id, at, actor, freed_bytes, counts, entries}]`, `skipped_lines` |
+| `restore` | `restore` | `op_id`, `results: [{item_id, path, outcome: {status: restored \| not_restorable \| failed, …}}]` |
+| `policy` | `policy show` | `config_file`, `config` |
+| `policy_init` | `policy init` | `config_file` |
+| `policy_remember` | `policy remember` | `path`, `answer` |
+| `explain` | `policy explain` | `path`, `matched`, `item?`, `decision?: {action, trace: [{source, action, detail}]}` |
+| `rules` | `rules` | `rules: [{id, category, risk, description, platforms, matcher}]` |
+| `error` | any failure | `code: usage \| not_human \| not_found \| error`, `error` (message) |
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | ok |
+| 1 | error |
+| 2 | usage |
+| 3 | partial: some items need approval, changed, or failed |
+| 4 | refused: by policy, or the operation needs a human (`code: not_human`) |
+
+## Agent workflow
+
+1. `raccoon --json scan`: see what exists and what the policy allows.
+2. `raccoon --json plan --select all`: write a plan and get its `plan_path`.
+3. `raccoon --json apply PLAN_PATH`: `auto` items are removed. `ask` items come back as `needs_approval`, and the document has a `next.human_command`.
+4. Show `next.human_command` to the user. Approving needs a human at a terminal; agents get exit code 4.
