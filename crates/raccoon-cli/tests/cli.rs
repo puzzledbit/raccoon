@@ -323,11 +323,11 @@ fn usage_errors_exit_2_and_are_json_with_flag() {
 }
 
 #[test]
-fn restore_with_nothing_to_restore_is_not_an_error() {
+fn restore_requires_a_human() {
     let home = Home::new();
     let (doc, code) = home.json(&["restore"]);
-    assert_eq!(code, 0);
-    assert_eq!(doc["results"].as_array().unwrap().len(), 0);
+    assert_eq!(code, 4, "{doc}");
+    assert_eq!(doc["code"], "not_human");
 }
 
 #[test]
@@ -415,4 +415,31 @@ fn non_utf8_arguments_do_not_panic() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn tui_refuses_without_a_terminal_and_bare_command_prints_help() {
+    let home = Home::new();
+    let out = home.cmd().arg("tui").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
+    let out = home.cmd().output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage"));
+}
+
+#[test]
+fn bare_json_is_a_json_usage_error() {
+    let home = Home::new();
+    let (doc, code) = home.json(&[]);
+    assert_eq!(code, 2);
+    assert_eq!(doc["code"], "usage");
+}
+
+#[test]
+fn tui_rejects_unknown_rules_before_needing_a_terminal() {
+    let home = Home::new();
+    let out = home.cmd().args(["tui", "--rule", "nope"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown rule"));
 }

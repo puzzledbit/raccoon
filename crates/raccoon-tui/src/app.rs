@@ -1,0 +1,1050 @@
+//! TUI state and input handling, independent of the terminal so it can be
+//! driven by tests.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use raccoon_core::Session;
+use raccoon_core::config::{Action, RemoveMode};
+use raccoon_core::exec::Actor;
+use raccoon_core::explore::Entry;
+use raccoon_core::journal::{Operation, Outcome, OutcomeKind, operations};
+use raccoon_core::pending::PendingEntry;
+use raccoon_core::plan::{Plan, Selection};
+use raccoon_core::policy::Decision;
+use raccoon_core::restore::RestoreOutcome;
+use raccoon_core::rules::Category;
+use raccoon_core::scan::{Item, ScanReport};
+use raccoon_core::size::Progress;
+use raccoon_core::util::human_bytes;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Clean,
+    Explore,
+    Pending,
+    History,
+}
+
+impl View {
+    pub const ALL: [Self; 4] = [Self::Clean, Self::Explore, Self::Pending, Self::History];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Explore => "Explore",
+            Self::Pending => "Pending",
+            Self::History => "History",
+        }
+    }
+}
+
+/// Which pane of the Clean view has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Categories,
+    Items,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Size,
+    Age,
+    Risk,
+}
+
+impl Sort {
+    const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Age,
+            Self::Age => Self::Risk,
+            Self::Risk => Self::Size,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Age => "age",
+            Self::Risk => "risk",
+        }
+    }
+}
+
+/// A scanned item with the policy's verdict.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub item: Item,
+    pub action: Action,
+    pub reason: String,
+}
+
+/// A destructive operation waiting for the human to press `y`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Remove(Vec<String>),
+    Approve(Vec<String>),
+    Reject(Vec<String>),
+    Restore(String),
+}
+
+/// One line of a dialog. Item lines are laid out by the renderer so paths
+/// can be shortened to the dialog width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogLine {
+    Text(String),
+    /// Emphasized: the heading of a group of items.
+    Heading(String),
+    Item {
+        bytes: u64,
+        path: String,
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub title: String,
+    pub lines: Vec<DialogLine>,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    Help,
+    Filter(String),
+    Confirm(Confirm),
+    Notice {
+        title: String,
+        lines: Vec<DialogLine>,
+    },
+}
+
+/// Work the event loop must do on behalf of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Quit,
+    Scan,
+    CancelScan,
+    Explore(PathBuf),
+    /// The human confirmed an operation; the loop shows "Working…" and then
+    /// calls [`App::run`].
+    Run(Op),
+}
+
+#[derive(Debug, Default)]
+pub struct ExploreState {
+    pub path: PathBuf,
+    pub entries: Vec<Entry>,
+    pub cursor: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Entry to highlight once the listing arrives (after going up).
+    reselect: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub struct PendingState {
+    pub entries: Vec<PendingEntry>,
+    /// Whether each entry's path still exists, checked on reload.
+    pub present: Vec<bool>,
+    pub cursor: usize,
+    pub selected: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct HistoryState {
+    /// Newest first.
+    pub ops: Vec<Operation>,
+    /// (op id, item id) pairs that were already restored.
+    restored: HashSet<(String, String)>,
+    pub cursor: usize,
+}
+
+impl HistoryState {
+    /// Trashed entries of `op` that can still be put back.
+    pub fn restorable<'a>(&self, op: &'a Operation) -> Vec<&'a raccoon_core::journal::Entry> {
+        op.entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.outcome,
+                    Outcome::Trashed {
+                        trash_path: Some(_)
+                    }
+                )
+            })
+            .filter(|e| {
+                !self
+                    .restored
+                    .contains(&(op.op_id.clone(), e.item_id.clone()))
+            })
+            .collect()
+    }
+}
+
+/// One entry in the category pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryRow {
+    pub category: Option<Category>,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct App {
+    pub session: Session,
+    pub view: View,
+    pub pane: Pane,
+    pub rows: Vec<Row>,
+    pub scanning: bool,
+    pub scanned: bool,
+    pub warnings: usize,
+    /// Selected category; `None` is "All".
+    pub category: Option<Category>,
+    pub cursor: usize,
+    pub selected: BTreeSet<String>,
+    pub filter: String,
+    pub sort: Sort,
+    pub modal: Option<Modal>,
+    /// One-shot message; cleared by the next key press.
+    pub status: String,
+    pub explore: ExploreState,
+    pub pending: PendingState,
+    pub history: HistoryState,
+    /// Clock for decisions and ages; the event loop updates it before each
+    /// key, tests set it explicitly.
+    pub now: i64,
+    /// Counters of the running scan, shared with the scan thread.
+    pub progress: Arc<Progress>,
+    // Derived data, recomputed by `refresh` instead of on every frame.
+    categories: Vec<CategoryRow>,
+    visible: Vec<usize>,
+    decision: Option<Decision>,
+}
+
+impl App {
+    pub fn new(session: Session, now: i64) -> Self {
+        let home = session.env.home.clone();
+        let mut app = Self {
+            session,
+            view: View::Clean,
+            pane: Pane::Items,
+            rows: Vec::new(),
+            scanning: false,
+            scanned: false,
+            warnings: 0,
+            category: None,
+            cursor: 0,
+            selected: BTreeSet::new(),
+            filter: String::new(),
+            sort: Sort::Size,
+            modal: None,
+            status: String::new(),
+            explore: ExploreState {
+                path: home,
+                ..ExploreState::default()
+            },
+            pending: PendingState::default(),
+            history: HistoryState::default(),
+            now,
+            progress: Arc::default(),
+            categories: Vec::new(),
+            visible: Vec::new(),
+            decision: None,
+        };
+        app.reload_pending();
+        app.reload_history();
+        app.refresh();
+        app
+    }
+
+    // ---------------------------------------------------------- derived ----
+
+    pub fn categories(&self) -> &[CategoryRow] {
+        &self.categories
+    }
+
+    /// Indexes into `rows` shown in the item pane, in display order.
+    pub fn visible(&self) -> &[usize] {
+        &self.visible
+    }
+
+    pub fn category_index(&self) -> usize {
+        self.categories
+            .iter()
+            .position(|c| c.category == self.category)
+            .unwrap_or(0)
+    }
+
+    pub fn current(&self) -> Option<&Row> {
+        self.visible.get(self.cursor).map(|&i| &self.rows[i])
+    }
+
+    /// The full decision trace for the highlighted item.
+    pub fn current_decision(&self) -> Option<&Decision> {
+        self.decision.as_ref()
+    }
+
+    pub fn selected_bytes(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|r| self.selected.contains(&r.item.id))
+            .map(|r| r.item.bytes)
+            .sum()
+    }
+
+    /// Recomputes categories, visible rows and the current decision after
+    /// rows, filter, sort, category or cursor changed.
+    fn refresh(&mut self) {
+        self.categories = self.compute_categories();
+        if !self.categories.iter().any(|c| c.category == self.category) {
+            self.category = None;
+        }
+        self.visible = self.compute_visible();
+        self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
+        self.refresh_decision();
+    }
+
+    fn refresh_decision(&mut self) {
+        self.decision = self.current().and_then(|row| {
+            let policy = self.session.policy().ok()?;
+            Some(policy.decide(&row.item, self.now))
+        });
+    }
+
+    fn compute_categories(&self) -> Vec<CategoryRow> {
+        let mut by: Vec<CategoryRow> = Vec::new();
+        for row in &self.rows {
+            match by
+                .iter_mut()
+                .find(|c| c.category == Some(row.item.category))
+            {
+                Some(c) => {
+                    c.count += 1;
+                    c.bytes += row.item.bytes;
+                }
+                None => by.push(CategoryRow {
+                    category: Some(row.item.category),
+                    count: 1,
+                    bytes: row.item.bytes,
+                }),
+            }
+        }
+        by.sort_by_key(|c| std::cmp::Reverse(c.bytes));
+        let all = CategoryRow {
+            category: None,
+            count: self.rows.len(),
+            bytes: self.rows.iter().map(|r| r.item.bytes).sum(),
+        };
+        std::iter::once(all).chain(by).collect()
+    }
+
+    fn compute_visible(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        let mut idx: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| {
+                let row = &self.rows[i];
+                self.category.is_none_or(|c| row.item.category == c)
+                    && (needle.is_empty()
+                        || row
+                            .item
+                            .path
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(&needle))
+            })
+            .collect();
+        let key = |i: &usize| &self.rows[*i];
+        match self.sort {
+            Sort::Size => idx.sort_by_key(|i| std::cmp::Reverse(key(i).item.bytes)),
+            Sort::Age => idx.sort_by_key(|i| key(i).item.newest_mtime),
+            Sort::Risk => {
+                idx.sort_by_key(|i| (key(i).item.risk, std::cmp::Reverse(key(i).item.bytes)));
+            }
+        }
+        idx
+    }
+
+    // ------------------------------------------------------------ data ----
+
+    pub fn on_scan_done(&mut self, report: &ScanReport) {
+        self.scanning = false;
+        self.scanned = true;
+        self.warnings = report.warnings.len();
+        match self.session.policy() {
+            Ok(policy) => {
+                self.rows = policy
+                    .decide_all(&report.items, self.now)
+                    .into_iter()
+                    .map(|d| Row {
+                        item: d.item.clone(),
+                        action: d.action,
+                        reason: d.reason,
+                    })
+                    .collect();
+            }
+            Err(e) => self.status = format!("policy error: {e}"),
+        }
+        let ids: HashSet<&String> = self.rows.iter().map(|r| &r.item.id).collect();
+        self.selected.retain(|id| ids.contains(id));
+        self.refresh();
+    }
+
+    pub fn on_explore_done(&mut self, path: &Path, result: std::io::Result<Vec<Entry>>) {
+        if path != self.explore.path.as_path() {
+            return; // a stale result for a directory the user already left
+        }
+        self.explore.loading = false;
+        self.explore.cursor = 0;
+        match result {
+            Ok(entries) => {
+                self.explore.entries = entries;
+                self.explore.error = None;
+                if let Some(child) = self.explore.reselect.take() {
+                    self.explore.cursor = self
+                        .explore
+                        .entries
+                        .iter()
+                        .position(|e| e.path == child)
+                        .unwrap_or(0);
+                }
+            }
+            Err(e) => {
+                self.explore.entries.clear();
+                self.explore.error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn reload_pending(&mut self) {
+        match self.session.pending().load() {
+            Ok(queue) => self.pending.entries = queue.entries,
+            Err(e) => self.status = format!("cannot read pending queue: {e}"),
+        }
+        self.pending.present = self
+            .pending
+            .entries
+            .iter()
+            .map(|e| std::fs::symlink_metadata(&e.item.path).is_ok())
+            .collect();
+        let ids: HashSet<&String> = self.pending.entries.iter().map(|e| &e.item.id).collect();
+        self.pending.selected.retain(|id| ids.contains(id));
+        self.pending.cursor = self
+            .pending
+            .cursor
+            .min(self.pending.entries.len().saturating_sub(1));
+    }
+
+    fn reload_history(&mut self) {
+        match self.session.journal().read() {
+            Ok(records) => {
+                self.history.restored = records
+                    .entries
+                    .iter()
+                    .filter_map(|e| match &e.outcome {
+                        Outcome::Restored { from_op } => Some((from_op.clone(), e.item_id.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let mut ops = operations(&records.entries);
+                ops.reverse();
+                self.history.ops = ops;
+            }
+            Err(e) => self.status = format!("cannot read history: {e}"),
+        }
+        self.history.cursor = self
+            .history
+            .cursor
+            .min(self.history.ops.len().saturating_sub(1));
+    }
+
+    pub fn set_status(&mut self, message: &str) {
+        message.clone_into(&mut self.status);
+    }
+
+    // ----------------------------------------------------------- input ----
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Effect {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Effect::Quit;
+        }
+        self.status.clear();
+        if let Some(modal) = self.modal.take() {
+            return self.on_modal_key(modal, key);
+        }
+        match key.code {
+            KeyCode::Char('q') => Effect::Quit,
+            KeyCode::Esc if self.scanning => Effect::CancelScan,
+            KeyCode::Char('?') => {
+                self.modal = Some(Modal::Help);
+                Effect::None
+            }
+            KeyCode::Char(c @ '1'..='4') => self.switch(View::ALL[usize::from(c as u8 - b'1')]),
+            _ => match self.view {
+                View::Clean => self.on_clean_key(key),
+                View::Explore => self.on_explore_key(key),
+                View::Pending => self.on_pending_key(key),
+                View::History => self.on_history_key(key),
+            },
+        }
+    }
+
+    fn switch(&mut self, view: View) -> Effect {
+        self.view = view;
+        match view {
+            View::Pending => self.reload_pending(),
+            View::History => self.reload_history(),
+            View::Explore if self.explore.entries.is_empty() && !self.explore.loading => {
+                return self.explore_to(self.explore.path.clone(), None);
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) -> Effect {
+        match modal {
+            Modal::Filter(mut text) => match key.code {
+                KeyCode::Enter => {
+                    self.filter = text;
+                    self.cursor = 0;
+                    self.refresh();
+                }
+                KeyCode::Esc => {}
+                KeyCode::Backspace => {
+                    text.pop();
+                    self.modal = Some(Modal::Filter(text));
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    self.modal = Some(Modal::Filter(text));
+                }
+                _ => self.modal = Some(Modal::Filter(text)),
+            },
+            // Only a plain `y` confirms; every other key, including Ctrl-y
+            // and Enter, cancels.
+            Modal::Confirm(confirm) => {
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    return Effect::Run(confirm.op);
+                }
+                self.set_status("Cancelled; nothing changed.");
+            }
+            Modal::Help | Modal::Notice { .. } => {}
+        }
+        Effect::None
+    }
+
+    fn move_cursor(cursor: &mut usize, len: usize, key: KeyCode) -> bool {
+        let last = len.saturating_sub(1);
+        *cursor = match key {
+            KeyCode::Char('j') | KeyCode::Down => (*cursor + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => cursor.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => 0,
+            KeyCode::Char('G') | KeyCode::End => last,
+            KeyCode::PageDown => (*cursor + 10).min(last),
+            KeyCode::PageUp => cursor.saturating_sub(10),
+            _ => return false,
+        };
+        true
+    }
+
+    fn on_clean_key(&mut self, key: KeyEvent) -> Effect {
+        match key.code {
+            KeyCode::Tab => {
+                self.pane = match self.pane {
+                    Pane::Categories => Pane::Items,
+                    Pane::Items => Pane::Categories,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.pane = Pane::Categories,
+            KeyCode::Char('l') | KeyCode::Right => self.pane = Pane::Items,
+            KeyCode::Char('r') if !self.scanning => {
+                self.scanning = true;
+                return Effect::Scan;
+            }
+            KeyCode::Char('/') => self.modal = Some(Modal::Filter(self.filter.clone())),
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.refresh();
+            }
+            KeyCode::Char('o') => {
+                self.sort = self.sort.next();
+                self.cursor = 0;
+                self.refresh();
+            }
+            KeyCode::Char(' ') => self.toggle_current(),
+            KeyCode::Char('a') => self.select_auto(),
+            KeyCode::Char('A') => self.selected.clear(),
+            KeyCode::Char('d') => self.confirm_remove(),
+            code if self.pane == Pane::Categories => {
+                let mut index = self.category_index();
+                if Self::move_cursor(&mut index, self.categories.len(), code) {
+                    self.category = self.categories[index].category;
+                    self.cursor = 0;
+                    self.refresh();
+                }
+            }
+            code => {
+                if Self::move_cursor(&mut self.cursor, self.visible.len(), code) {
+                    self.refresh_decision();
+                }
+            }
+        }
+        Effect::None
+    }
+
+    fn toggle_current(&mut self) {
+        let Some(row) = self.current() else { return };
+        if row.action == Action::Never {
+            self.status = format!("This item will not be cleaned: {}", row.reason);
+            return;
+        }
+        let id = row.item.id.clone();
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+    }
+
+    /// Selects every visible item the policy allows without asking.
+    fn select_auto(&mut self) {
+        for &i in &self.visible {
+            let row = &self.rows[i];
+            if row.action == Action::Auto {
+                self.selected.insert(row.item.id.clone());
+            }
+        }
+    }
+
+    /// Opens the confirmation for the selection, or for the highlighted
+    /// item when nothing is selected.
+    fn confirm_remove(&mut self) {
+        let ids: Vec<String> = if self.selected.is_empty() {
+            match self.current() {
+                Some(row) if row.action != Action::Never => vec![row.item.id.clone()],
+                Some(row) => {
+                    self.status = format!("This item will not be cleaned: {}", row.reason);
+                    return;
+                }
+                None => {
+                    self.set_status("Nothing to remove.");
+                    return;
+                }
+            }
+        } else {
+            self.selected.iter().cloned().collect()
+        };
+        let chosen: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| ids.contains(&r.item.id))
+            .collect();
+        let visible: HashSet<&String> = self
+            .visible
+            .iter()
+            .map(|&i| &self.rows[i].item.id)
+            .collect();
+        let hidden = chosen
+            .iter()
+            .filter(|r| !visible.contains(&r.item.id))
+            .count();
+        let entries: Vec<(&Item, String)> = chosen
+            .iter()
+            .map(|r| {
+                let note = if r.action == Action::Ask {
+                    "needs approval"
+                } else {
+                    ""
+                };
+                (&r.item, note.to_owned())
+            })
+            .collect();
+        let mut lines = self.removal_lines(&entries);
+        let asks = chosen.iter().filter(|r| r.action == Action::Ask).count();
+        if asks > 0 {
+            lines.push(DialogLine::Text(format!(
+                "{} {} your approval; pressing y approves {}.",
+                count(asks),
+                if asks == 1 { "needs" } else { "need" },
+                if asks == 1 { "it" } else { "them" },
+            )));
+        }
+        if hidden > 0 {
+            lines.push(DialogLine::Text(format!(
+                "{} {} hidden by the current filter or category.",
+                count(hidden),
+                if hidden == 1 { "is" } else { "are" },
+            )));
+        }
+        self.modal = Some(Modal::Confirm(Confirm {
+            title: format!("Remove {}?", count(chosen.len())),
+            lines,
+            op: Op::Remove(ids),
+        }));
+    }
+
+    /// Groups items by how they will be removed, with counts and totals.
+    /// Shared by every dialog that removes something.
+    fn removal_lines(&self, items: &[(&Item, String)]) -> Vec<DialogLine> {
+        let config = &self.session.config;
+        let mut lines = Vec::new();
+        for mode in [RemoveMode::Delete, RemoveMode::Trash] {
+            let group: Vec<&(&Item, String)> = items
+                .iter()
+                .filter(|(i, _)| config.remove_mode(i.risk) == mode)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let bytes: u64 = group.iter().map(|(i, _)| i.bytes).sum();
+            lines.push(DialogLine::Heading(format!(
+                "{}: {}, {}",
+                match mode {
+                    RemoveMode::Delete => "Delete permanently (cannot be restored)",
+                    RemoveMode::Trash => "Move to Trash (restore with u in History)",
+                },
+                count(group.len()),
+                human_bytes(bytes)
+            )));
+            lines.extend(
+                group
+                    .iter()
+                    .take(GROUP_ROWS)
+                    .map(|(i, note)| DialogLine::Item {
+                        bytes: i.bytes,
+                        path: self.show(&i.path),
+                        note: note.clone(),
+                    }),
+            );
+            if group.len() > GROUP_ROWS {
+                lines.push(DialogLine::Text(format!(
+                    "  … and {} more",
+                    group.len() - GROUP_ROWS
+                )));
+            }
+        }
+        let total: u64 = items.iter().map(|(i, _)| i.bytes).sum();
+        lines.push(DialogLine::Text(format!(
+            "Total: {}, {}",
+            count(items.len()),
+            human_bytes(total)
+        )));
+        lines
+    }
+
+    fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(entry) = self.explore.entries.get(self.explore.cursor)
+                    && entry.is_dir
+                {
+                    return self.explore_to(entry.path.clone(), None);
+                }
+            }
+            KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(parent) = self.explore.path.parent() {
+                    let child = self.explore.path.clone();
+                    return self.explore_to(parent.to_path_buf(), Some(child));
+                }
+            }
+            code => {
+                Self::move_cursor(&mut self.explore.cursor, self.explore.entries.len(), code);
+            }
+        }
+        Effect::None
+    }
+
+    fn explore_to(&mut self, path: PathBuf, reselect: Option<PathBuf>) -> Effect {
+        self.explore.path.clone_from(&path);
+        self.explore.entries.clear();
+        self.explore.cursor = 0;
+        self.explore.loading = true;
+        self.explore.reselect = reselect;
+        Effect::Explore(path)
+    }
+
+    fn on_pending_key(&mut self, key: KeyEvent) -> Effect {
+        match key.code {
+            KeyCode::Char(' ') => {
+                if let Some(e) = self.pending.entries.get(self.pending.cursor) {
+                    let id = e.item.id.clone();
+                    if !self.pending.selected.remove(&id) {
+                        self.pending.selected.insert(id);
+                    }
+                }
+            }
+            KeyCode::Char('d') => self.confirm_pending(true),
+            KeyCode::Char('x') => self.confirm_pending(false),
+            code => {
+                Self::move_cursor(&mut self.pending.cursor, self.pending.entries.len(), code);
+            }
+        }
+        Effect::None
+    }
+
+    /// Approve or reject the selected entries, or the highlighted one.
+    fn confirm_pending(&mut self, approve: bool) {
+        let ids: Vec<String> = if self.pending.selected.is_empty() {
+            self.pending
+                .entries
+                .get(self.pending.cursor)
+                .map(|e| vec![e.item.id.clone()])
+                .unwrap_or_default()
+        } else {
+            self.pending.selected.iter().cloned().collect()
+        };
+        if ids.is_empty() {
+            self.set_status("No items are waiting for approval.");
+            return;
+        }
+        let entries: Vec<(&Item, String)> = self
+            .pending
+            .entries
+            .iter()
+            .filter(|e| ids.contains(&e.item.id))
+            .map(|e| (&e.item, e.reason.clone()))
+            .collect();
+        let (title, lines, op) = if approve {
+            (
+                format!("Approve and remove {}?", count(ids.len())),
+                self.removal_lines(&entries),
+                Op::Approve(ids),
+            )
+        } else {
+            let lines = entries
+                .iter()
+                .map(|(i, reason)| DialogLine::Item {
+                    bytes: i.bytes,
+                    path: self.show(&i.path),
+                    note: reason.clone(),
+                })
+                .collect();
+            (
+                format!("Reject {}? Nothing is removed.", count(ids.len())),
+                lines,
+                Op::Reject(ids),
+            )
+        };
+        self.modal = Some(Modal::Confirm(Confirm { title, lines, op }));
+    }
+
+    fn on_history_key(&mut self, key: KeyEvent) -> Effect {
+        match key.code {
+            KeyCode::Char('u') => {
+                let Some(op) = self.history.ops.get(self.history.cursor) else {
+                    return Effect::None;
+                };
+                let restorable = self.history.restorable(op);
+                if restorable.is_empty() {
+                    self.set_status("Nothing in this operation can be restored.");
+                    return Effect::None;
+                }
+                let lines = restorable
+                    .iter()
+                    .map(|e| DialogLine::Item {
+                        bytes: e.bytes,
+                        path: self.show(&e.path),
+                        note: String::new(),
+                    })
+                    .collect();
+                self.modal = Some(Modal::Confirm(Confirm {
+                    title: format!("Put back {} from the Trash?", count(restorable.len())),
+                    lines,
+                    op: Op::Restore(op.op_id.clone()),
+                }));
+            }
+            code => {
+                Self::move_cursor(&mut self.history.cursor, self.history.ops.len(), code);
+            }
+        }
+        Effect::None
+    }
+
+    // ------------------------------------------------------ operations ----
+
+    /// Runs a confirmed operation with human authority (the TUI only runs on
+    /// an interactive terminal) and reports the result in a notice. Returns
+    /// a rescan when the operation changed what is on disk elsewhere.
+    pub fn run(&mut self, op: Op) -> Effect {
+        let (rescan, result) = match op {
+            Op::Remove(ids) => (false, self.remove(&ids)),
+            Op::Approve(ids) => (
+                true,
+                self.session
+                    .approve_pending(&ids, false, &Actor::Human, self.now)
+                    .map(|r| self.outcome_lines(&r.apply.results, r.apply.freed_bytes))
+                    .map_err(|e| e.to_string()),
+            ),
+            Op::Reject(ids) => (
+                false,
+                self.session
+                    .reject_pending(&ids, false, &Actor::Human)
+                    .map(|taken| {
+                        (
+                            true,
+                            vec![DialogLine::Text(format!(
+                                "Rejected {}; nothing was removed.",
+                                count(taken.len())
+                            ))],
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
+            ),
+            Op::Restore(op_id) => (
+                true,
+                self.session
+                    .restore(Some(&op_id), &Actor::Human, self.now)
+                    .map(|r| {
+                        let restored = r
+                            .results
+                            .iter()
+                            .filter(|x| x.outcome == RestoreOutcome::Restored)
+                            .count();
+                        let failed = r
+                            .results
+                            .iter()
+                            .filter(|x| matches!(x.outcome, RestoreOutcome::Failed { .. }))
+                            .count();
+                        let skipped = r.results.len() - restored - failed;
+                        let mut lines = vec![DialogLine::Text(format!(
+                            "Put back {restored} of {}.",
+                            count(r.results.len())
+                        ))];
+                        if skipped > 0 {
+                            lines.push(DialogLine::Text(format!(
+                                "{} cannot come back (deleted permanently or not a cleanup location).",
+                                count(skipped)
+                            )));
+                        }
+                        // Problems first: they are what the user must act on.
+                        let mut rows: Vec<_> = r.results.iter().collect();
+                        rows.sort_by_key(|x| x.outcome == RestoreOutcome::Restored);
+                        lines.extend(rows.iter().map(|x| DialogLine::Item {
+                            bytes: 0,
+                            path: self.show(&x.path),
+                            note: match &x.outcome {
+                                RestoreOutcome::Restored => "put back".to_owned(),
+                                RestoreOutcome::NotRestorable { reason } => reason.clone(),
+                                RestoreOutcome::Failed { error } => error.clone(),
+                            },
+                        }));
+                        (failed == 0, lines)
+                    })
+                    .map_err(|e| e.to_string()),
+            ),
+        };
+        let (title, lines) = match result {
+            Ok((true, lines)) => ("Done".to_owned(), lines),
+            Ok((false, lines)) => ("Finished with problems".to_owned(), lines),
+            Err(e) => ("Failed".to_owned(), vec![DialogLine::Text(e)]),
+        };
+        self.modal = Some(Modal::Notice { title, lines });
+        self.reload_pending();
+        self.reload_history();
+        if rescan && !self.scanning {
+            self.scanning = true;
+            Effect::Scan
+        } else {
+            Effect::None
+        }
+    }
+
+    fn remove(&mut self, ids: &[String]) -> Result<(bool, Vec<DialogLine>), String> {
+        let items: Vec<Item> = self.rows.iter().map(|r| r.item.clone()).collect();
+        let policy = self.session.policy().map_err(|e| e.to_string())?;
+        let plan = Plan::build(
+            &self.session.env,
+            &self.session.config,
+            &policy,
+            &items,
+            &Selection::Ids(ids.to_vec()),
+            self.now,
+        )
+        .map_err(|e| e.to_string())?;
+        let report = self
+            .session
+            .apply(&plan, &Actor::Human, false, self.now)
+            .map_err(|e| e.to_string())?;
+        let removed: HashSet<&String> = report
+            .results
+            .iter()
+            .filter(|r| r.outcome.removed())
+            .map(|r| &r.item_id)
+            .collect();
+        self.rows.retain(|r| !removed.contains(&r.item.id));
+        self.selected.retain(|id| !removed.contains(id));
+        self.refresh();
+        Ok(self.outcome_lines(&report.results, report.freed_bytes))
+    }
+
+    /// A summary line plus one line per item that was not removed.
+    fn outcome_lines(
+        &self,
+        results: &[raccoon_core::exec::ItemResult],
+        freed: u64,
+    ) -> (bool, Vec<DialogLine>) {
+        let mut lines = vec![DialogLine::Text(format!("Freed {}.", human_bytes(freed)))];
+        let mut ok = true;
+        for r in results {
+            let note = match &r.outcome {
+                Outcome::Deleted | Outcome::Trashed { .. } => continue,
+                Outcome::Refused { reason }
+                | Outcome::ChangedSincePlan { detail: reason }
+                | Outcome::Failed { error: reason }
+                | Outcome::NeedsApproval { reason } => reason.clone(),
+                other => other.kind().as_str().replace('_', " "),
+            };
+            ok = false;
+            lines.push(DialogLine::Item {
+                bytes: r.bytes,
+                path: self.show(&r.path),
+                note,
+            });
+        }
+        let deleted = results
+            .iter()
+            .filter(|r| r.outcome == Outcome::Deleted)
+            .count();
+        let trashed = results
+            .iter()
+            .filter(|r| matches!(r.outcome, Outcome::Trashed { .. }))
+            .count();
+        lines.insert(
+            1,
+            DialogLine::Text(format!(
+                "Removed {} of {}: {deleted} deleted, {trashed} moved to Trash.",
+                deleted + trashed,
+                count(results.len())
+            )),
+        );
+        (ok, lines)
+    }
+
+    pub fn show(&self, path: &Path) -> String {
+        raccoon_core::util::sanitize_display(&self.session.env.display(path))
+    }
+}
+
+/// Item rows listed per group in a dialog; headings, totals and notes are
+/// always shown so the decision never depends on scrolling.
+const GROUP_ROWS: usize = 5;
+
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// Outcome counts as words, e.g. "deleted 2, needs approval 1".
+pub fn outcome_summary(counts: &std::collections::BTreeMap<OutcomeKind, usize>) -> String {
+    counts
+        .iter()
+        .map(|(k, v)| format!("{} {v}", k.as_str().replace('_', " ")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

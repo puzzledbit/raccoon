@@ -38,15 +38,7 @@ pub fn error(code: &str, message: &str) -> anyhow::Result<()> {
     )
 }
 
-/// The canonical (serde) name of a value, e.g. `per-directory` or
-/// `ai-models`, so human output uses the same words as config and JSON.
-pub fn name<T: Serialize>(value: &T) -> String {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(s)) => s,
-        Ok(other) => other.to_string(),
-        Err(e) => format!("<{e}>"),
-    }
-}
+pub use raccoon_core::util::serde_name as name;
 
 /// A plain-text table. Cells are sanitized so file names cannot inject
 /// terminal escape sequences.

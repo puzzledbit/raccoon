@@ -41,12 +41,17 @@ pub enum RestoreError {
 
 /// Restores the removals of `op_id`, or of the most recent operation that
 /// still has restorable items.
-pub fn restore(
+///
+/// `destination_ok` vets each journal entry's original path before anything
+/// is moved back; journal contents are not trusted. Only `Session` calls
+/// this, so the human-only check cannot be skipped.
+pub(crate) fn restore(
     journal: &Journal,
     remover: &dyn Remover,
     op_id: Option<&str>,
     actor: &Actor,
     now: i64,
+    destination_ok: &dyn Fn(&Entry) -> Result<(), String>,
 ) -> Result<RestoreReport, RestoreError> {
     let entries = journal.read().map_err(RestoreError::Journal)?.entries;
     let restored: HashSet<(&str, &str)> = entries
@@ -88,10 +93,13 @@ pub fn restore(
         let outcome = match &entry.outcome {
             Outcome::Trashed {
                 trash_path: Some(trashed),
-            } => match remover.untrash(trashed, &entry.path) {
-                Ok(()) => RestoreOutcome::Restored,
-                Err(e) => RestoreOutcome::Failed {
-                    error: e.to_string(),
+            } => match destination_ok(entry) {
+                Err(reason) => RestoreOutcome::NotRestorable { reason },
+                Ok(()) => match remover.untrash(trashed, &entry.path) {
+                    Ok(()) => RestoreOutcome::Restored,
+                    Err(e) => RestoreOutcome::Failed {
+                        error: e.to_string(),
+                    },
                 },
             },
             Outcome::Trashed { trash_path: None } => RestoreOutcome::NotRestorable {
@@ -180,7 +188,7 @@ mod tests {
             ))
             .unwrap();
 
-        let report = restore(&journal, &remover, None, &Actor::Human, 2).unwrap();
+        let report = restore(&journal, &remover, None, &Actor::Human, 2, &|_| Ok(())).unwrap();
         assert_eq!(report.op_id, "op1");
         assert_eq!(report.results[0].outcome, RestoreOutcome::Restored);
         assert!(matches!(
@@ -190,7 +198,10 @@ mod tests {
         assert!(original.join("f").exists());
 
         // The trashed item is restored only once.
-        let again = restore(&journal, &remover, Some("op1"), &Actor::Human, 3).unwrap();
+        let again = restore(&journal, &remover, Some("op1"), &Actor::Human, 3, &|_| {
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(again.results.len(), 1);
         assert!(matches!(
             again.results[0].outcome,
@@ -217,7 +228,7 @@ mod tests {
                 },
             ))
             .unwrap();
-        let report = restore(&journal, &remover, None, &Actor::Human, 2).unwrap();
+        let report = restore(&journal, &remover, None, &Actor::Human, 2, &|_| Ok(())).unwrap();
         assert!(matches!(
             report.results[0].outcome,
             RestoreOutcome::Failed { .. }
@@ -230,11 +241,11 @@ mod tests {
         let journal = Journal::new(&dir.path().join("journal.jsonl"));
         let remover = FakeRemover::new(&dir.path().join("trash"));
         assert!(matches!(
-            restore(&journal, &remover, None, &Actor::Human, 1),
+            restore(&journal, &remover, None, &Actor::Human, 1, &|_| Ok(())),
             Err(RestoreError::Nothing)
         ));
         assert!(matches!(
-            restore(&journal, &remover, Some("x"), &Actor::Human, 1),
+            restore(&journal, &remover, Some("x"), &Actor::Human, 1, &|_| Ok(())),
             Err(RestoreError::UnknownOp(_))
         ));
     }

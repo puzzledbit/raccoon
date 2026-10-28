@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 raccoon-core.workspace = true
+raccoon-tui = { path = "../raccoon-tui", version = "0.1.0" }
 anyhow.workspace = true
 clap.workspace = true
 clap_complete = "4.6.11"

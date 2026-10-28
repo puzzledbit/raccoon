@@ -14,18 +14,34 @@ pub trait Remover: Sync {
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()>;
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemRemover;
+/// Permanently deletes a directory tree (or file) without following
+/// symlinks: std's `remove_dir_all` is safe here since CVE-2022-21658.
+pub fn delete_tree(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// The system trash of the user whose home is `home`.
+#[derive(Debug, Clone)]
+pub struct SystemRemover {
+    home: PathBuf,
+}
+
+impl SystemRemover {
+    pub fn new(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+        }
+    }
+}
 
 impl Remover for SystemRemover {
     fn delete(&self, path: &Path) -> io::Result<()> {
-        // std's remove_dir_all does not follow symlinks (CVE-2022-21658 fix).
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        }
+        delete_tree(path)
     }
 
     fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
@@ -33,8 +49,32 @@ impl Remover for SystemRemover {
     }
 
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()> {
-        platform::untrash(trashed, original)
+        platform::untrash(&self.home, trashed, original)
     }
+}
+
+/// Resolves the directory a trashed item sits in. Journal entries are
+/// untrusted, so `..`/`.` components and symlinked items are refused and
+/// the parent is canonicalized before it is compared with a trash location.
+fn trash_parent(trashed: &Path) -> io::Result<PathBuf> {
+    let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
+    if !trashed.is_absolute()
+        || trashed.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(invalid("trash path is not normalized"));
+    }
+    if std::fs::symlink_metadata(trashed)?.file_type().is_symlink() {
+        return Err(invalid("trashed item is a symlink"));
+    }
+    trashed
+        .parent()
+        .ok_or_else(|| invalid("trash path has no parent"))?
+        .canonicalize()
 }
 
 /// Moves items into a directory owned by raccoon instead of the system
@@ -54,7 +94,7 @@ impl PrivateTrash {
 
 impl Remover for PrivateTrash {
     fn delete(&self, path: &Path) -> io::Result<()> {
-        SystemRemover.delete(path)
+        delete_tree(path)
     }
 
     fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
@@ -70,7 +110,7 @@ impl Remover for PrivateTrash {
     }
 
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()> {
-        if !trashed.starts_with(&self.dir) {
+        if Some(trash_parent(trashed)?) != self.dir.canonicalize().ok() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not in raccoon's trash",
@@ -114,13 +154,18 @@ mod platform {
             .map(|p| PathBuf::from(p.to_string())))
     }
 
-    pub fn untrash(trashed: &Path, original: &Path) -> io::Result<()> {
-        // Journal entries are only trusted to point into a trash folder
-        // (`~/.Trash` or a volume's `.Trashes`).
-        let in_trash = trashed
-            .components()
-            .any(|c| c.as_os_str() == ".Trash" || c.as_os_str() == ".Trashes");
-        if !in_trash {
+    /// Restores only items sitting directly in `~/.Trash` or in a volume's
+    /// `/Volumes/<name>/.Trashes/<uid>`.
+    pub fn untrash(home: &Path, trashed: &Path, original: &Path) -> io::Result<()> {
+        let parent = super::trash_parent(trashed)?;
+        let home_trash = home.join(".Trash").canonicalize().ok();
+        let volume_trash = parent
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".Trashes"))
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .is_some_and(|p| p == Path::new("/Volumes"));
+        if Some(&parent) != home_trash.as_ref() && !volume_trash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a trash location",
@@ -149,7 +194,9 @@ mod platform {
         Ok(found.map(|i| PathBuf::from(i.id)))
     }
 
-    pub fn untrash(trashed: &Path, original: &Path) -> io::Result<()> {
+    /// The freedesktop trash is looked up by entry id, so only real trash
+    /// entries can be restored; `home` is not needed.
+    pub fn untrash(_home: &Path, trashed: &Path, original: &Path) -> io::Result<()> {
         if std::fs::symlink_metadata(original).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -201,7 +248,7 @@ pub mod testing {
     impl super::Remover for FakeRemover {
         fn delete(&self, path: &Path) -> io::Result<()> {
             self.check_fail()?;
-            super::SystemRemover.delete(path)
+            super::delete_tree(path)
         }
 
         fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
@@ -234,7 +281,7 @@ mod tests {
         let victim = dir.path().join("victim");
         std::fs::create_dir(&victim).unwrap();
         symlink(outside.path(), victim.join("link")).unwrap();
-        SystemRemover.delete(&victim).unwrap();
+        delete_tree(&victim).unwrap();
         assert!(!victim.exists());
         assert!(outside.path().join("keep").exists());
     }
@@ -247,12 +294,54 @@ mod tests {
         let victim = dir.path().join("raccoon-trash-test");
         std::fs::create_dir(&victim).unwrap();
         std::fs::write(victim.join("f"), b"x").unwrap();
-        let trashed = SystemRemover
-            .trash(&victim)
-            .unwrap()
-            .expect("trash location");
+        let remover = SystemRemover::new(Path::new(&std::env::var("HOME").unwrap()));
+        let trashed = remover.trash(&victim).unwrap().expect("trash location");
         assert!(!victim.exists());
-        SystemRemover.untrash(&trashed, &victim).unwrap();
+        remover.untrash(&trashed, &victim).unwrap();
         assert!(victim.join("f").exists());
+    }
+
+    #[test]
+    fn private_trash_refuses_paths_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = PrivateTrash::new(&dir.path().join("trash"));
+        let item = dir.path().join("item");
+        std::fs::create_dir(&item).unwrap();
+        let trashed = trash.trash(&item).unwrap().unwrap();
+
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"x").unwrap();
+        let escape = dir.path().join("trash/../secret");
+        let moved = dir.path().join("moved");
+        assert!(trash.untrash(&escape, &moved).is_err());
+        assert!(trash.untrash(&secret, &moved).is_err());
+        assert!(secret.exists() && !moved.exists());
+
+        trash.untrash(&trashed, &item).unwrap();
+        assert!(item.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_restore_refuses_non_trash_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("x/.Trash")).unwrap();
+        let secret = home.join("secret");
+        std::fs::write(&secret, b"x").unwrap();
+        let remover = SystemRemover::new(&home);
+        let moved = home.join("moved");
+        for trashed in [
+            home.join("x/.Trash/../../secret"),
+            secret.clone(),
+            home.join("x/.Trash"),
+        ] {
+            assert!(
+                remover.untrash(&trashed, &moved).is_err(),
+                "{}",
+                trashed.display()
+            );
+        }
+        assert!(secret.exists() && !moved.exists());
     }
 }

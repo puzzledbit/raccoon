@@ -63,16 +63,31 @@ fn terminal_actor(client: &str) -> Actor {
 }
 
 pub fn run(cli: Cli) -> anyhow::Result<Exit> {
-    if let Command::Completions { shell } = cli.command {
-        clap_complete::generate(shell, &mut Cli::command(), "raccoon", &mut io::stdout());
-        return Ok(Exit::Ok);
-    }
+    let command = match cli.command {
+        Some(Command::Completions { shell }) => {
+            clap_complete::generate(shell, &mut Cli::command(), "raccoon", &mut io::stdout());
+            return Ok(Exit::Ok);
+        }
+        Some(command) => command,
+        None if !cli.json && io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            Command::Tui(ScanArgs::defaults())
+        }
+        None if cli.json => {
+            output::error("usage", "a subcommand is required; see `raccoon --help`")?;
+            return Ok(Exit::Usage);
+        }
+        None => {
+            Cli::command().print_help()?;
+            return Ok(Exit::Usage);
+        }
+    };
     let session = Session::load(Env::from_process()?)?;
     let mut ctx = Ctx {
         session,
         json: cli.json,
     };
-    match cli.command {
+    match command {
+        Command::Tui(args) => tui_cmd(ctx, &args),
         Command::Scan(args) => scan_cmd(&ctx, &args),
         Command::Explore { path, limit } => explore_cmd(&ctx, path.as_deref(), limit),
         Command::Plan(args) => plan_cmd(&ctx, &args),
@@ -104,6 +119,33 @@ fn mode_label(mode: RemoveMode) -> &'static str {
         RemoveMode::Delete => "delete permanently",
         RemoveMode::Trash => "move to Trash",
     }
+}
+
+// ----------------------------------------------------------------- tui ----
+
+fn tui_cmd(ctx: Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
+    if ctx.json {
+        bail!("the TUI has no JSON mode; use `raccoon scan --json`");
+    }
+    let roots = args
+        .roots
+        .iter()
+        .map(|r| ctx.resolve(r).context("scan root"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let Some(id) = args
+        .rules
+        .iter()
+        .find(|id| ctx.session.catalog.get(id).is_none())
+    {
+        bail!("unknown rule {id:?}; see `raccoon rules`");
+    }
+    let options = raccoon_tui::Options {
+        roots,
+        min_bytes: args.min_size,
+        rules: (!args.rules.is_empty()).then(|| args.rules.iter().cloned().collect()),
+    };
+    raccoon_tui::run(ctx.session, &options)?;
+    Ok(Exit::Ok)
 }
 
 // ---------------------------------------------------------------- scan ----

@@ -14,6 +14,7 @@ use crate::journal::{Journal, OutcomeKind};
 use crate::pending::{PendingEntry, PendingStore};
 use crate::plan::{Plan, PlanError, Selection};
 use crate::policy::{Decided, Policy};
+use crate::protect;
 use crate::remove::{PrivateTrash, Remover, SystemRemover};
 use crate::restore::{self, RestoreError, RestoreReport};
 use crate::rules::Catalog;
@@ -112,7 +113,7 @@ impl Session {
         if self.env.isolated {
             Box::new(PrivateTrash::new(&self.env.private_trash_dir()))
         } else {
-            Box::new(SystemRemover)
+            Box::new(SystemRemover::new(&self.env.home))
         }
     }
 
@@ -263,13 +264,45 @@ impl Session {
         actor: &Actor,
         now: i64,
     ) -> Result<RestoreReport, SessionError> {
+        if !actor.is_human() {
+            return Err(SessionError::NotHuman("restoring trashed items"));
+        }
         let remover = self.remover();
+        // The original path must still be somewhere raccoon would clean:
+        // a known rule, matching the path, and outside every protection.
+        let destination_ok = |entry: &crate::journal::Entry| {
+            let rule = self
+                .catalog
+                .get(&entry.rule_id)
+                .ok_or_else(|| format!("unknown rule {}", entry.rule_id))?;
+            protect::check_static(&self.env, &entry.path, rule.is_project_artifact())
+                .map_err(|r| r.to_string())?;
+            // The checks above read the path as text; a symlinked ancestor
+            // would send the item somewhere else.
+            let parent = entry.path.parent().ok_or("destination has no parent")?;
+            if parent.canonicalize().ok().as_deref() != Some(parent) {
+                return Err(format!(
+                    "{} goes through a symlink",
+                    self.env.display(parent)
+                ));
+            }
+            if rule.matches_path(&self.env, &entry.path) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} is not a {} location",
+                    self.env.display(&entry.path),
+                    rule.id
+                ))
+            }
+        };
         Ok(restore::restore(
             &self.journal(),
             remover.as_ref(),
             op_id,
             actor,
             now,
+            &destination_ok,
         )?)
     }
 }
@@ -420,5 +453,88 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!(left[0].item.path.ends_with("ml/venv"));
         assert_ne!(left[0].reason, "");
+    }
+
+    #[test]
+    fn restore_is_human_only_and_vets_destinations() {
+        let (_d, s) = session();
+        assert!(matches!(
+            s.restore(None, &Actor::agent("t"), 0),
+            Err(SessionError::NotHuman(_))
+        ));
+        assert!(matches!(
+            s.restore(None, &Actor::Human, 0),
+            Err(SessionError::Restore(crate::restore::RestoreError::Nothing))
+        ));
+
+        // A journal entry crafted to put a trashed file somewhere raccoon
+        // never cleans is refused.
+        let trash = s.env.private_trash_dir();
+        fs::create_dir_all(&trash).unwrap();
+        let payload = trash.join("payload");
+        fs::write(&payload, b"x").unwrap();
+        let target = s.env.home.join("Library/LaunchAgents/evil.plist");
+        s.journal()
+            .append(&crate::journal::Entry {
+                op_id: "op".to_owned(),
+                at: 1,
+                actor: Actor::Human,
+                item_id: "i".to_owned(),
+                path: target.clone(),
+                rule_id: "node-modules".to_owned(),
+                risk: crate::rules::Risk::Regenerable,
+                bytes: 1,
+                outcome: crate::journal::Outcome::Trashed {
+                    trash_path: Some(payload.clone()),
+                },
+            })
+            .unwrap();
+        let report = s.restore(Some("op"), &Actor::Human, 2).unwrap();
+        assert!(matches!(
+            report.results[0].outcome,
+            crate::restore::RestoreOutcome::NotRestorable { .. }
+        ));
+        assert!(payload.exists() && !target.exists());
+    }
+
+    #[test]
+    fn restore_refuses_destinations_behind_a_symlinked_folder() {
+        let (_d, s) = session();
+        let home = &s.env.home;
+        let trash = s.env.private_trash_dir();
+        fs::create_dir_all(&trash).unwrap();
+        let payload = trash.join("payload");
+        fs::create_dir(&payload).unwrap();
+        // ~/proj/link -> ~/.ssh, with a planted marker so the path matches
+        // the node-modules rule textually.
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/package.json"), b"{}").unwrap();
+        fs::create_dir_all(home.join("proj")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("proj/link")).unwrap();
+        s.journal()
+            .append(&crate::journal::Entry {
+                op_id: "op".to_owned(),
+                at: 1,
+                actor: Actor::Human,
+                item_id: "i".to_owned(),
+                path: home.join("proj/link/node_modules"),
+                rule_id: "node-modules".to_owned(),
+                risk: crate::rules::Risk::Regenerable,
+                bytes: 1,
+                outcome: crate::journal::Outcome::Trashed {
+                    trash_path: Some(payload.clone()),
+                },
+            })
+            .unwrap();
+        let report = s.restore(Some("op"), &Actor::Human, 2).unwrap();
+        assert!(
+            matches!(
+                &report.results[0].outcome,
+                crate::restore::RestoreOutcome::NotRestorable { reason } if reason.contains("symlink")
+            ),
+            "{report:?}"
+        );
+        assert!(payload.exists());
+        assert!(!home.join(".ssh/node_modules").exists());
     }
 }

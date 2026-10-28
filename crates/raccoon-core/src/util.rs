@@ -90,6 +90,16 @@ pub fn is_dataless(_meta: &fs::Metadata) -> bool {
     false
 }
 
+/// The canonical (serde) name of a value, e.g. `per-directory` or
+/// `ai-models`, so every frontend uses the same words as config and JSON.
+pub fn serde_name<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(e) => format!("<{e}>"),
+    }
+}
+
 /// Strips control characters and bidirectional overrides so untrusted text
 /// (file names, tool output) cannot drive the terminal or disguise itself.
 pub fn sanitize_display(text: &str) -> String {

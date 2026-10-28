@@ -18,10 +18,13 @@ These are enforced by the binary, not by documentation or prompts. Each has test
    - build directories that contain git-tracked files or a nested git repository;
    - anything that contains a mount point.
 
+   Restore only moves items back from a canonical trash location (`~/.Trash`, a volume's `.Trashes`, or raccoon's private trash); journal paths with `..` are refused. The destination must still be a location raccoon cleans (its rule matches and it passes the protections), so a forged journal entry cannot place a file elsewhere.
+
    Items whose contents could not be fully inspected (unreadable, or iCloud cloud-only) always need a human.
 
    In Documents, Desktop, Downloads and the media folders, only rule-matched build artifacts can ever be removed.
-2. **Agents get less authority than a human.** A caller without an interactive terminal is an agent. So is anything using `--as-agent` or a plan piped on stdin. An agent can remove only items whose policy action is `auto`. Approving or rejecting queued items and recording remembered answers need a human. The check is in the core library (`Session`), so every frontend inherits it.
+2. **Agents get less authority than a human.** A caller without an interactive terminal is an agent. So is anything using `--as-agent` or a plan piped on stdin. An agent can remove only items whose policy action is `auto`. Approving or rejecting queued items, recording remembered answers, and restoring from the trash need a human. The check is in the core library (`Session`), so every frontend inherits it.
+   The TUI accepts a removal only on a plain `y` typed after the confirmation appears: keys typed before it, modifier combinations and pasted text cannot confirm.
 3. **Plans are re-validated.** Before removing anything, each item is checked again:
    - its path must still match its rule and pass the protections;
    - its directory identity (device, inode, mtime) must match what the scan recorded;
@@ -46,7 +49,6 @@ The owner accepted these on 2026-10-28 (gates G-M1-R1 and G-M1-ACC).
 - **Plan hashes detect edits, not authorship.** A plan's hash shows whether it changed. It does not prove who made it. This is acceptable because everything is re-validated at apply time (guarantee 3).
 - **Config rules are trusted.** Rules in your own config are trusted, within the protections above.
 - **Linux** is not yet verified in CI.
-- **Journal paths on restore (SEC-11b).** A hand-edited journal entry containing `..` can make `restore` move a file within the home directory; nothing is deleted. Scheduled to be fixed at the start of M2: canonicalize the path, require a trash location, and make restore human-only.
 
 ## `RACCOON_HOME`
 

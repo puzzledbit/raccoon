@@ -34,12 +34,15 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Without a subcommand, raccoon opens the TUI on a terminal.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Open the interactive terminal UI (the default on a terminal).
+    Tui(ScanArgs),
     /// Scan for cleanup candidates and show what the policy would do.
     #[command(after_help = GLOSSARY)]
     Scan(ScanArgs),
@@ -94,6 +97,31 @@ pub struct ScanArgs {
     pub rules: Vec<String>,
 }
 
+impl ScanArgs {
+    /// The arguments of a bare `raccoon tui`, with clap's own defaults.
+    pub fn defaults() -> Self {
+        let cli = Cli::parse_from(["raccoon", "tui"]);
+        match cli.command {
+            Some(Command::Tui(args)) => args,
+            _ => unreachable!("`raccoon tui` parses to the Tui command"),
+        }
+    }
+}
+
+/// Agent names end up in history and on screen: keep them short and plain.
+fn parse_client(raw: &str) -> Result<String, String> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(raw.to_owned())
+    } else {
+        Err("use 1-32 letters, digits, '.', '_' or '-'".to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SelectMode {
     /// Items the policy allows without asking.
@@ -128,7 +156,7 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub as_agent: bool,
     /// Name recorded for the agent in history and the pending queue.
-    #[arg(long, default_value = "cli")]
+    #[arg(long, default_value = "cli", value_parser = parse_client)]
     pub client: String,
     /// Show what would happen without removing anything.
     #[arg(long)]
@@ -223,6 +251,21 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn tui_defaults_match_clap() {
+        let args = ScanArgs::defaults();
+        assert_eq!(args.min_size, 1024 * 1024);
+        assert!(args.roots.is_empty() && args.rules.is_empty());
+    }
+
+    #[test]
+    fn client_names_are_restricted() {
+        assert!(parse_client("claude-code_1.0").is_ok());
+        assert!(parse_client("bot\u{202E}x").is_err());
+        assert!(parse_client("").is_err());
+        assert!(parse_client(&"a".repeat(33)).is_err());
     }
 
     #[test]
