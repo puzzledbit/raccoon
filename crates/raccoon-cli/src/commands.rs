@@ -10,18 +10,16 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use clap::CommandFactory;
 use raccoon_core::config::{Action, Config, Profile, Remembered, RemoveMode};
-use raccoon_core::exec::{Actor, ApplyReport};
-use raccoon_core::journal::{Outcome, OutcomeKind, operations};
+use raccoon_core::document::{ExplainDocument, ExploreDocument, HistoryDocument, ScanDocument};
+use raccoon_core::exec::{Actor, ApplyReport, approval_command};
+use raccoon_core::journal::{Outcome, OutcomeKind};
 use raccoon_core::plan::{Plan, Selection};
-use raccoon_core::policy::Decided;
 use raccoon_core::restore::{RestoreError, RestoreOutcome};
 use raccoon_core::rules::Matcher;
-use raccoon_core::scan::{self, ScanOptions, ScanReport};
+use raccoon_core::scan::{ScanOptions, ScanReport};
 use raccoon_core::session::{SessionError, Totals};
-use raccoon_core::size::Progress;
 use raccoon_core::util::{human_bytes, now, sanitize_display, write_private_atomic};
-use raccoon_core::{Env, Session, explore};
-use serde::Serialize;
+use raccoon_core::{Env, Session};
 
 use crate::Exit;
 use crate::args::{
@@ -68,6 +66,9 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
             clap_complete::generate(shell, &mut Cli::command(), "raccoon", &mut io::stdout());
             return Ok(Exit::Ok);
         }
+        // The server reports config problems per call, as error documents
+        // an agent can relay, rather than failing before the handshake.
+        Some(Command::Mcp) => return mcp_cmd(Env::from_process()?),
         Some(command) => command,
         None if !cli.json && io::stdin().is_terminal() && io::stdout().is_terminal() => {
             Command::Tui(ScanArgs::defaults())
@@ -102,7 +103,7 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         Command::Restore { op_id } => restore_cmd(&ctx, op_id.as_deref()),
         Command::Policy { action } => policy_cmd(&mut ctx, action),
         Command::Rules => rules_cmd(&ctx),
-        Command::Completions { .. } => unreachable!("handled above"),
+        Command::Mcp | Command::Completions { .. } => unreachable!("handled above"),
     }
 }
 
@@ -199,37 +200,19 @@ fn print_warnings(ctx: &Ctx, report: &ScanReport) {
 fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
     let report = run_scan(ctx, args)?;
     let policy = ctx.session.policy()?;
-    let items = policy.decide_all(&report.items, now());
-    let totals = Totals::of(&items);
-
+    let doc = ScanDocument::new(&report, &policy, now());
     if ctx.json {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            roots: &'a [PathBuf],
-            items: &'a [Decided<'a>],
-            warnings: &'a [scan::ScanWarning],
-            totals: &'a Totals,
-            elapsed_ms: u64,
-        }
-        output::json(
-            "scan",
-            &Out {
-                roots: &report.roots,
-                items: &items,
-                warnings: &report.warnings,
-                totals: &totals,
-                elapsed_ms: report.elapsed_ms,
-            },
-        )?;
+        output::json("scan", &doc)?;
         return Ok(Exit::Ok);
     }
+    let (items, totals) = (&doc.items, &doc.totals);
 
     if items.is_empty() {
         println!("Nothing to clean.");
         return Ok(Exit::Ok);
     }
     let mut table = Table::new(&["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"]).right_align(&[1]);
-    for d in &items {
+    for d in items {
         table.row([
             d.item.id.clone(),
             human_bytes(d.item.bytes),
@@ -241,7 +224,7 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
     }
     table.print();
     println!();
-    print_totals(&totals);
+    print_totals(totals);
     println!(
         "Scanned in {:.1}s. Sizes are estimates; clones and hard links may free less.",
         Duration::from_millis(report.elapsed_ms).as_secs_f64()
@@ -278,25 +261,15 @@ fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize) -> anyhow::Result<E
         Some(p) => ctx.resolve(p).context("explore")?,
         None => ctx.env().home.clone(),
     };
-    let mut entries = explore::children(&dir, &Progress::default(), &AtomicBool::new(false))
+    let doc = ExploreDocument::measure(&dir, limit, &AtomicBool::new(false))
         .with_context(|| format!("cannot read {}", dir.display()))?;
-    let total: u64 = entries.iter().map(|e| e.bytes).sum();
-    let total_entries = entries.len();
-    entries.truncate(limit);
     if ctx.json {
-        output::json(
-            "explore",
-            &serde_json::json!({
-                "path": dir,
-                "total_bytes": total,
-                "total_entries": total_entries,
-                "entries": entries,
-            }),
-        )?;
+        output::json("explore", &doc)?;
         return Ok(Exit::Ok);
     }
+    let (entries, total, total_entries) = (&doc.entries, doc.total_bytes, doc.total_entries);
     let mut table = Table::new(&["SIZE", "FILES", "PATH"]).right_align(&[0, 1]);
-    for e in &entries {
+    for e in entries {
         let suffix = if e.is_dir { "/" } else { "" };
         table.row([
             human_bytes(e.bytes),
@@ -314,19 +287,6 @@ fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize) -> anyhow::Result<E
 }
 
 // ------------------------------------------------------------- suggest ----
-
-/// One item in `raccoon suggest` output; `verdict` is absent when the model
-/// gave no answer for it.
-#[derive(Serialize)]
-struct SuggestRow<'a> {
-    item_id: &'a str,
-    path: &'a Path,
-    bytes: u64,
-    action: Action,
-    verdict: Option<raccoon_ai::Verdict>,
-    confidence: Option<f32>,
-    reason: &'a str,
-}
 
 /// The advisor for this call, enforcing who may send data off the machine.
 fn choose_advisor(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Box<dyn raccoon_ai::Advisor>> {
@@ -397,73 +357,36 @@ fn suggest_cmd(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Exit> {
         )?)
     };
 
-    let mut rows: Vec<SuggestRow<'_>> = Vec::new();
-    if let Some(answer) = &answer {
-        let asked: Vec<&str> = answer
-            .suggestions
-            .iter()
-            .map(|s| s.item_id.as_str())
-            .chain(answer.unanswered.iter().map(String::as_str))
-            .collect();
-        for d in decided
-            .iter()
-            .filter(|d| asked.contains(&d.item.id.as_str()))
-        {
-            let s = answer.suggestions.iter().find(|s| s.item_id == d.item.id);
-            rows.push(SuggestRow {
-                item_id: &d.item.id,
-                path: &d.item.path,
-                bytes: d.item.bytes,
-                action: d.action,
-                verdict: s.map(|s| s.verdict),
-                confidence: s.and_then(|s| s.confidence),
-                reason: s.map_or("", |s| s.reason.as_str()),
-            });
-        }
-    }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
-    let unanswered: Vec<&str> = answer
-        .as_ref()
-        .map(|a| a.unanswered.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-
+    let doc = raccoon_ai::SuggestDocument::new(advisor.as_ref(), &decided, answer.as_ref());
     if ctx.json {
-        output::json(
-            "suggest",
-            &serde_json::json!({
-                "backend": advisor.name(),
-                "remote": advisor.remote(),
-                "experimental": advisor.experimental(),
-                "advice_only": true,
-                "sent_items": answer.as_ref().map_or(0, |a| a.sent_items),
-                "dropped": answer.as_ref().map_or(0, |a| a.dropped),
-                "unanswered": unanswered,
-                "items": rows,
-            }),
-        )?;
+        output::json("suggest", &doc)?;
         return Ok(Exit::Ok);
     }
     match &answer {
-        Some(answer) => print_suggestions(ctx, &rows, answer),
+        Some(answer) => print_suggestions(ctx, &doc.items, answer),
         None => println!("Nothing to ask about."),
     }
     Ok(Exit::Ok)
 }
 
-fn print_suggestions(ctx: &Ctx, rows: &[SuggestRow<'_>], answer: &raccoon_ai::SuggestReport) {
+fn print_suggestions(
+    ctx: &Ctx,
+    rows: &[raccoon_ai::SuggestRow],
+    answer: &raccoon_ai::SuggestReport,
+) {
     let mut table =
         Table::new(&["ID", "SIZE", "ACTION", "AI", "CONF", "PATH", "REASON"]).right_align(&[1, 4]);
     for r in rows {
         table.row([
-            r.item_id.to_owned(),
+            r.item_id.clone(),
             human_bytes(r.bytes),
             name(&r.action),
             r.verdict
                 .map_or_else(|| "no answer".to_owned(), |v| name(&v)),
             r.confidence
                 .map_or_else(String::new, |c| format!("{:.0}%", c * 100.0)),
-            ctx.show(r.path),
-            r.reason.to_owned(),
+            ctx.show(&r.path),
+            r.reason.clone(),
         ]);
     }
     table.print();
@@ -635,10 +558,7 @@ fn apply_cmd(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<Exit> {
     let plan = read_plan(ctx, &args.plan)?;
     if plan.items.is_empty() {
         if ctx.json {
-            output::json(
-                "apply",
-                &serde_json::json!({ "plan_id": plan.id, "results": [] }),
-            )?;
+            print_apply(ctx, &ctx.session.apply(&plan, &actor, args.dry_run, now())?)?;
         } else {
             println!("The plan is empty; nothing to do.");
         }
@@ -677,32 +597,10 @@ fn apply_exit(report: &ApplyReport) -> Exit {
     }
 }
 
-fn approval_command(ids: &[String]) -> String {
-    format!("raccoon pending approve {}", ids.join(" "))
-}
-
 fn print_apply(ctx: &Ctx, report: &ApplyReport) -> anyhow::Result<()> {
     let queued = report.ids(OutcomeKind::NeedsApproval);
     if ctx.json {
-        #[derive(Serialize)]
-        struct Next {
-            needs_approval: Vec<String>,
-            human_command: String,
-            note: &'static str,
-        }
-        #[derive(Serialize)]
-        struct Out<'a> {
-            #[serde(flatten)]
-            report: &'a ApplyReport,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            next: Option<Next>,
-        }
-        let next = (!queued.is_empty() && !report.dry_run).then(|| Next {
-            human_command: approval_command(&queued),
-            needs_approval: queued,
-            note: "these items need a human; ask the user to run human_command in a terminal",
-        });
-        output::json("apply", &Out { report, next })?;
+        output::json("apply", &report.document())?;
         return Ok(());
     }
 
@@ -883,17 +781,12 @@ fn pending_reject(ctx: &mut Ctx, sel: &PendingSelect) -> anyhow::Result<Exit> {
 // ------------------------------------------------------ history/restore ----
 
 fn history_cmd(ctx: &Ctx, limit: usize) -> anyhow::Result<Exit> {
-    let records = ctx.session.journal().read()?;
-    let ops = operations(&records.entries);
-    let ops = &ops[ops.len().saturating_sub(limit)..];
-
+    let doc = HistoryDocument::read(&ctx.session.journal(), limit)?;
     if ctx.json {
-        output::json(
-            "history",
-            &serde_json::json!({ "operations": ops, "skipped_lines": records.skipped }),
-        )?;
+        output::json("history", &doc)?;
         return Ok(Exit::Ok);
     }
+    let ops = &doc.operations;
     if ops.is_empty() {
         println!("No cleanup history yet.");
         return Ok(Exit::Ok);
@@ -921,10 +814,10 @@ fn history_cmd(ctx: &Ctx, limit: usize) -> anyhow::Result<Exit> {
         ]);
     }
     table.print();
-    if records.skipped > 0 {
+    if doc.skipped_lines > 0 {
         eprintln!(
             "warning: {} unreadable journal line(s) skipped",
-            records.skipped
+            doc.skipped_lines
         );
     }
     Ok(Exit::Ok)
@@ -1035,34 +928,23 @@ fn policy_cmd(ctx: &mut Ctx, action: PolicyAction) -> anyhow::Result<Exit> {
 
 fn explain(ctx: &Ctx, raw: &Path) -> anyhow::Result<Exit> {
     let path = ctx.resolve(raw)?;
-    let catalog = &ctx.session.catalog;
-    let Some(rule) = catalog
-        .rules()
-        .iter()
-        .find(|r| r.matches_path(ctx.env(), &path))
-    else {
-        if ctx.json {
-            output::json(
-                "explain",
-                &serde_json::json!({ "path": path, "matched": false }),
-            )?;
-        } else {
-            println!(
-                "No rule matches {}; raccoon will not clean it.",
-                ctx.show(&path)
-            );
-        }
-        return Ok(Exit::Ok);
-    };
-    let item = scan::inspect(rule, &path, &AtomicBool::new(false))?;
-    let decision = ctx.session.policy()?.decide(&item, now());
+    let doc = ExplainDocument::new(&ctx.session, &path, now(), &AtomicBool::new(false))?;
     if ctx.json {
-        output::json(
-            "explain",
-            &serde_json::json!({ "path": path, "matched": true, "item": item, "decision": decision }),
-        )?;
+        output::json("explain", &doc)?;
         return Ok(Exit::Ok);
     }
+    let (Some(item), Some(decision)) = (&doc.item, &doc.decision) else {
+        println!(
+            "No rule matches {}; raccoon will not clean it.",
+            ctx.show(&path)
+        );
+        return Ok(Exit::Ok);
+    };
+    let rule = ctx
+        .session
+        .catalog
+        .get(&item.rule_id)
+        .context("the matched rule is in the catalog")?;
     println!(
         "{}\n  rule {}: {} ({}), {}",
         ctx.show(&path),
@@ -1081,6 +963,18 @@ fn explain(ctx: &Ctx, raw: &Path) -> anyhow::Result<Exit> {
         );
     }
     println!("Action: {}", name(&decision.action));
+    Ok(Exit::Ok)
+}
+
+// ----------------------------------------------------------------- mcp ----
+
+fn mcp_cmd(env: Env) -> anyhow::Result<Exit> {
+    if io::stdin().is_terminal() {
+        eprintln!(
+            "raccoon mcp is an MCP server for AI agents and talks JSON-RPC on stdin/stdout.\nAdd it to your agent instead, e.g. `claude mcp add --scope user raccoon -- raccoon mcp`.\nCtrl-D quits."
+        );
+    }
+    raccoon_mcp::serve(env)?;
     Ok(Exit::Ok)
 }
 

@@ -69,6 +69,7 @@ impl Home {
             )
         });
         assert_eq!(value["schema"], "raccoon.v1");
+        check_schema(&value);
         (value, code)
     }
 
@@ -89,6 +90,26 @@ impl Home {
             .unwrap()
             .to_owned()
     }
+}
+
+/// Fails unless `doc` matches its kind's schema, with unlisted fields
+/// forbidden so output cannot drift from the documented contract.
+fn check_schema(doc: &Value) {
+    let kind = doc["kind"].as_str().expect("every document has a kind");
+    let mut schema = Value::Object(
+        raccoon_core::schema::document(kind).unwrap_or_else(|| panic!("no schema for kind {kind}")),
+    );
+    raccoon_core::schema::strict(&mut schema);
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(doc)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{kind} document breaks the schema:\n{}\n{doc:#}",
+        errors.join("\n")
+    );
 }
 
 fn actions(scan: &Value) -> Vec<(String, String)> {
@@ -477,6 +498,7 @@ fn suggest_end_to_end_with_a_fake_claude() {
         String::from_utf8_lossy(&out.stderr)
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    check_schema(&doc);
     assert_eq!(doc["kind"], "suggest");
     assert_eq!(doc["remote"], true);
     assert_eq!(doc["sent_items"], 2);
@@ -529,5 +551,63 @@ fn unavailable_backends_have_a_specific_error_code() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    check_schema(&doc);
     assert_eq!(doc["code"], "ai_unavailable", "{doc}");
+}
+
+#[test]
+fn schema_check_rejects_drift() {
+    let home = Home::new();
+    home.projects();
+    let (scan, _) = home.json(&["scan"]);
+    let drifted = |edit: &dyn Fn(&mut Value)| {
+        let mut doc = scan.clone();
+        edit(&mut doc);
+        std::panic::catch_unwind(|| check_schema(&doc)).is_err()
+    };
+    assert!(
+        drifted(&|d| d["extra"] = Value::Bool(true)),
+        "unlisted field"
+    );
+    assert!(
+        drifted(&|d| d["items"][0]["action"] = "maybe".into()),
+        "bad enum"
+    );
+    assert!(
+        drifted(&|d| d["items"][0]["item"]["bytes"] = (-1).into()),
+        "negative size"
+    );
+    assert!(
+        drifted(&|d| {
+            d["items"][0]["item"]
+                .as_object_mut()
+                .unwrap()
+                .remove("risk");
+        }),
+        "missing field"
+    );
+}
+
+#[test]
+fn policy_and_empty_plan_documents_match_the_schema() {
+    let home = Home::new();
+    let (shown, code) = home.json(&["policy", "show"]);
+    assert_eq!(code, 0, "{shown}");
+    let plan = home.plan("auto");
+    let (applied, code) = home.json(&["apply", &plan]);
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["op_id"], Value::Null, "nothing was journaled");
+    assert_eq!(applied["results"].as_array().unwrap().len(), 0);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("raccoon")
+        .unwrap()
+        .env("RACCOON_HOME", fresh.path())
+        .env("HOME", fresh.path())
+        .args(["--json", "policy", "init"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    check_schema(&doc);
+    assert_eq!(doc["kind"], "policy_init", "{doc}");
 }

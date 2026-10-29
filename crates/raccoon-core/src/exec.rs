@@ -57,6 +57,38 @@ impl ApplyReport {
             .map(|r| r.item_id.clone())
             .collect()
     }
+
+    /// The `apply` document: this report plus, when items were queued, what
+    /// to tell the human.
+    pub fn document(&self) -> ApplyDocument<'_> {
+        let queued = self.ids(OutcomeKind::NeedsApproval);
+        let next = (!queued.is_empty() && !self.dry_run).then(|| NextStep {
+            human_command: approval_command(&queued),
+            needs_approval: queued,
+            note: "these items were not removed; they wait in the queue for the user, who can approve them by running human_command in a terminal (the queue does not expire)",
+        });
+        ApplyDocument { report: self, next }
+    }
+}
+
+/// The terminal command a human runs to approve queued items.
+pub fn approval_command(ids: &[String]) -> String {
+    format!("raccoon pending approve {}", ids.join(" "))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NextStep {
+    pub needs_approval: Vec<String>,
+    pub human_command: String,
+    pub note: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyDocument<'a> {
+    #[serde(flatten)]
+    pub report: &'a ApplyReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextStep>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,7 +185,8 @@ impl Applier<'_> {
             *counts.entry(r.outcome.kind()).or_default() += 1;
         }
         Ok(ApplyReport {
-            op_id: (!dry_run).then_some(op_id),
+            // Nothing is journaled for a dry run or an empty plan.
+            op_id: (!dry_run && !results.is_empty()).then_some(op_id),
             plan_id: plan.id.clone(),
             actor: actor.clone(),
             dry_run,
@@ -238,11 +271,20 @@ impl Applier<'_> {
     }
 }
 
+/// A new id for every call, even for the same plan within one second, so
+/// two operations never merge in the journal.
 fn op_id(plan_hash: &str, now: i64) -> String {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
     let mut hasher = Sha256::new();
     hasher.update(plan_hash.as_bytes());
     hasher.update(now.to_le_bytes());
     hasher.update(std::process::id().to_le_bytes());
+    hasher.update(call.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
     hex::encode(&hasher.finalize()[..6])
 }
 

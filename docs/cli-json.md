@@ -5,7 +5,7 @@ Every command accepts `--json` and then prints exactly one JSON document to stdo
 - `schema`: always `"raccoon.v1"`.
 - `kind`: the document type, listed below.
 
-Formal JSON Schema files are planned for M4, shared with the MCP server. The field names below are part of the `raccoon.v1` contract. Tests in `crates/raccoon-cli/tests/cli.rs` check them.
+The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v1.schema.json](../crates/raccoon-core/schemas/raccoon.v1.schema.json): one `$defs/doc_<kind>` per document kind. The MCP server uses the same schema for its tools' output schemas. Tests validate every document the CLI and MCP tests produce against it, with unlisted fields forbidden; consumers should still ignore fields they do not know, since later versions may add some.
 
 ## Common shapes
 
@@ -46,19 +46,19 @@ Formal JSON Schema files are planned for M4, shared with the MCP server. The fie
 | `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms` |
 | `explore` | `explore` | `path`, `total_bytes`, `total_entries`, `entries: [{path, is_dir, bytes, files, newest_mtime}]` (limited by `--limit`) |
 | `suggest` | `suggest` | `backend`, `remote`, `experimental`, `advice_only: true`, `sent_items`, `dropped`, `unanswered: [id]`, `items: [{item_id, path, bytes, action, verdict: clean \| keep \| review \| null, confidence: number \| null, reason}]` |
-| `plan` | `plan` | `plan_path`, `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |
-| `apply` | `apply` | `op_id` (`null` for dry runs), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` |
+| `plan` | `plan` | `plan_path` (CLI only), `ttl_seconds` (MCP only), `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |
+| `apply` | `apply` | `op_id` (`null` for dry runs and empty plans), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` |
 | `pending` | `pending list` | `entries: [{item, requested_by: Actor, requested_at, plan_id, reason}]` |
 | `pending_approve` | `pending approve` | `apply` (an `apply` body), `dropped: [id]` (left the queue: refused, changed or gone), `kept: [id]` (failed, still queued) |
 | `pending_reject` | `pending reject` | `rejected: [entry]` |
 | `history` | `history` | `operations: [{op_id, at, actor, freed_bytes, counts, entries}]`, `skipped_lines` |
-| `restore` | `restore` | `op_id`, `results: [{item_id, path, outcome: {status: restored \| not_restorable \| failed, …}}]` |
+| `restore` | `restore` | `op_id` (`null` when nothing was restorable), `results: [{item_id, path, outcome: {status: restored \| not_restorable \| failed, …}}]` |
 | `policy` | `policy show` | `config_file`, `config` |
 | `policy_init` | `policy init` | `config_file` |
 | `policy_remember` | `policy remember` | `path`, `answer` |
 | `explain` | `policy explain` | `path`, `matched`, `item?`, `decision?: {action, trace: [{source, action, detail}]}` |
 | `rules` | `rules` | `rules: [{id, category, risk, description, platforms, matcher}]` |
-| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| error`, `error` (message) |
+| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| plan_expired \| plan_used \| no_scan \| cancelled \| error`, `error` (message). `plan_expired`, `plan_used`, `no_scan` and `cancelled` come from MCP only. |
 
 ## Exit codes
 

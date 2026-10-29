@@ -18,6 +18,14 @@ pub enum Actor {
     Agent { client: String },
 }
 
+/// Characters allowed in an agent's client name (`agent:<client>`).
+pub const fn is_client_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// Longest client name kept.
+pub const MAX_CLIENT_LEN: usize = 32;
+
 impl Actor {
     pub fn agent(client: &str) -> Self {
         Self::Agent {

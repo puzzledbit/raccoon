@@ -1,0 +1,391 @@
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use raccoon_core::Env;
+use serde_json::Value;
+
+use crate::PLAN_TTL;
+use crate::calls::{
+    ApplyInput, Calls, ExplainInput, ExploreInput, HistoryInput, NoArgs, PlanInput, ScanInput,
+    Select, ToolError, client_name, make_room, within_ttl,
+};
+use crate::tools::Server;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    env: Env,
+}
+
+/// A home with a node project (regenerable: auto) and a Python venv
+/// (redownloadable: ask under the default profile), never "recent".
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = Env::with_home(dir.path()).unwrap();
+    env.isolated = true;
+    let file = |rel: &str| {
+        let p = env.home.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, vec![1u8; 4096]).unwrap();
+    };
+    file("code/web/package.json");
+    file("code/web/node_modules/dep/index.js");
+    file("code/api/pyproject.toml");
+    file("code/api/.venv/lib/site.py");
+    fs::create_dir_all(&env.config_dir).unwrap();
+    // The Gradle build output is a regenerable item the user's override
+    // marks `never`.
+    file("code/app/build.gradle");
+    file("code/app/build/out.bin");
+    fs::write(
+        env.config_file(),
+        "[policy]\nrecent_window = \"0s\"\n[[policy.paths]]\nglob = \"~/code/app/build\"\naction = \"never\"\n[ai]\nbackend = \"none\"\n",
+    )
+    .unwrap();
+    Fixture { _dir: dir, env }
+}
+
+fn calls(f: &Fixture, ttl: Duration) -> Calls {
+    Calls::new(f.env.clone(), ttl)
+}
+
+fn no_cancel() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// Fails unless `doc` matches the strict schema for its kind.
+fn valid(doc: &Value) -> &Value {
+    let kind = doc["kind"].as_str().unwrap();
+    let mut schema = Value::Object(raccoon_core::schema::document(kind).unwrap());
+    raccoon_core::schema::strict(&mut schema);
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator.iter_errors(doc).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "{kind}: {}\n{doc:#}", errors.join("\n"));
+    doc
+}
+
+fn scan_all(c: &Calls) -> Value {
+    let doc = c
+        .scan(
+            ScanInput {
+                min_size: Some(0),
+                ..ScanInput::default()
+            },
+            no_cancel(),
+        )
+        .unwrap();
+    valid(&doc).clone()
+}
+
+fn plan(c: &Calls, select: Select) -> String {
+    let doc = c
+        .create_plan(PlanInput {
+            select,
+            ids: Vec::new(),
+        })
+        .unwrap();
+    valid(&doc);
+    doc["plan"]["id"].as_str().unwrap().to_owned()
+}
+
+fn apply(c: &Calls, plan_id: &str, dry_run: bool) -> Result<Value, ToolError> {
+    c.apply_plan(
+        &ApplyInput {
+            plan_id: plan_id.to_owned(),
+            dry_run,
+        },
+        "test-agent",
+    )
+}
+
+#[test]
+fn agent_apply_removes_auto_and_queues_ask() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let id = plan(&c, Select::All);
+    let doc = apply(&c, &id, false).unwrap();
+    valid(&doc);
+    assert_eq!(doc["actor"], "agent:test-agent");
+    assert_eq!(doc["counts"]["deleted"], 1, "{doc:#}");
+    assert_eq!(doc["counts"]["needs_approval"], 1, "{doc:#}");
+    assert!(!f.env.home.join("code/web/node_modules").exists());
+    assert!(f.env.home.join("code/api/.venv").exists(), "ask items stay");
+    let next = &doc["next"];
+    assert!(
+        next["human_command"]
+            .as_str()
+            .unwrap()
+            .starts_with("raccoon pending approve ")
+    );
+
+    let pending = valid(&c.list_pending().unwrap()).clone();
+    assert_eq!(pending["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["entries"][0]["requested_by"], "agent:test-agent");
+    let history = c.history(&HistoryInput::default()).unwrap();
+    assert_eq!(valid(&history)["operations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_plan_is_used_up_by_a_real_run_but_not_by_a_dry_run() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let id = plan(&c, Select::Auto);
+    let dry = apply(&c, &id, true).unwrap();
+    assert_eq!(valid(&dry)["counts"]["dry_run"], 1, "{dry:#}");
+    assert!(dry.get("next").is_none());
+    assert!(f.env.home.join("code/web/node_modules").exists());
+
+    apply(&c, &id, false).unwrap();
+    let again = apply(&c, &id, false).unwrap_err();
+    assert_eq!(again.code, "plan_used");
+    // The scan is stale after a real apply: no plan until a new scan.
+    assert_eq!(
+        c.create_plan(PlanInput::default()).unwrap_err().code,
+        "no_scan"
+    );
+}
+
+#[test]
+fn never_items_are_refused_even_when_planned_by_id() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    let scan = scan_all(&c);
+    let never = scan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["action"] == "never")
+        .expect("the override makes the Gradle build output never")["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = c
+        .create_plan(PlanInput {
+            select: Select::All,
+            ids: vec![never],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "usage", "{err:?}");
+    let id = plan(&c, Select::All);
+    let doc = apply(&c, &id, false).unwrap();
+    assert!(
+        doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !r["path"].as_str().unwrap().ends_with("app/build")),
+        "never items are not even planned: {doc:#}"
+    );
+    assert!(f.env.home.join("code/app/build").exists());
+}
+
+#[test]
+fn a_cancelled_scan_is_not_kept() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    let err = c
+        .scan(ScanInput::default(), Arc::new(AtomicBool::new(true)))
+        .unwrap_err();
+    assert_eq!(err.code, "cancelled");
+    assert_eq!(
+        c.create_plan(PlanInput::default()).unwrap_err().code,
+        "no_scan"
+    );
+}
+
+#[test]
+fn old_plans_expire_by_either_clock_and_are_capped() {
+    let ttl = Duration::from_secs(600);
+    assert!(within_ttl(1000, Duration::from_secs(10), ttl, 1010));
+    // The machine slept: the process clock barely moved, the wall clock did.
+    assert!(!within_ttl(
+        1000,
+        Duration::from_secs(10),
+        ttl,
+        1000 + 8 * 3600
+    ));
+    assert!(!within_ttl(1000, Duration::from_secs(601), ttl, 1010));
+    // A wall clock set back is not a reason to accept an old plan.
+    assert!(!within_ttl(1000, Duration::from_secs(700), ttl, 900));
+
+    let start = Instant::now();
+    let mut plans: HashMap<String, ((), Instant)> = (0..5)
+        .map(|n| (n.to_string(), ((), start + Duration::from_secs(n))))
+        .collect();
+    make_room(&mut plans, 3);
+    let mut left: Vec<&str> = plans.keys().map(String::as_str).collect();
+    left.sort_unstable();
+    assert_eq!(
+        left,
+        ["3", "4"],
+        "the oldest go first, leaving room for one"
+    );
+}
+
+#[test]
+fn expired_and_unknown_plans_are_refused() {
+    let f = fixture();
+    let c = calls(&f, Duration::ZERO);
+    scan_all(&c);
+    let id = plan(&c, Select::All);
+    let err = apply(&c, &id, false).unwrap_err();
+    assert_eq!(err.code, "plan_expired");
+    assert!(f.env.home.join("code/web/node_modules").exists());
+    valid(&err.document());
+
+    let c = calls(&f, PLAN_TTL);
+    let err = apply(&c, "0123456789ab", false).unwrap_err();
+    assert_eq!(err.code, "not_found");
+}
+
+#[test]
+fn a_plan_from_another_process_cannot_be_applied() {
+    // Only ids made by create_plan in this process are accepted, so a plan
+    // an agent wrote or edited itself never reaches the executor.
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let id = plan(&c, Select::All);
+    let other = calls(&f, PLAN_TTL);
+    assert_eq!(apply(&other, &id, false).unwrap_err().code, "not_found");
+}
+
+#[test]
+fn planning_needs_a_scan_and_known_ids() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    let err = c.create_plan(PlanInput::default()).unwrap_err();
+    assert_eq!(err.code, "no_scan");
+    assert_eq!(
+        c.suggest(&AtomicBool::new(false)).unwrap_err().code,
+        "ai_unavailable"
+    );
+
+    scan_all(&c);
+    let err = c
+        .create_plan(PlanInput {
+            select: Select::Auto,
+            ids: vec!["nope".to_owned()],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "usage", "{err:?}");
+}
+
+#[test]
+fn bad_inputs_are_errors_not_panics() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    let err = c
+        .scan(
+            ScanInput {
+                rules: vec!["no-such-rule".to_owned()],
+                ..ScanInput::default()
+            },
+            no_cancel(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "usage");
+    let err = c
+        .scan(
+            ScanInput {
+                roots: vec!["~/does-not-exist".to_owned()],
+                ..ScanInput::default()
+            },
+            no_cancel(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_found");
+
+    let err = c
+        .explore(
+            &ExploreInput {
+                path: Some("..".to_owned()),
+                limit: None,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "usage", "relative paths are refused: {err:?}");
+
+    // Unknown fields are rejected rather than silently ignored, also by
+    // tools without arguments.
+    assert!(serde_json::from_str::<ApplyInput>(r#"{"plan_id":"x","as_human":true}"#).is_err());
+    assert!(serde_json::from_str::<NoArgs>(r#"{"backend":"claude"}"#).is_err());
+    assert!(serde_json::from_str::<NoArgs>("{}").is_ok());
+}
+
+#[test]
+fn read_only_tools_return_schema_documents() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    valid(&c.list_rules().unwrap());
+    let explore = c
+        .explore(
+            &ExploreInput {
+                path: Some("~/code".to_owned()),
+                limit: Some(1),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(valid(&explore)["entries"].as_array().unwrap().len(), 1);
+    let explain = c
+        .explain_policy(
+            &ExplainInput {
+                path: "~/code/web/node_modules".to_owned(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(valid(&explain)["decision"]["action"], "auto");
+    let unmatched = c
+        .explain_policy(
+            &ExplainInput {
+                path: "~/code".to_owned(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(valid(&unmatched)["matched"], false);
+}
+
+#[test]
+fn client_names_are_sanitized() {
+    assert_eq!(client_name(Some("claude-code")), "claude-code");
+    assert_eq!(client_name(Some("Claude Code 2.1")), "Claude-Code-2.1");
+    assert_eq!(client_name(Some("a  \"b\" ; c")), "a-b-c");
+    assert_eq!(client_name(Some("\u{1b}[31m")), "31m");
+    assert_eq!(client_name(Some("")), "mcp");
+    assert_eq!(client_name(None), "mcp");
+    assert_eq!(client_name(Some(&"x".repeat(100))).len(), 32);
+}
+
+#[test]
+fn the_tool_list_has_no_way_to_approve_and_one_destructive_tool() {
+    let f = fixture();
+    let server = Server::new(f.env.clone(), PLAN_TTL);
+    let tools = server.tool_list();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names.len(), 9, "{names:?}");
+    for forbidden in ["approve", "reject", "restore", "remember", "init"] {
+        assert!(
+            !names.iter().any(|n| n.contains(forbidden)),
+            "{forbidden} in {names:?}"
+        );
+    }
+    for tool in &tools {
+        let destructive = tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.destructive_hint)
+            .unwrap_or(false);
+        assert_eq!(destructive, tool.name == "apply_plan", "{}", tool.name);
+        let schema = Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+        jsonschema::validator_for(&schema).unwrap();
+        assert_eq!(schema["type"], "object");
+    }
+}

@@ -25,6 +25,8 @@ These are enforced by the binary, not by documentation or prompts. Each has test
    In Documents, Desktop, Downloads and the media folders, only rule-matched build artifacts can ever be removed.
 2. **Agents get less authority than a human.** A caller without an interactive terminal is an agent. So is anything using `--as-agent` or a plan piped on stdin. An agent can remove only items whose policy action is `auto`. Approving or rejecting queued items, recording remembered answers, and restoring from the trash need a human. The check is in the core library (`Session`), so every frontend inherits it.
    The TUI accepts a removal only on a plain `y` typed after the confirmation appears: keys typed before it, modifier combinations and pasted text cannot confirm.
+
+   The MCP server (`raccoon mcp`) acts as an agent on every call. Its tool list has no way to approve, reject, remember or restore (a test asserts this). `apply_plan` takes only a plan id that `create_plan` produced in the same server process less than 10 minutes ago by both the process and the wall clock (so sleep does not extend it), so an agent cannot hand it a plan file it wrote or edited. A real run uses the plan up and discards the scan it came from. At most 64 plans are kept. Every tool rejects arguments it does not define, and path arguments must be absolute or `~/…`. `suggest` uses only the backend in the user's config. The client's self-reported name is reduced to 1-32 safe characters before it is journaled; it is a label, not an identity.
 3. **Plans are re-validated.** Before removing anything, each item is checked again:
    - its path must still match its rule and pass the protections;
    - its directory identity (device, inode, mtime) must match what the scan recorded;
@@ -40,13 +42,14 @@ These are enforced by the binary, not by documentation or prompts. Each has test
 
 The owner accepted these on 2026-10-28 (gates G-M1-R1 and G-M1-ACC).
 
-- **Shell-capable agents.** An agent with arbitrary shell or PTY access can pretend to be a human at the prompts. It can also edit `~/.config/raccoon/config.toml` or `decisions.toml`, or point `RACCOON_HOME` at a config it controls. The terminal check and the typed confirmation are defense in depth, not a boundary. For agents, use the MCP server (milestone M4), which runs every call with agent authority.
+- **Shell-capable agents.** An agent with arbitrary shell or PTY access can pretend to be a human at the prompts. It can also edit `~/.config/raccoon/config.toml` or `decisions.toml`, or point `RACCOON_HOME` at a config it controls. The terminal check and the typed confirmation are defense in depth, not a boundary. For agents, use the MCP server (`raccoon mcp`), which runs every call with agent authority and has no approve, reject, remember or restore tool. Giving an agent the MCP server *and* a shell gives it the shell's authority.
 - **Parent-directory swap race.** Swapping a *parent* directory for a symlink in the moment between the final check and `remove_dir_all` is not fully closed. Removal relative to file descriptors is planned.
 - **Final-check race**. A mount point or `.git` created inside an item between the final check and the removal is not caught. This is the same class of race as the parent swap.
 - **Restore race**. Restore checks that the original path is free, then renames. A file created in between can be replaced.
 - **Unicode normalization**. Path override globs compare bytes. On macOS, an NFC glob may not match an NFD path. Hard protections are not affected, because they compare canonical paths returned by the filesystem.
 - **Broken gitfiles**. A parent repository with a broken `.git` file is treated as "not a repository", so its artifacts count as untracked.
 - **Plan hashes detect edits, not authorship.** A plan's hash shows whether it changed. It does not prove who made it. This is acceptable because everything is re-validated at apply time (guarantee 3).
+- **Read-only tools see names and sizes anywhere readable.** `explore` and `explain_policy` (CLI and MCP) list file names, sizes and modification times of any folder the user can read, including protected ones such as `~/.ssh`. They never read contents or remove anything; protections apply to removal.
 - **Config rules are trusted.** Rules in your own config are trusted, within the protections above.
 - **Linux** is not yet verified in CI.
 

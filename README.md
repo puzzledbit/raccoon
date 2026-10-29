@@ -4,7 +4,7 @@ Fast disk cleanup for developers, safe for humans and AI agents.
 
 raccoon finds reclaimable space (build artifacts, package manager and tool caches, model downloads), labels each item with a risk class, and only removes what your policy allows. It is a single Rust binary for macOS and Linux.
 
-> Status: early development. Done: core engine, CLI, terminal UI, AI suggestions. In progress: MCP server, web UI.
+> Status: early development. Done: core engine, CLI, terminal UI, AI suggestions, MCP server. In progress: web UI.
 
 ## Quick start
 
@@ -48,12 +48,38 @@ On-device suggestions need an Apple silicon Mac with macOS 26 and Apple Intellig
 
 The on-device model is private and free but often wrong, so its answers are labelled **experimental**: confidence is hidden, and it can never call a `review`-risk item "clean". When the item list is narrow (under 90 columns, e.g. an 80- or 120-column terminal) the TUI shows risks as regen/redown/review and AI verdicts as c/k/r; the details pane spells them out.
 
+## For AI agents (MCP)
+
+`raccoon mcp` is an MCP server on stdin/stdout. Every call has agent authority: agents can scan, ask for advice, plan and apply, but only `auto` items are removed. Everything else is queued for you, and there is no tool to approve, reject or restore.
+
+```bash
+claude mcp add --scope user raccoon -- raccoon mcp
+```
+
+```bash
+codex mcp add raccoon -- raccoon mcp
+```
+
+| Tool | What it does |
+|---|---|
+| `scan` | Finds candidates and the policy's action for each (`auto`, `ask`, `never`) |
+| `list_rules` | The cleanup rules |
+| `explore` | Largest entries of a folder (read-only) |
+| `suggest` | Advice from the backend set in `ai.backend`; agents cannot pick another |
+| `create_plan` | A plan from the last scan (`auto`, `all` or ids); apply it within 10 minutes |
+| `apply_plan` | Applies a plan made in this session, once; `dry_run` previews it. Scan again before the next plan |
+| `list_pending` | Items waiting for you |
+| `explain_policy` | Why a folder is `auto`, `ask` or `never` |
+| `history` | Past operations |
+
+Results are the same `raccoon.v1` documents `raccoon --json` prints, and each tool declares their JSON Schema ([crates/raccoon-core/schemas/raccoon.v1.schema.json](crates/raccoon-core/schemas/raccoon.v1.schema.json)). When an agent's apply queues items, it gets `next.human_command` (`raccoon pending approve …`) to pass on to you; `raccoon pending` shows what is waiting before you approve. The journal records the agent by the name its client reports, e.g. `agent:claude-code`.
+
 ## Safety model
 
 - **Risk classes.** Every rule is `regenerable` (rebuilt automatically), `redownloadable` (needs a fetch or long rebuild), or `review` (may hold your data).
 - **Policy.** The `auto` profile removes regenerable items without asking and asks for the rest. The `ask` profile asks for everything. The `per-directory` profile asks once per directory and remembers the answer. `raccoon policy explain PATH` shows every step of a decision.
 - **Hard protections** cannot be overridden: the home directory and its ancestors, system locations, credentials (`~/.ssh`, keychains, cloud CLIs), iCloud and cloud-storage folders, mail and messages, media libraries, symlinks, mount points, and build directories that contain git-tracked files or a nested git repository.
-- **Agents get less authority than you.** Anything without an interactive terminal (or run with `--as-agent`) can remove only `auto` items. Everything else goes to `raccoon pending`, where only a human at a terminal can approve or reject it. Remembered answers (`raccoon policy remember`) and `raccoon restore` are human-only too.
+- **Agents get less authority than you.** The MCP server, and anything without an interactive terminal (or run with `--as-agent`), can remove only `auto` items. Everything else goes to `raccoon pending`, where only a human at a terminal can approve or reject it. Remembered answers (`raccoon policy remember`) and `raccoon restore` are human-only too.
 - **Re-validated at apply time.** Each plan item is re-matched against its rule, checked against the protections, compared with the directory identity recorded at scan time, and re-decided under the current policy. Plans are hash-sealed.
 - **Reversible by default.** Regenerable items are deleted; everything else goes to the system trash, and `raccoon restore` brings it back. Every operation is journaled (`raccoon history`).
 

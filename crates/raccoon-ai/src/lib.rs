@@ -13,8 +13,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use raccoon_core::Env;
-use raccoon_core::config::{AiBackend, AiConfig, SendPaths};
+use raccoon_core::config::{Action, AiBackend, AiConfig, SendPaths};
 use raccoon_core::git::GitStatus;
+use raccoon_core::policy::Decided;
 use raccoon_core::rules::Risk;
 use raccoon_core::scan::Item;
 use raccoon_core::util::{sanitize_display, serde_name};
@@ -76,6 +77,79 @@ pub struct SuggestReport {
     pub unanswered: Vec<String>,
     /// Answer rows dropped: unknown or duplicate ids, bad fields.
     pub dropped: usize,
+}
+
+/// One item in a `suggest` document; `verdict` is absent when the model
+/// gave no answer for it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SuggestRow {
+    pub item_id: String,
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    /// What the policy allows; advice never changes it.
+    pub action: Action,
+    pub verdict: Option<Verdict>,
+    pub confidence: Option<f32>,
+    pub reason: String,
+}
+
+/// The `suggest` document shared by `raccoon suggest --json` and MCP.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SuggestDocument {
+    pub backend: &'static str,
+    pub remote: bool,
+    pub experimental: bool,
+    pub advice_only: bool,
+    pub sent_items: usize,
+    pub dropped: usize,
+    pub unanswered: Vec<String>,
+    /// Asked-about items, largest first.
+    pub items: Vec<SuggestRow>,
+}
+
+impl SuggestDocument {
+    /// `answer` is `None` when there was nothing to ask about.
+    pub fn new(
+        advisor: &dyn Advisor,
+        decided: &[Decided<'_>],
+        answer: Option<&SuggestReport>,
+    ) -> Self {
+        let mut items: Vec<SuggestRow> = Vec::new();
+        if let Some(answer) = answer {
+            let asked: HashSet<&str> = answer
+                .suggestions
+                .iter()
+                .map(|s| s.item_id.as_str())
+                .chain(answer.unanswered.iter().map(String::as_str))
+                .collect();
+            for d in decided
+                .iter()
+                .filter(|d| asked.contains(d.item.id.as_str()))
+            {
+                let s = answer.suggestions.iter().find(|s| s.item_id == d.item.id);
+                items.push(SuggestRow {
+                    item_id: d.item.id.clone(),
+                    path: d.item.path.clone(),
+                    bytes: d.item.bytes,
+                    action: d.action,
+                    verdict: s.map(|s| s.verdict),
+                    confidence: s.and_then(|s| s.confidence),
+                    reason: s.map(|s| s.reason.clone()).unwrap_or_default(),
+                });
+            }
+        }
+        items.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+        Self {
+            backend: advisor.name(),
+            remote: advisor.remote(),
+            experimental: advisor.experimental(),
+            advice_only: true,
+            sent_items: answer.map_or(0, |a| a.sent_items),
+            dropped: answer.map_or(0, |a| a.dropped),
+            unanswered: answer.map(|a| a.unanswered.clone()).unwrap_or_default(),
+            items,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -87,6 +87,9 @@ pub enum Command {
     },
     /// List the built-in and configured cleanup rules.
     Rules,
+    /// Serve the MCP tools on stdin/stdout for an AI agent (always agent
+    /// authority; nothing can be approved through it).
+    Mcp,
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
 }
@@ -117,10 +120,8 @@ impl ScanArgs {
 /// Agent names end up in history and on screen: keep them short and plain.
 fn parse_client(raw: &str) -> Result<String, String> {
     let valid = !raw.is_empty()
-        && raw.len() <= 32
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        && raw.len() <= raccoon_core::journal::MAX_CLIENT_LEN
+        && raw.chars().all(raccoon_core::journal::is_client_char);
     if valid {
         Ok(raw.to_owned())
     } else {

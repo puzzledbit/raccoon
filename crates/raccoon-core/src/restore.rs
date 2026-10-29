@@ -9,7 +9,7 @@ use crate::journal::{Actor, Entry, Journal, Outcome};
 use crate::remove::Remover;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum RestoreOutcome {
     Restored,
     NotRestorable { reason: String },

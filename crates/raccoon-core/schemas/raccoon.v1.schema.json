@@ -1,0 +1,1530 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/puzzledbit/raccoon/schemas/raccoon.v1.schema.json",
+  "title": "raccoon.v1 JSON documents",
+  "description": "Every document printed by `raccoon --json` and returned by the MCP server. Select the definition by `kind`: `$defs/doc_<kind>`. Consumers should ignore unknown fields.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/doc_scan"
+    },
+    {
+      "$ref": "#/$defs/doc_explore"
+    },
+    {
+      "$ref": "#/$defs/doc_suggest"
+    },
+    {
+      "$ref": "#/$defs/doc_plan"
+    },
+    {
+      "$ref": "#/$defs/doc_apply"
+    },
+    {
+      "$ref": "#/$defs/doc_pending"
+    },
+    {
+      "$ref": "#/$defs/doc_pending_approve"
+    },
+    {
+      "$ref": "#/$defs/doc_pending_reject"
+    },
+    {
+      "$ref": "#/$defs/doc_history"
+    },
+    {
+      "$ref": "#/$defs/doc_restore"
+    },
+    {
+      "$ref": "#/$defs/doc_policy"
+    },
+    {
+      "$ref": "#/$defs/doc_policy_init"
+    },
+    {
+      "$ref": "#/$defs/doc_policy_remember"
+    },
+    {
+      "$ref": "#/$defs/doc_explain"
+    },
+    {
+      "$ref": "#/$defs/doc_rules"
+    },
+    {
+      "$ref": "#/$defs/doc_error"
+    }
+  ],
+  "$defs": {
+    "Risk": {
+      "type": "string",
+      "enum": [
+        "regenerable",
+        "redownloadable",
+        "review",
+        "protected"
+      ]
+    },
+    "Action": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "ask",
+        "never"
+      ]
+    },
+    "RemoveMode": {
+      "type": "string",
+      "enum": [
+        "delete",
+        "trash"
+      ]
+    },
+    "Actor": {
+      "type": "string",
+      "pattern": "^(human|agent:[A-Za-z0-9._-]{1,32})$"
+    },
+    "Identity": {
+      "type": "object",
+      "properties": {
+        "dev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ino": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mtime": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dev",
+        "ino",
+        "mtime"
+      ]
+    },
+    "Git": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "untracked",
+                "tracked"
+              ]
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "unknown"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "Item": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "artifact": {
+          "type": "boolean"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "newest_mtime": {
+          "type": "integer"
+        },
+        "identity": {
+          "$ref": "#/$defs/Identity"
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Git"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contains_git": {
+          "type": "boolean"
+        },
+        "foreign_mounts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unreadable": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "rule_id",
+        "category",
+        "risk",
+        "artifact",
+        "bytes",
+        "files",
+        "newest_mtime",
+        "identity",
+        "git",
+        "contains_git",
+        "foreign_mounts",
+        "unreadable"
+      ]
+    },
+    "Decided": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/Item"
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "item",
+        "action",
+        "reason"
+      ]
+    },
+    "Count": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "count",
+        "bytes"
+      ]
+    },
+    "Totals": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_action": {
+          "type": "object",
+          "properties": {
+            "auto": {
+              "$ref": "#/$defs/Count"
+            },
+            "ask": {
+              "$ref": "#/$defs/Count"
+            },
+            "never": {
+              "$ref": "#/$defs/Count"
+            }
+          }
+        }
+      },
+      "required": [
+        "bytes",
+        "by_action"
+      ]
+    },
+    "Counts": {
+      "type": "object",
+      "properties": {
+        "deleted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trashed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "restored": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dry_run": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "needs_approval": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "refused": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changed_since_plan": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "deleted"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "trashed"
+            },
+            "trash_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "trash_path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "restored"
+            },
+            "from_op": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "from_op"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "dry_run"
+            },
+            "mode": {
+              "$ref": "#/$defs/RemoveMode"
+            }
+          },
+          "required": [
+            "status",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "needs_approval"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "refused"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "changed_since_plan"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "detail"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "failed"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "error"
+          ]
+        }
+      ]
+    },
+    "ItemResult": {
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        }
+      },
+      "required": [
+        "item_id",
+        "path",
+        "rule_id",
+        "bytes",
+        "outcome"
+      ]
+    },
+    "PlanItem": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/Item"
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "mode": {
+          "$ref": "#/$defs/RemoveMode"
+        }
+      },
+      "required": [
+        "item",
+        "action",
+        "mode"
+      ]
+    },
+    "Plan": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.plan.v1"
+        },
+        "id": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "integer"
+        },
+        "home": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlanItem"
+          }
+        },
+        "total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "schema",
+        "id",
+        "created_at",
+        "home",
+        "items",
+        "total_bytes",
+        "hash"
+      ]
+    },
+    "PendingEntry": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/Item"
+        },
+        "requested_by": {
+          "$ref": "#/$defs/Actor"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_at": {
+          "type": "integer"
+        },
+        "plan_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "item",
+        "requested_by",
+        "reason",
+        "requested_at",
+        "plan_id"
+      ]
+    },
+    "JournalEntry": {
+      "type": "object",
+      "properties": {
+        "op_id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        }
+      },
+      "required": [
+        "op_id",
+        "at",
+        "actor",
+        "item_id",
+        "path",
+        "rule_id",
+        "risk",
+        "bytes",
+        "outcome"
+      ]
+    },
+    "Operation": {
+      "type": "object",
+      "properties": {
+        "op_id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "freed_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/Counts"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JournalEntry"
+          }
+        }
+      },
+      "required": [
+        "op_id",
+        "at",
+        "actor",
+        "freed_bytes",
+        "counts",
+        "entries"
+      ]
+    },
+    "RestoreOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "restored"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "not_restorable"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "failed"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "error"
+          ]
+        }
+      ]
+    },
+    "TraceStep": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "protection",
+            "profile",
+            "risk_setting",
+            "remembered",
+            "path_override",
+            "risk_ceiling",
+            "other_device",
+            "recently_modified",
+            "git",
+            "contents"
+          ]
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "action",
+        "detail"
+      ]
+    },
+    "Rule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "description": {
+          "type": "string"
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "macos",
+              "linux"
+            ]
+          }
+        },
+        "matcher": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "known-path"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "project-artifact"
+                },
+                "dir_name": {
+                  "type": "string"
+                },
+                "markers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "dir_name",
+                "markers"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "risk",
+        "description",
+        "platforms",
+        "matcher"
+      ]
+    },
+    "ExploreEntry": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "is_dir": {
+          "type": "boolean"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "newest_mtime": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "is_dir",
+        "bytes",
+        "files",
+        "newest_mtime"
+      ]
+    },
+    "SuggestRow": {
+      "type": "object",
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "clean",
+                "keep",
+                "review"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "item_id",
+        "path",
+        "bytes",
+        "action",
+        "verdict",
+        "confidence",
+        "reason"
+      ]
+    },
+    "ApplyBody": {
+      "type": "object",
+      "properties": {
+        "op_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan_id": {
+          "type": "string"
+        },
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemResult"
+          }
+        },
+        "freed_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/Counts"
+        },
+        "next": {
+          "type": "object",
+          "properties": {
+            "needs_approval": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "human_command": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "needs_approval",
+            "human_command",
+            "note"
+          ]
+        }
+      },
+      "required": [
+        "op_id",
+        "plan_id",
+        "actor",
+        "dry_run",
+        "results",
+        "freed_bytes",
+        "counts"
+      ]
+    },
+    "doc_scan": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "scan"
+        },
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Decided"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "message"
+            ]
+          }
+        },
+        "totals": {
+          "$ref": "#/$defs/Totals"
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "roots",
+        "items",
+        "warnings",
+        "totals",
+        "elapsed_ms"
+      ]
+    },
+    "doc_explore": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "explore"
+        },
+        "path": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExploreEntry"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "path",
+        "total_bytes",
+        "total_entries",
+        "entries"
+      ]
+    },
+    "doc_suggest": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "suggest"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "remote": {
+          "type": "boolean"
+        },
+        "experimental": {
+          "type": "boolean"
+        },
+        "advice_only": {
+          "const": true
+        },
+        "sent_items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dropped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unanswered": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SuggestRow"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "backend",
+        "remote",
+        "experimental",
+        "advice_only",
+        "sent_items",
+        "dropped",
+        "unanswered",
+        "items"
+      ]
+    },
+    "doc_plan": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "plan"
+        },
+        "plan_path": {
+          "type": "string",
+          "description": "CLI only: where the plan file was written"
+        },
+        "plan": {
+          "$ref": "#/$defs/Plan"
+        },
+        "scan_totals": {
+          "$ref": "#/$defs/Totals"
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "MCP only: seconds until apply_plan stops accepting this plan"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "plan",
+        "scan_totals"
+      ]
+    },
+    "doc_apply": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "apply"
+        },
+        "op_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan_id": {
+          "type": "string"
+        },
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ItemResult"
+          }
+        },
+        "freed_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/Counts"
+        },
+        "next": {
+          "type": "object",
+          "properties": {
+            "needs_approval": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "human_command": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "needs_approval",
+            "human_command",
+            "note"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "op_id",
+        "plan_id",
+        "actor",
+        "dry_run",
+        "results",
+        "freed_bytes",
+        "counts"
+      ]
+    },
+    "doc_pending": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "pending"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingEntry"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "entries"
+      ]
+    },
+    "doc_pending_approve": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "pending_approve"
+        },
+        "apply": {
+          "$ref": "#/$defs/ApplyBody"
+        },
+        "dropped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "apply",
+        "dropped",
+        "kept"
+      ]
+    },
+    "doc_pending_reject": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "pending_reject"
+        },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingEntry"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "rejected"
+      ]
+    },
+    "doc_history": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "history"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Operation"
+          }
+        },
+        "skipped_lines": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "operations",
+        "skipped_lines"
+      ]
+    },
+    "doc_restore": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "restore"
+        },
+        "op_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null when nothing was restorable"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "item_id": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/RestoreOutcome"
+              }
+            },
+            "required": [
+              "item_id",
+              "path",
+              "outcome"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "op_id",
+        "results"
+      ]
+    },
+    "doc_policy": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "policy"
+        },
+        "config_file": {
+          "type": "string"
+        },
+        "config": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "config_file",
+        "config"
+      ]
+    },
+    "doc_policy_init": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "policy_init"
+        },
+        "config_file": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "config_file"
+      ]
+    },
+    "doc_policy_remember": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "policy_remember"
+        },
+        "path": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "path",
+        "answer"
+      ]
+    },
+    "doc_explain": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "explain"
+        },
+        "path": {
+          "type": "string"
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "item": {
+          "$ref": "#/$defs/Item"
+        },
+        "decision": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/Action"
+            },
+            "trace": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TraceStep"
+              }
+            }
+          },
+          "required": [
+            "action",
+            "trace"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "path",
+        "matched"
+      ],
+      "if": {
+        "properties": {
+          "matched": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "item",
+          "decision"
+        ]
+      }
+    },
+    "doc_rules": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "rules"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rule"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "rules"
+      ]
+    },
+    "doc_error": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "raccoon.v1"
+        },
+        "kind": {
+          "const": "error"
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "usage",
+            "not_human",
+            "not_found",
+            "ai_unavailable",
+            "ai_failed",
+            "plan_expired",
+            "plan_used",
+            "no_scan",
+            "cancelled",
+            "error"
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "code",
+        "error"
+      ]
+    }
+  }
+}

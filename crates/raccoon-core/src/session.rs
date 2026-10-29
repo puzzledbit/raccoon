@@ -455,6 +455,33 @@ mod tests {
         assert_ne!(left[0].reason, "");
     }
 
+    /// Documents only a human can produce (approve, reject, restore) match
+    /// the published schema; the CLI prints these bodies unchanged.
+    #[test]
+    fn human_only_documents_match_the_schema() {
+        use crate::schema::check;
+        use serde_json::json;
+
+        let (_d, mut s) = session();
+        let id = queue_venv(&s);
+        let later = util::now() + 7 * 86_400;
+        let approved = s
+            .approve_pending(&[id], false, &Actor::Human, later)
+            .unwrap();
+        check("pending_approve", serde_json::to_value(&approved).unwrap());
+        let restored = s.restore(None, &Actor::Human, later).unwrap();
+        check("restore", serde_json::to_value(&restored).unwrap());
+
+        queue_venv(&s);
+        let id = s.pending().load().unwrap().entries[0].item.id.clone();
+        let rejected = s.reject_pending(&[id], false, &Actor::Human).unwrap();
+        check("pending_reject", json!({ "rejected": rejected }));
+        check(
+            "history",
+            json!({ "operations": crate::journal::operations(&s.journal().read().unwrap().entries), "skipped_lines": 0 }),
+        );
+    }
+
     #[test]
     fn restore_is_human_only_and_vets_destinations() {
         let (_d, s) = session();

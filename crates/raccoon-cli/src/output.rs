@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use raccoon_core::util::sanitize_display;
 use serde::Serialize;
 
-pub const SCHEMA: &str = "raccoon.v1";
+pub use raccoon_core::schema::SCHEMA;
 
 #[derive(Serialize)]
 struct Envelope<'a, T: Serialize> {
