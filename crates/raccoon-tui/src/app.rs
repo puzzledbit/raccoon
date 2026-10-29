@@ -4,6 +4,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use raccoon_ai::{Advisor, AiError, SuggestReport};
+use raccoon_core::config::AiConfig;
 
 use raccoon_core::Session;
 use raccoon_core::config::{Action, RemoveMode};
@@ -90,6 +95,15 @@ pub enum Op {
     Restore(String),
 }
 
+/// What pressing `y` in a confirmation does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnYes {
+    /// A destructive operation.
+    Run(Op),
+    /// Send item metadata to a remote AI model (not destructive).
+    AskAi,
+}
+
 /// One line of a dialog. Item lines are laid out by the renderer so paths
 /// can be shortened to the dialog width.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +122,13 @@ pub enum DialogLine {
 pub struct Confirm {
     pub title: String,
     pub lines: Vec<DialogLine>,
-    pub op: Op,
+    pub on_yes: OnYes,
+}
+
+impl Confirm {
+    pub fn destructive(&self) -> bool {
+        matches!(self.on_yes, OnYes::Run(_))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +153,58 @@ pub enum Effect {
     /// The human confirmed an operation; the loop shows "Working…" and then
     /// calls [`App::run`].
     Run(Op),
+    /// Start an AI request: the loop calls [`App::start_ai`] and runs the job
+    /// on a worker thread.
+    AskAi,
+    CancelAi,
+}
+
+/// Builds the advisor from the config; replaceable in tests.
+pub type AdvisorFactory = fn(&AiConfig) -> Result<Box<dyn Advisor>, AiError>;
+
+fn configured_advisor(config: &AiConfig) -> Result<Box<dyn Advisor>, AiError> {
+    raccoon_ai::advisor_for(config, None)
+}
+
+/// An AI request in flight.
+#[derive(Debug, Clone)]
+pub struct Asking {
+    pub backend: &'static str,
+    pub items: usize,
+    pub started: Instant,
+}
+
+/// Everything an AI request needs, detached from the app so it can run on
+/// a worker thread.
+pub struct AiJob {
+    advisor: Box<dyn Advisor>,
+    env: raccoon_core::Env,
+    items: Vec<Item>,
+    send_paths: raccoon_core::config::SendPaths,
+    now: i64,
+}
+
+impl std::fmt::Debug for AiJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiJob")
+            .field("advisor", &self.advisor.name())
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AiJob {
+    pub fn run(self, cancel: &AtomicBool) -> Result<SuggestReport, AiError> {
+        let items: Vec<&Item> = self.items.iter().collect();
+        raccoon_ai::suggest(
+            self.advisor.as_ref(),
+            &self.env,
+            &items,
+            self.send_paths,
+            self.now,
+            cancel,
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -220,6 +292,15 @@ pub struct App {
     pub now: i64,
     /// Counters of the running scan, shared with the scan thread.
     pub progress: Arc<Progress>,
+    /// AI advice by item id, and which model gave it. Advice only: it never
+    /// changes `Row::action`.
+    pub suggestions: std::collections::HashMap<String, raccoon_ai::Suggestion>,
+    pub advised_by: Option<&'static str>,
+    /// Ids the model was asked about but did not answer.
+    pub unanswered: HashSet<String>,
+    pub ai_experimental: bool,
+    pub asking: Option<Asking>,
+    pub advisor_factory: AdvisorFactory,
     // Derived data, recomputed by `refresh` instead of on every frame.
     categories: Vec<CategoryRow>,
     visible: Vec<usize>,
@@ -252,6 +333,12 @@ impl App {
             history: HistoryState::default(),
             now,
             progress: Arc::default(),
+            suggestions: std::collections::HashMap::new(),
+            advised_by: None,
+            unanswered: HashSet::new(),
+            ai_experimental: false,
+            asking: None,
+            advisor_factory: configured_advisor,
             categories: Vec::new(),
             visible: Vec::new(),
             decision: None,
@@ -479,6 +566,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => Effect::Quit,
             KeyCode::Esc if self.scanning => Effect::CancelScan,
+            KeyCode::Esc if self.asking.is_some() => Effect::CancelAi,
             KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help);
                 Effect::None
@@ -529,7 +617,10 @@ impl App {
             // and Enter, cancels.
             Modal::Confirm(confirm) => {
                 if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
-                    return Effect::Run(confirm.op);
+                    return match confirm.on_yes {
+                        OnYes::Run(op) => Effect::Run(op),
+                        OnYes::AskAi => Effect::AskAi,
+                    };
                 }
                 self.set_status("Cancelled; nothing changed.");
             }
@@ -580,6 +671,7 @@ impl App {
             KeyCode::Char('a') => self.select_auto(),
             KeyCode::Char('A') => self.selected.clear(),
             KeyCode::Char('d') => self.confirm_remove(),
+            KeyCode::Char('s') => return self.request_suggestions(),
             code if self.pane == Pane::Categories => {
                 let mut index = self.category_index();
                 if Self::move_cursor(&mut index, self.categories.len(), code) {
@@ -682,7 +774,7 @@ impl App {
         self.modal = Some(Modal::Confirm(Confirm {
             title: format!("Remove {}?", count(chosen.len())),
             lines,
-            op: Op::Remove(ids),
+            on_yes: OnYes::Run(Op::Remove(ids)),
         }));
     }
 
@@ -828,7 +920,11 @@ impl App {
                 Op::Reject(ids),
             )
         };
-        self.modal = Some(Modal::Confirm(Confirm { title, lines, op }));
+        self.modal = Some(Modal::Confirm(Confirm {
+            title,
+            lines,
+            on_yes: OnYes::Run(op),
+        }));
     }
 
     fn on_history_key(&mut self, key: KeyEvent) -> Effect {
@@ -853,7 +949,7 @@ impl App {
                 self.modal = Some(Modal::Confirm(Confirm {
                     title: format!("Put back {} from the Trash?", count(restorable.len())),
                     lines,
-                    op: Op::Restore(op.op_id.clone()),
+                    on_yes: OnYes::Run(Op::Restore(op.op_id.clone())),
                 }));
             }
             code => {
@@ -861,6 +957,148 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    /// Items worth asking about: visible and not refused by the policy.
+    fn suggestion_candidates(&self) -> Vec<&Item> {
+        self.visible
+            .iter()
+            .map(|&i| &self.rows[i])
+            .filter(|r| r.action != Action::Never)
+            .map(|r| &r.item)
+            .collect()
+    }
+
+    /// On-device models run straight away; remote ones ask first because
+    /// item metadata leaves the machine.
+    fn request_suggestions(&mut self) -> Effect {
+        if self.asking.is_some() {
+            self.set_status("Already asking; Esc cancels.");
+            return Effect::None;
+        }
+        let advisor = match (self.advisor_factory)(&self.session.config.ai) {
+            Ok(advisor) => advisor,
+            Err(e) => {
+                self.notice("AI suggestions are off", &e.to_string());
+                return Effect::None;
+            }
+        };
+        if let raccoon_ai::Availability::Unavailable(reason) = advisor.availability() {
+            self.notice(&format!("{} is not available", advisor.name()), &reason);
+            return Effect::None;
+        }
+        let count_items = self.suggestion_candidates().len().min(advisor.max_items());
+        if count_items == 0 {
+            self.set_status("Nothing to ask about.");
+            return Effect::None;
+        }
+        if !advisor.remote() {
+            return Effect::AskAi;
+        }
+        let paths = match self.session.config.ai.send_paths {
+            raccoon_core::config::SendPaths::HomeRelative => "paths relative to your home",
+            raccoon_core::config::SendPaths::BasenameOnly => {
+                "the last two folder names of each path"
+            }
+        };
+        self.modal = Some(Modal::Confirm(Confirm {
+            title: format!("Ask {} about {}?", advisor.name(), count(count_items)),
+            lines: vec![
+                DialogLine::Text(format!(
+                    "Sends to: {} ({})",
+                    advisor.provider(),
+                    advisor.name()
+                )),
+                DialogLine::Text(format!("What: {paths}, sizes, ages, rule names.")),
+                DialogLine::Text("Not sent: file contents.".to_owned()),
+                DialogLine::Text("Uses your own login; it may count against your plan.".to_owned()),
+                DialogLine::Text("Suggestions are advice; nothing is removed.".to_owned()),
+            ],
+            on_yes: OnYes::AskAi,
+        }));
+        Effect::None
+    }
+
+    /// Shows `text` in a notice, wrapped at word boundaries so long
+    /// errors and their hints stay readable.
+    fn notice(&mut self, title: &str, text: &str) {
+        const WIDTH: usize = 70;
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > WIDTH {
+                lines.push(DialogLine::Text(std::mem::take(&mut line)));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(DialogLine::Text(line));
+        }
+        self.modal = Some(Modal::Notice {
+            title: title.to_owned(),
+            lines,
+        });
+    }
+
+    /// Prepares an AI request for the worker thread, or explains why not.
+    pub fn start_ai(&mut self) -> Option<AiJob> {
+        let advisor = match (self.advisor_factory)(&self.session.config.ai) {
+            Ok(advisor) => advisor,
+            Err(e) => {
+                self.notice("AI suggestions are off", &e.to_string());
+                return None;
+            }
+        };
+        let items: Vec<Item> = self.suggestion_candidates().into_iter().cloned().collect();
+        self.asking = Some(Asking {
+            backend: advisor.name(),
+            items: items.len().min(advisor.max_items()),
+            started: Instant::now(),
+        });
+        Some(AiJob {
+            advisor,
+            env: self.session.env.clone(),
+            items,
+            send_paths: self.session.config.ai.send_paths,
+            now: self.now,
+        })
+    }
+
+    pub fn on_ai_done(&mut self, result: Result<SuggestReport, AiError>) {
+        let backend = self.asking.take().map_or("the model", |a| a.backend);
+        match result {
+            Ok(report) => {
+                self.status = format!(
+                    "{} answered for {} of {}{}. Advice only: ACTION decides.",
+                    report.backend,
+                    report.suggestions.len(),
+                    count(report.sent_items),
+                    if report.experimental {
+                        " (experimental)"
+                    } else {
+                        ""
+                    }
+                );
+                self.advised_by = Some(report.backend);
+                self.ai_experimental = report.experimental;
+                self.unanswered = report.unanswered.into_iter().collect();
+                self.suggestions = report
+                    .suggestions
+                    .into_iter()
+                    .map(|s| (s.item_id.clone(), s))
+                    .collect();
+            }
+            Err(AiError::Cancelled { .. }) => self.set_status("Cancelled; nothing was asked."),
+            Err(e) => self.notice(&format!("Asking {backend} failed"), &e.to_string()),
+        }
+    }
+
+    pub fn on_ai_cancelled(&mut self) {
+        self.asking = None;
+        self.set_status("AI request cancelled.");
     }
 
     // ------------------------------------------------------ operations ----

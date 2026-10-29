@@ -11,12 +11,19 @@ readme = "../../README.md"
 keywords = ["disk", "cleanup", "cache", "cli", "mcp"]
 categories = ["command-line-utilities", "filesystem"]
 
+[features]
+default = ["apple-fm"]
+# On-device AI suggestions with Apple Foundation Models (Apple silicon,
+# macOS 26+; the binary still runs on older systems without it).
+apple-fm = ["raccoon-ai/apple-fm"]
+
 [[bin]]
 name = "raccoon"
 path = "src/main.rs"
 
 [dependencies]
 raccoon-core.workspace = true
+raccoon-ai.workspace = true
 raccoon-tui = { path = "../raccoon-tui", version = "0.1.0" }
 anyhow.workspace = true
 clap.workspace = true

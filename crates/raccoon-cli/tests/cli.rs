@@ -443,3 +443,91 @@ fn tui_rejects_unknown_rules_before_needing_a_terminal() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown rule"));
 }
+
+#[test]
+fn suggest_end_to_end_with_a_fake_claude() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    home.projects();
+    // Agents may use a remote backend only when the config selects it.
+    home.write_config("[policy]\nrecent_window = \"0s\"\n[ai]\nbackend = \"claude\"\n");
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("stdin");
+    // Answers "keep" for every id it is sent, plus one id it was not sent.
+    let script = format!(
+        "#!/bin/sh\ncat > {log}\n\
+         ids=$(grep -o '\"id\":\"[0-9a-f]*\"' {log} | cut -d'\"' -f4)\n\
+         rows=''\nfor id in $ids; do rows=\"$rows{{\\\"id\\\":\\\"$id\\\",\\\"verdict\\\":\\\"keep\\\",\\\"confidence\\\":0.5,\\\"reason\\\":\\\"fake\\\"}},\"; done\n\
+         printf '{{\"is_error\":false,\"structured_output\":{{\"suggestions\":[%s{{\"id\":\"intruder\",\"verdict\":\"clean\",\"confidence\":1,\"reason\":\"x\"}}]}}}}' \"$rows\"\n",
+        log = log.display()
+    );
+    let path = bin.path().join("claude");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = home
+        .cmd()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .args(["--json", "suggest"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["kind"], "suggest");
+    assert_eq!(doc["remote"], true);
+    assert_eq!(doc["sent_items"], 2);
+    assert_eq!(doc["dropped"], 1, "the unknown id is ignored");
+    assert_eq!(doc["advice_only"], true);
+    assert_eq!(doc["unanswered"].as_array().unwrap().len(), 0);
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i["verdict"] == "keep"));
+    let sent = fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("~/code/web/node_modules"));
+    assert!(!sent.contains(&home.path().to_string_lossy().into_owned()));
+}
+
+#[test]
+fn suggest_without_a_backend_is_an_error() {
+    let home = Home::new();
+    home.write_config("[policy]\nrecent_window = \"0s\"\n[ai]\nbackend = \"none\"\n");
+    let (doc, code) = home.json(&["suggest"]);
+    assert_eq!(code, 1);
+    assert!(
+        doc["error"].as_str().unwrap().contains("ai.backend"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn agents_cannot_pick_a_remote_backend_on_the_command_line() {
+    let home = Home::new();
+    home.projects();
+    let (doc, code) = home.json(&["suggest", "--backend", "codex"]);
+    assert_eq!(code, 4, "{doc}");
+    assert_eq!(doc["code"], "not_human");
+    assert!(
+        doc["error"].as_str().unwrap().contains("ai.backend"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn unavailable_backends_have_a_specific_error_code() {
+    let home = Home::new();
+    home.projects();
+    home.write_config("[policy]\nrecent_window = \"0s\"\n[ai]\nbackend = \"claude\"\n");
+    let out = home
+        .cmd()
+        .env("PATH", "/nonexistent")
+        .args(["--json", "suggest"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "ai_unavailable", "{doc}");
+}

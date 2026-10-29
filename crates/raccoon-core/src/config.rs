@@ -150,6 +150,12 @@ pub struct AiConfig {
     pub backend: AiBackend,
     #[serde(default)]
     pub send_paths: SendPaths,
+    /// Model passed to `claude --model`; the CLI's default when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_model: Option<String>,
+    /// Model passed to `codex exec -m`; the CLI's default when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,10 +295,17 @@ regenerable = "delete"
 default = "trash"
 
 [ai]
+# Suggestions only: AI never changes what the policy allows.
+# auto: the on-device Apple model when available, otherwise none.
+# claude / codex send item metadata (paths, sizes, ages) to that CLI's service.
 # auto | apple-fm | claude | codex | none
 backend = "auto"
-# home-relative | basename-only
+# What is sent as the path: home-relative or basename-only.
 send_paths = "home-relative"
+# Models for the CLIs; each CLI's default when unset. A small model is
+# plenty for this task and costs less.
+# claude_model = "haiku"
+# codex_model = "gpt-5-mini"
 "#;
 
 /// A remembered answer from per-directory mode.

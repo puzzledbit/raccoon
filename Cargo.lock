@@ -645,6 +645,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fm-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f30041f6093aab2b756845e7677854bdf5aa8a35ace72d8219c204f4fd98c195"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1376,6 +1386,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "raccoon-ai"
+version = "0.1.0"
+dependencies = [
+ "fm-rs",
+ "raccoon-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "raccoon-cli"
 version = "0.1.0"
 dependencies = [
@@ -1385,6 +1407,7 @@ dependencies = [
  "clap_complete",
  "humantime",
  "predicates",
+ "raccoon-ai",
  "raccoon-core",
  "raccoon-tui",
  "serde",
@@ -1418,8 +1441,10 @@ version = "0.1.0"
 dependencies = [
  "humantime",
  "insta",
+ "raccoon-ai",
  "raccoon-core",
  "ratatui",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "unicode-width",

@@ -138,6 +138,14 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 fn status_line(app: &App) -> String {
+    if let Some(asking) = &app.asking {
+        return format!(
+            " Asking {} about {}… {} s · Esc cancels",
+            asking.backend,
+            count(asking.items),
+            asking.started.elapsed().as_secs()
+        );
+    }
     if app.scanning {
         let p = &app.progress;
         return format!(
@@ -179,7 +187,9 @@ fn status_line(app: &App) -> String {
 
 fn key_hints(app: &App) -> &'static str {
     match app.view {
-        View::Clean => " space select  a auto  d remove  / filter  o sort  r scan  ? help  q quit",
+        View::Clean => {
+            " space select  a auto  d remove  s ask AI  r scan  / filter  ? help  q quit"
+        }
         View::Explore => " enter open  backspace up  read-only view  ? help  q quit",
         View::Pending => " space select  d approve  x reject  ? help  q quit",
         View::History => " u put back from Trash  ? help  q quit",
@@ -290,7 +300,7 @@ fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     };
     render_categories(frame, left, app, theme);
     render_items(frame, middle, app, theme);
-    render_details(frame, details, app, theme);
+    render_details(frame, details, app, theme, !wide);
 }
 
 fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -316,22 +326,32 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     frame.render_stateful_widget(table, area, &mut state);
 }
 
+/// What the item pane says instead of a table, if there is nothing to list.
+fn empty_items_text(app: &App) -> Option<&'static str> {
+    if !app.scanned {
+        Some(if app.scanning {
+            "Scanning…"
+        } else {
+            "Press r to scan."
+        })
+    } else if !app.visible().is_empty() {
+        None
+    } else if app.filter.is_empty() {
+        Some("Nothing to clean here.")
+    } else {
+        Some("No items match the filter. Press / to change it or Esc to clear it.")
+    }
+}
+
 fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let focused = app.pane == Pane::Items;
     let visible = app.visible();
-    let title = format!("Items ({})", visible.len());
-    if !app.scanned || visible.is_empty() {
-        let text = if !app.scanned {
-            if app.scanning {
-                "Scanning…"
-            } else {
-                "Press r to scan."
-            }
-        } else if app.filter.is_empty() {
-            "Nothing to clean here."
-        } else {
-            "No items match the filter. Press / to change it or Esc to clear it."
-        };
+    let title = match (app.advised_by, app.ai_experimental) {
+        (Some(by), true) => format!("Items ({}) · AI: {by}, experimental", visible.len()),
+        (Some(by), false) => format!("Items ({}) · AI: {by}", visible.len()),
+        (None, _) => format!("Items ({})", visible.len()),
+    };
+    if let Some(text) = empty_items_text(app) {
         frame.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: true })
@@ -340,9 +360,22 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         );
         return;
     }
-    // Fixed columns: mark 3, size 10, risk 14, action 6, four gaps and the
-    // borders; the path gets the rest.
-    let path_width = usize::from(area.width).saturating_sub(3 + 10 + 14 + 6 + 4 + 2);
+    // The AI column appears once the model has answered: a word when there
+    // is room, a single letter (c/k/r) on narrow terminals so paths keep at
+    // least ~20 columns.
+    let ai = app.advised_by.is_some();
+    let ai_letter = area.width < 90;
+    // Column widths plus one gap per extra column, plus the borders.
+    let (ai_width, gaps) = match (ai, ai_letter) {
+        (false, _) => (0, 4),
+        (true, true) => (2, 5),
+        (true, false) => (7, 5),
+    };
+    // Narrow terminals get short risk labels (the details pane spells them
+    // out) so paths stay readable.
+    let risk_width = if ai_letter { 6 } else { 14 };
+    let path_width =
+        usize::from(area.width).saturating_sub(3 + 10 + risk_width + 6 + ai_width + gaps + 2);
     let rows: Vec<TableRow> = visible
         .iter()
         .map(|&i| {
@@ -354,43 +387,70 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             } else {
                 "[ ]"
             };
-            TableRow::new(vec![
+            let mut cells = vec![
                 Cell::from(mark),
                 right(human_bytes(row.item.bytes)),
                 Cell::from(Span::styled(
-                    row.item.risk.as_str(),
+                    if ai_letter {
+                        short_risk(row.item.risk)
+                    } else {
+                        row.item.risk.as_str()
+                    },
                     theme.risk(row.item.risk),
                 )),
                 Cell::from(Span::styled(
                     serde_name(&row.action),
                     theme.action(row.action),
                 )),
-                Cell::from(tail(&app.show(&row.item.path), path_width)),
-            ])
+            ];
+            if ai {
+                let verdict = match app.suggestions.get(&row.item.id) {
+                    Some(s) if ai_letter => serde_name(&s.verdict)[..1].to_owned(),
+                    Some(s) => serde_name(&s.verdict),
+                    None if app.unanswered.contains(&row.item.id) => "-".to_owned(),
+                    None => String::new(),
+                };
+                cells.push(Cell::from(verdict));
+            }
+            cells.push(Cell::from(tail(&app.show(&row.item.path), path_width)));
+            TableRow::new(cells)
         })
         .collect();
-    let header = bold_header(vec![
+    let mut header = vec![
         Cell::from(""),
         right("SIZE".to_owned()),
         Cell::from("RISK"),
         Cell::from("ACTION"),
-        Cell::from("PATH"),
-    ]);
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(3),
-            Constraint::Length(10),
-            Constraint::Length(14),
-            Constraint::Length(6),
-            Constraint::Min(10),
-        ],
-    )
-    .header(header)
-    .block(block(&title, focused, theme))
-    .row_highlight_style(row_style(theme, focused));
+    ];
+    let mut widths = vec![
+        Constraint::Length(3),
+        Constraint::Length(10),
+        Constraint::Length(u16::try_from(risk_width).unwrap_or(14)),
+        Constraint::Length(6),
+    ];
+    if ai {
+        header.push(Cell::from("AI"));
+        widths.push(Constraint::Length(if ai_letter { 2 } else { 7 }));
+    }
+    header.push(Cell::from("PATH"));
+    widths.push(Constraint::Min(10));
+    let header = bold_header(header);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block(&title, focused, theme))
+        .row_highlight_style(row_style(theme, focused));
     let mut state = TableState::default().with_selected(Some(app.cursor));
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// Six-column risk labels for narrow terminals.
+const fn short_risk(risk: Risk) -> &'static str {
+    match risk {
+        Risk::Regenerable => "regen",
+        Risk::Redownloadable => "redown",
+        Risk::Review => "review",
+        Risk::Protected => "prot",
+    }
 }
 
 fn age_text(now: i64, mtime: i64) -> String {
@@ -401,7 +461,7 @@ fn age_text(now: i64, mtime: i64) -> String {
     }
 }
 
-fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow: bool) {
     let Some(row) = app.current() else {
         frame.render_widget(
             Paragraph::new("Select an item to see why raccoon would or would not clean it.")
@@ -425,6 +485,38 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             Span::styled(serde_name(&row.action), theme.action(row.action)),
             Span::raw(format!(" · {}", sanitize_display(&row.reason))),
         ]),
+    ];
+    // Right under the decision it advises on, one line on narrow layouts so
+    // it never pushes the facts out of view.
+    if let Some(by) = app.advised_by {
+        let text = match app.suggestions.get(&item.id) {
+            Some(s) => format!(
+                "AI ({by}{}): {}{} · {}",
+                if app.ai_experimental {
+                    ", experimental"
+                } else {
+                    ", advice only"
+                },
+                serde_name(&s.verdict),
+                s.confidence
+                    .map_or_else(String::new, |c| format!(" {:.0}%", c * 100.0)),
+                sanitize_display(&s.reason)
+            ),
+            None if app.unanswered.contains(&item.id) => {
+                format!("AI ({by}): no answer for this item")
+            }
+            None => format!("AI ({by}): not asked about this item"),
+        };
+        // The narrow layout's short details pane gets one line; the tall
+        // side pane of the wide layout wraps the whole reason.
+        let text = if narrow {
+            head(&text, usize::from(area.width).saturating_sub(2))
+        } else {
+            text
+        };
+        lines.push(Line::from(text).style(Style::new().add_modifier(Modifier::ITALIC)));
+    }
+    lines.extend([
         Line::from(format!(
             "{} · {} · {} · would be {mode}",
             human_bytes(item.bytes),
@@ -439,7 +531,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 rule.map_or(item.rule_id.clone(), |r| sanitize_display(&r.description))
             )),
         ]),
-    ];
+    ]);
     if let Some(git) = &item.git {
         lines.push(Line::from(match git {
             GitStatus::Untracked => "Git: nothing tracked".to_owned(),
@@ -709,25 +801,29 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("1-4", "switch view: Clean, Explore, Pending, History"),
+    (
+        "1-4  q",
+        "switch view (Clean, Explore, Pending, History) / quit",
+    ),
     ("j/k ↑/↓", "move; g/G top/bottom; PgUp/PgDn page"),
     ("h/l tab", "focus categories / items"),
-    ("space", "select or unselect an item"),
-    ("a / A", "select every auto item / clear selection"),
+    ("space a A", "select an item / every auto item / clear"),
     ("d", "remove the selection (or the highlighted item)"),
     ("y", "confirm in a dialog; any other key cancels"),
-    ("/  Esc", "filter by path / clear the filter"),
-    ("o", "cycle sort: size, age, risk"),
-    ("r", "scan again; Esc cancels a running scan"),
-    ("x", "Pending: reject (nothing is removed)"),
-    ("u", "History: put trashed items back"),
-    ("q", "quit"),
+    (
+        "/  Esc",
+        "filter by path / clear the filter (Esc also cancels)",
+    ),
+    ("o  r", "cycle sort (size, age, risk) / scan again"),
+    ("s", "ask the AI for advice (never removes anything)"),
+    ("x  u", "Pending: reject · History: put trashed items back"),
 ];
 
 const GLOSSARY: &[&str] = &[
     "Risk: regenerable rebuilds itself; redownloadable needs a fetch or",
     "rebuild; review may hold your data. Action: auto is removed without",
     "asking, ask needs you, never is kept. ≈ sizes are estimates.",
+    "Narrow lists: regen/redown/review; AI c/k/r = clean/keep/review.",
 ];
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -830,7 +926,7 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
         Modal::Help => (
             "Keys".to_owned(),
             HELP.iter()
-                .map(|(k, v)| Line::from(head(&format!("{k:<9} {v}"), inner)))
+                .map(|(k, v)| Line::from(head(&format!("{k:<10} {v}"), inner)))
                 .chain(std::iter::once(Line::from("")))
                 .chain(GLOSSARY.iter().map(|l| Line::from(head(l, inner))))
                 .collect(),
@@ -875,7 +971,7 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
         .unwrap_or(u16::MAX)
         .saturating_add(4);
     let rect = centered(area, width, height);
-    let danger = matches!(modal, Modal::Confirm(_));
+    let danger = matches!(modal, Modal::Confirm(c) if c.destructive());
     let border = if danger && theme.color {
         Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {

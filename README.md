@@ -4,7 +4,7 @@ Fast disk cleanup for developers, safe for humans and AI agents.
 
 raccoon finds reclaimable space (build artifacts, package manager and tool caches, model downloads), labels each item with a risk class, and only removes what your policy allows. It is a single Rust binary for macOS and Linux.
 
-> Status: early development. Done: core engine, CLI, terminal UI. In progress: AI suggestions, MCP server, web UI.
+> Status: early development. Done: core engine, CLI, terminal UI, AI suggestions. In progress: MCP server, web UI.
 
 ## Quick start
 
@@ -31,6 +31,22 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, sw
 - **History**: past operations and the items they touched; `u` puts trashed items back.
 
 Press `?` for all keys. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
+
+## AI suggestions
+
+`raccoon suggest` (or `s` in the TUI) asks a model which items look safe to clean. Suggestions are advice only: they never change what the policy allows, and nothing is removed until you remove it.
+
+| Backend | Where it runs | Setup |
+|---|---|---|
+| `apple-fm` (default via `auto`) | On your Mac (Apple Intelligence, macOS 26+) | Turn on Apple Intelligence |
+| `claude` | Anthropic, through your Claude Code login | `claude` on PATH; set `ai.backend = "claude"` |
+| `codex` | OpenAI, through your Codex login | `codex` on PATH; set `ai.backend = "codex"`. Refused while codex keeps command execution on (true of codex-cli 0.164.0) |
+
+`auto` never picks a remote backend. Models see metadata only: the path (relative to home; the last two folder names with `ai.send_paths = "basename-only"` and for anything outside home), rule, risk, size, file count, age and git status, never file contents. Claude runs with every tool, MCP server and plugin disabled. Codex runs in a read-only sandbox with your Codex config ignored and its shell, apps, plugins, hooks and agent features switched off; raccoon refuses codex if it reports command execution still on after that (codex-cli 0.164.0 does, so it is refused for now). Both run from an empty temporary directory and can be cancelled with Esc in the TUI. The TUI asks before sending anything. Agents (no terminal) may use a remote backend only when your config selects it; `--backend claude` on an agent's command line is refused. Pick cheaper models with `ai.claude_model` / `ai.codex_model`.
+
+On-device suggestions need an Apple silicon Mac with macOS 26 and Apple Intelligence. The default build has only been verified on macOS 26; for older Macs, build with `cargo install --path crates/raccoon-cli --no-default-features` (no Apple-framework dependency, other backends still work).
+
+The on-device model is private and free but often wrong, so its answers are labelled **experimental**: confidence is hidden, and it can never call a `review`-risk item "clean". When the item list is narrow (under 90 columns, e.g. an 80- or 120-column terminal) the TUI shows risks as regen/redown/review and AI verdicts as c/k/r; the details pane spells them out.
 
 ## Safety model
 

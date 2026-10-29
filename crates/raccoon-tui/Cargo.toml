@@ -10,12 +10,14 @@ authors.workspace = true
 
 [dependencies]
 raccoon-core.workspace = true
+raccoon-ai.workspace = true
 ratatui = "0.30.2"
 humantime.workspace = true
 thiserror.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]
+serde_json.workspace = true
 insta = "1.49"
 tempfile.workspace = true
 

@@ -26,7 +26,7 @@ use serde::Serialize;
 use crate::Exit;
 use crate::args::{
     ApplyArgs, Cli, Command, PendingAction, PendingSelect, PlanArgs, PolicyAction, RememberArg,
-    ScanArgs, SelectMode,
+    ScanArgs, SelectMode, SuggestArgs,
 };
 use crate::output::{self, Table, name};
 
@@ -90,6 +90,7 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         Command::Tui(args) => tui_cmd(ctx, &args),
         Command::Scan(args) => scan_cmd(&ctx, &args),
         Command::Explore { path, limit } => explore_cmd(&ctx, path.as_deref(), limit),
+        Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),
         Command::Pending { action } => match action.unwrap_or(PendingAction::List) {
@@ -310,6 +311,186 @@ fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize) -> anyhow::Result<E
         ctx.show(&dir)
     );
     Ok(Exit::Ok)
+}
+
+// ------------------------------------------------------------- suggest ----
+
+/// One item in `raccoon suggest` output; `verdict` is absent when the model
+/// gave no answer for it.
+#[derive(Serialize)]
+struct SuggestRow<'a> {
+    item_id: &'a str,
+    path: &'a Path,
+    bytes: u64,
+    action: Action,
+    verdict: Option<raccoon_ai::Verdict>,
+    confidence: Option<f32>,
+    reason: &'a str,
+}
+
+/// The advisor for this call, enforcing who may send data off the machine.
+fn choose_advisor(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Box<dyn raccoon_ai::Advisor>> {
+    let config = &ctx.session.config.ai;
+    let choice = args.backend.map(raccoon_core::config::AiBackend::from);
+    // Agents may send data off the machine only where the user configured
+    // it; a flag on their own command line is not consent.
+    if let Some(backend) = choice
+        && raccoon_ai::is_remote(backend)
+        && backend != config.backend
+        && !io::stdin().is_terminal()
+    {
+        return Err(SessionError::NotHuman(
+            "choosing a remote AI backend on the command line (set ai.backend in the config instead)",
+        )
+        .into());
+    }
+    let advisor = raccoon_ai::advisor_for(config, choice)?;
+    if let raccoon_ai::Availability::Unavailable(reason) = advisor.availability() {
+        return Err(raccoon_ai::AiError::Unavailable {
+            backend: advisor.name(),
+            reason,
+        }
+        .into());
+    }
+    Ok(advisor)
+}
+
+fn suggest_cmd(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Exit> {
+    let advisor = choose_advisor(ctx, args)?;
+    let report = run_scan(ctx, &args.scan)?;
+    let policy = ctx.session.policy()?;
+    let at = now();
+    let decided = policy.decide_all(&report.items, at);
+    // Items the policy refuses are not worth asking about.
+    let candidates: Vec<&raccoon_core::Item> = decided
+        .iter()
+        .filter(|d| d.action != Action::Never)
+        .map(|d| d.item)
+        .collect();
+    let send_paths = ctx.session.config.ai.send_paths;
+    let answer = if candidates.is_empty() {
+        None
+    } else {
+        if !ctx.json {
+            let what = match send_paths {
+                raccoon_core::config::SendPaths::HomeRelative => "paths relative to home",
+                raccoon_core::config::SendPaths::BasenameOnly => "last two folder names",
+            };
+            let sent = candidates.len().min(advisor.max_items());
+            if advisor.remote() {
+                eprintln!(
+                    "Asking {} ({}) about {sent} items: sending {what}, sizes and ages; no file contents.",
+                    advisor.name(),
+                    advisor.provider()
+                );
+            } else {
+                eprintln!("Asking {} about {sent} items on this Mac…", advisor.name());
+            }
+        }
+        Some(raccoon_ai::suggest(
+            advisor.as_ref(),
+            ctx.env(),
+            &candidates,
+            send_paths,
+            at,
+            &AtomicBool::new(false),
+        )?)
+    };
+
+    let mut rows: Vec<SuggestRow<'_>> = Vec::new();
+    if let Some(answer) = &answer {
+        let asked: Vec<&str> = answer
+            .suggestions
+            .iter()
+            .map(|s| s.item_id.as_str())
+            .chain(answer.unanswered.iter().map(String::as_str))
+            .collect();
+        for d in decided
+            .iter()
+            .filter(|d| asked.contains(&d.item.id.as_str()))
+        {
+            let s = answer.suggestions.iter().find(|s| s.item_id == d.item.id);
+            rows.push(SuggestRow {
+                item_id: &d.item.id,
+                path: &d.item.path,
+                bytes: d.item.bytes,
+                action: d.action,
+                verdict: s.map(|s| s.verdict),
+                confidence: s.and_then(|s| s.confidence),
+                reason: s.map_or("", |s| s.reason.as_str()),
+            });
+        }
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+    let unanswered: Vec<&str> = answer
+        .as_ref()
+        .map(|a| a.unanswered.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    if ctx.json {
+        output::json(
+            "suggest",
+            &serde_json::json!({
+                "backend": advisor.name(),
+                "remote": advisor.remote(),
+                "experimental": advisor.experimental(),
+                "advice_only": true,
+                "sent_items": answer.as_ref().map_or(0, |a| a.sent_items),
+                "dropped": answer.as_ref().map_or(0, |a| a.dropped),
+                "unanswered": unanswered,
+                "items": rows,
+            }),
+        )?;
+        return Ok(Exit::Ok);
+    }
+    match &answer {
+        Some(answer) => print_suggestions(ctx, &rows, answer),
+        None => println!("Nothing to ask about."),
+    }
+    Ok(Exit::Ok)
+}
+
+fn print_suggestions(ctx: &Ctx, rows: &[SuggestRow<'_>], answer: &raccoon_ai::SuggestReport) {
+    let mut table =
+        Table::new(&["ID", "SIZE", "ACTION", "AI", "CONF", "PATH", "REASON"]).right_align(&[1, 4]);
+    for r in rows {
+        table.row([
+            r.item_id.to_owned(),
+            human_bytes(r.bytes),
+            name(&r.action),
+            r.verdict
+                .map_or_else(|| "no answer".to_owned(), |v| name(&v)),
+            r.confidence
+                .map_or_else(String::new, |c| format!("{:.0}%", c * 100.0)),
+            ctx.show(r.path),
+            r.reason.to_owned(),
+        ]);
+    }
+    table.print();
+    println!(
+        "\n{} answered for {} of {} items{}{}. Advice only: ACTION is what the policy allows.",
+        answer.backend,
+        answer.suggestions.len(),
+        answer.sent_items,
+        if answer.experimental {
+            " (experimental: on-device answers are often wrong; confidence hidden)"
+        } else {
+            ""
+        },
+        if answer.dropped > 0 {
+            format!(
+                "; {} invalid {} ignored",
+                answer.dropped,
+                if answer.dropped == 1 {
+                    "answer"
+                } else {
+                    "answers"
+                }
+            )
+        } else {
+            String::new()
+        }
+    );
 }
 
 // ---------------------------------------------------------------- plan ----

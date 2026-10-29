@@ -1,0 +1,431 @@
+//! Advisors backed by the user's own coding-agent CLIs. raccoon passes no
+//! credentials: each CLI uses its existing login.
+//!
+//! Both run without a shell, from an empty temporary directory, with tools
+//! and the user's extensions (MCP servers, plugins, hooks) disabled, and
+//! under a timeout. The prompt goes on stdin so it never appears in the
+//! process list.
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use raccoon_core::process::{self, Limits, RunError};
+use raccoon_core::util::sanitize_display;
+
+use crate::{Advisor, AiError, Availability, response_schema};
+
+const TIMEOUT: Duration = Duration::from_secs(180);
+/// An answer for 150 items is a few tens of kilobytes.
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+/// Items per request: enough for a full scan, small enough to stay cheap.
+const MAX_ITEMS: usize = 150;
+
+/// Codex features that could let the model act instead of answer: run
+/// commands, use the user's apps, plugins, MCP tools or hooks, search or
+/// browse the web, or spawn agents. All are switched off for raccoon's
+/// request. Checked against `codex features list` of codex-cli 0.164.0;
+/// newer versions may add tools that need adding here.
+const CODEX_DISABLED_FEATURES: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "unified_exec_tty",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "hooks",
+    "multi_agent",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "image_generation",
+    "view_image",
+    "code_mode_host",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "tool_suggest",
+    "standalone_web_search",
+    "web_search_request",
+    "web_search_cached",
+];
+
+fn prompt(instructions: &str, items: &str) -> Vec<u8> {
+    format!("{instructions}\n\nItems (JSON):\n{items}\n").into_bytes()
+}
+
+/// Finds `program` in `PATH` unless it is already a path.
+fn locate(program: &Path) -> Option<PathBuf> {
+    let executable = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.components().count() > 1 {
+        return executable(program).then(|| program.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| executable(candidate))
+}
+
+fn availability(program: &Path) -> Availability {
+    if locate(program).is_some() {
+        Availability::Available
+    } else {
+        Availability::Unavailable(format!(
+            "`{}` is not installed or not on PATH",
+            program.display()
+        ))
+    }
+}
+
+/// The most useful line of a failed run: a JSON `result` field if the CLI
+/// printed its envelope, else the last line of stderr or stdout.
+fn failure_text(out: &process::Output) -> String {
+    if let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(result) = envelope["result"].as_str()
+        && !result.trim().is_empty()
+    {
+        return result.trim().to_owned();
+    }
+    [&out.stderr, &out.stdout]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+        .find(|t| !t.is_empty())
+        .and_then(|t| t.lines().last().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+struct Run<'a> {
+    backend: &'static str,
+    program: &'a Path,
+    args: Vec<OsString>,
+    stdin: Vec<u8>,
+    cwd: &'a Path,
+    timeout: Duration,
+    cancel: &'a AtomicBool,
+    /// Shown after a failure, e.g. how to log in.
+    hint: &'static str,
+}
+
+fn run(spec: &Run<'_>) -> Result<process::Output, AiError> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(&spec.args).current_dir(spec.cwd);
+    let limits = Limits {
+        timeout: spec.timeout,
+        max_output: MAX_OUTPUT,
+        cancel: Some(spec.cancel),
+    };
+    let backend = spec.backend;
+    let out = process::run_with(cmd, Some(&spec.stdin), limits).map_err(|e| match e {
+        RunError::Cancelled { .. } => AiError::Cancelled { backend },
+        other => AiError::Backend {
+            backend,
+            message: other.to_string(),
+        },
+    })?;
+    if !out.status.success() {
+        let text: String = failure_text(&out).chars().take(300).collect();
+        return Err(AiError::Backend {
+            backend,
+            message: format!("{} ({})", sanitize_display(&text), spec.hint),
+        });
+    }
+    Ok(out)
+}
+
+fn scratch(backend: &'static str) -> Result<tempfile::TempDir, AiError> {
+    tempfile::Builder::new()
+        .prefix("raccoon-ai-")
+        .tempdir()
+        .map_err(|e| AiError::Backend {
+            backend,
+            message: format!("cannot create a working directory: {e}"),
+        })
+}
+
+/// `claude -p` from Claude Code, with every tool and extension disabled.
+#[derive(Debug, Clone)]
+pub struct ClaudeCli {
+    program: PathBuf,
+    model: Option<String>,
+    timeout: Duration,
+}
+
+impl ClaudeCli {
+    pub fn new(model: Option<String>) -> Self {
+        Self::with_program(Path::new("claude"), model)
+    }
+
+    pub fn with_program(program: &Path, model: Option<String>) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            model,
+            timeout: TIMEOUT,
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+impl Advisor for ClaudeCli {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+
+    fn provider(&self) -> &'static str {
+        "Anthropic"
+    }
+
+    fn remote(&self) -> bool {
+        true
+    }
+
+    fn max_items(&self) -> usize {
+        MAX_ITEMS
+    }
+
+    fn availability(&self) -> Availability {
+        availability(&self.program)
+    }
+
+    fn ask(&self, instructions: &str, items: &str, cancel: &AtomicBool) -> Result<String, AiError> {
+        let dir = scratch(self.name())?;
+        let mut args: Vec<OsString> = [
+            "-p",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--json-schema",
+            &response_schema().to_string(),
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        if let Some(model) = &self.model {
+            args.extend([OsString::from("--model"), OsString::from(model)]);
+        }
+        let out = run(&Run {
+            backend: self.name(),
+            program: &self.program,
+            args,
+            stdin: prompt(instructions, items),
+            cwd: dir.path(),
+            timeout: self.timeout,
+            cancel,
+            hint: "run `claude` once in a terminal to check that you are logged in",
+        })?;
+        let bad = |message: String| AiError::BadAnswer {
+            backend: "claude",
+            message,
+        };
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| bad(e.to_string()))?;
+        if envelope["is_error"].as_bool() == Some(true) {
+            return Err(AiError::Backend {
+                backend: self.name(),
+                message: sanitize_display(envelope["result"].as_str().unwrap_or("unknown error")),
+            });
+        }
+        match (&envelope["structured_output"], &envelope["result"]) {
+            (structured, _) if structured.is_object() => Ok(structured.to_string()),
+            (_, serde_json::Value::String(text)) => Ok(text.clone()),
+            _ => Err(bad("no structured_output or result in the reply".to_owned())),
+        }
+    }
+}
+
+/// `codex exec` from the Codex CLI: read-only sandbox, the user's config
+/// ignored, and every tool feature disabled.
+#[derive(Debug, Clone)]
+pub struct CodexCli {
+    program: PathBuf,
+    model: Option<String>,
+    timeout: Duration,
+}
+
+impl CodexCli {
+    pub fn new(model: Option<String>) -> Self {
+        Self::with_program(Path::new("codex"), model)
+    }
+
+    pub fn with_program(program: &Path, model: Option<String>) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            model,
+            timeout: TIMEOUT,
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// Codex features that execute commands. raccoon refuses to use codex while
+/// any of them is still on after its `--disable` flags.
+const CODEX_EXEC_FEATURES: &[&str] = &["shell_tool", "unified_exec", "unified_exec_tty"];
+
+impl CodexCli {
+    /// Asks codex which features are actually on with raccoon's flags, and
+    /// fails closed unless every command-running feature is off. codex-cli
+    /// 0.164.0 keeps `unified_exec` on regardless (verified with a real
+    /// run), so codex is unavailable there.
+    fn exec_lockdown(&self) -> Availability {
+        // An empty CODEX_HOME mirrors `--ignore-user-config` of the real
+        // call: the user's config must not make this check look safer than
+        // the request will be.
+        let empty_home = match scratch(self.name()) {
+            Ok(dir) => dir,
+            Err(e) => return Availability::Unavailable(e.to_string()),
+        };
+        let mut cmd = Command::new(&self.program);
+        cmd.env("CODEX_HOME", empty_home.path())
+            .current_dir(empty_home.path());
+        for feature in CODEX_DISABLED_FEATURES {
+            cmd.args(["--disable", feature]);
+        }
+        cmd.args(["features", "list"]);
+        let out = match process::run(cmd, None, Duration::from_secs(20)) {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                return Availability::Unavailable(format!(
+                    "cannot read codex features: {}",
+                    failure_text(&out)
+                ));
+            }
+            Err(e) => return Availability::Unavailable(format!("cannot read codex features: {e}")),
+        };
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let enabled = |name: &str| {
+            listing
+                .lines()
+                .find_map(|line| {
+                    let mut cols = line.split_whitespace();
+                    if cols.next() != Some(name) {
+                        return None;
+                    }
+                    // Only an exact `false` counts as off; any other value is
+                    // a layout raccoon does not know and is treated as unknown.
+                    match cols.last() {
+                        Some("false") => Some(Some(false)),
+                        Some("true") => Some(Some(true)),
+                        _ => Some(None),
+                    }
+                })
+                .flatten()
+        };
+        let mut still_on = Vec::new();
+        for feature in CODEX_EXEC_FEATURES {
+            match enabled(feature) {
+                Some(false) => {}
+                Some(true) => still_on.push(*feature),
+                // Unknown layout or a renamed feature: do not guess.
+                None => {
+                    return Availability::Unavailable(format!(
+                        "cannot confirm that codex feature `{feature}` is off"
+                    ));
+                }
+            }
+        }
+        if still_on.is_empty() {
+            Availability::Available
+        } else {
+            Availability::Unavailable(format!(
+                "this codex version keeps command execution on ({}) even when raccoon disables it, so a crafted file name could make it read your files; use claude or apple-fm",
+                still_on.join(", ")
+            ))
+        }
+    }
+}
+
+impl Advisor for CodexCli {
+    fn name(&self) -> &'static str {
+        "codex"
+    }
+
+    fn provider(&self) -> &'static str {
+        "OpenAI"
+    }
+
+    fn remote(&self) -> bool {
+        true
+    }
+
+    fn max_items(&self) -> usize {
+        MAX_ITEMS
+    }
+
+    fn availability(&self) -> Availability {
+        match availability(&self.program) {
+            Availability::Available => self.exec_lockdown(),
+            unavailable @ Availability::Unavailable(_) => unavailable,
+        }
+    }
+
+    fn ask(&self, instructions: &str, items: &str, cancel: &AtomicBool) -> Result<String, AiError> {
+        // Checked here too, so a caller that skips `availability` cannot
+        // reach a codex that can still run commands.
+        if let Availability::Unavailable(reason) = self.exec_lockdown() {
+            return Err(AiError::Unavailable {
+                backend: self.name(),
+                reason,
+            });
+        }
+        let dir = scratch(self.name())?;
+        let schema = dir.path().join("schema.json");
+        let answer = dir.path().join("answer.json");
+        std::fs::write(&schema, response_schema().to_string()).map_err(|e| AiError::Backend {
+            backend: self.name(),
+            message: e.to_string(),
+        })?;
+        let mut args: Vec<OsString> = [
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        for feature in CODEX_DISABLED_FEATURES {
+            args.extend([OsString::from("--disable"), OsString::from(feature)]);
+        }
+        args.extend([OsString::from("--output-schema"), schema.into_os_string()]);
+        args.extend([OsString::from("-o"), answer.clone().into_os_string()]);
+        if let Some(model) = &self.model {
+            args.extend([OsString::from("-m"), OsString::from(model)]);
+        }
+        args.push(OsString::from("-"));
+        run(&Run {
+            backend: self.name(),
+            program: &self.program,
+            args,
+            stdin: prompt(instructions, items),
+            cwd: dir.path(),
+            timeout: self.timeout,
+            cancel,
+            hint: "run `codex` once in a terminal to check that you are logged in and the model is available",
+        })?;
+        std::fs::read_to_string(&answer).map_err(|_| AiError::BadAnswer {
+            backend: self.name(),
+            message: "codex finished without writing an answer".to_owned(),
+        })
+    }
+}

@@ -50,9 +50,19 @@ fn main() -> ExitCode {
     match commands::run(cli) {
         Ok(exit) => exit.into(),
         Err(err) => {
-            let (code, exit) = match err.downcast_ref::<SessionError>() {
-                Some(SessionError::NotHuman(_)) => ("not_human", Exit::Refused),
-                Some(SessionError::UnknownPending(_)) => ("not_found", Exit::Error),
+            let (code, exit) = match (
+                err.downcast_ref::<SessionError>(),
+                err.downcast_ref::<raccoon_ai::AiError>(),
+            ) {
+                (Some(SessionError::NotHuman(_)), _) => ("not_human", Exit::Refused),
+                (Some(SessionError::UnknownPending(_)), _) => ("not_found", Exit::Error),
+                (
+                    _,
+                    Some(
+                        raccoon_ai::AiError::NoBackend(_) | raccoon_ai::AiError::Unavailable { .. },
+                    ),
+                ) => ("ai_unavailable", Exit::Error),
+                (_, Some(_)) => ("ai_failed", Exit::Error),
                 _ => ("error", Exit::Error),
             };
             let message = format!("{err:#}");

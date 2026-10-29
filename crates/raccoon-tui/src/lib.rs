@@ -78,11 +78,17 @@ struct ExploreJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct AiRun {
+    rx: Receiver<Result<raccoon_ai::SuggestReport, raccoon_ai::AiError>>,
+    cancel: Arc<AtomicBool>,
+}
+
 /// Background work in flight; starting a job cancels its predecessor.
 #[derive(Default)]
 struct Jobs {
     scan: Option<ScanJob>,
     explore: Option<ExploreJob>,
+    ai: Option<AiRun>,
 }
 
 impl Jobs {
@@ -91,6 +97,9 @@ impl Jobs {
             job.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(job) = &self.explore {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &self.ai {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -154,6 +163,25 @@ fn event_loop(
                 app.set_status("Scan cancelled; results may be incomplete. Press r to scan again.");
             }
             Effect::Explore(path) => start_explore(&mut jobs, path),
+            Effect::AskAi => {
+                if let Some(job) = app.start_ai() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let flag = Arc::clone(&cancel);
+                    let (tx, rx) = mpsc::channel();
+                    thread::spawn(move || {
+                        let _ = tx.send(job.run(&flag));
+                    });
+                    jobs.ai = Some(AiRun { rx, cancel });
+                }
+            }
+            Effect::CancelAi => {
+                // Kills a CLI backend; an on-device request is abandoned and
+                // finishes unseen in the background.
+                if let Some(job) = jobs.ai.take() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                app.on_ai_cancelled();
+            }
             Effect::Run(op) => {
                 let doing = match &op {
                     app::Op::Remove(_) => "Removing items…",
@@ -177,6 +205,20 @@ fn event_loop(
 }
 
 fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
+    if let Some(job) = &jobs.ai {
+        let result = match job.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err(raccoon_ai::AiError::Backend {
+                backend: "AI",
+                message: "the request stopped unexpectedly".to_owned(),
+            })),
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(result) = result {
+            app.on_ai_done(result);
+            jobs.ai = None;
+        }
+    }
     if let Some(job) = &jobs.scan {
         match job.rx.try_recv() {
             Ok(report) => {

@@ -45,6 +45,7 @@ Formal JSON Schema files are planned for M4, shared with the MCP server. The fie
 |---|---|---|
 | `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms` |
 | `explore` | `explore` | `path`, `total_bytes`, `total_entries`, `entries: [{path, is_dir, bytes, files, newest_mtime}]` (limited by `--limit`) |
+| `suggest` | `suggest` | `backend`, `remote`, `experimental`, `advice_only: true`, `sent_items`, `dropped`, `unanswered: [id]`, `items: [{item_id, path, bytes, action, verdict: clean \| keep \| review \| null, confidence: number \| null, reason}]` |
 | `plan` | `plan` | `plan_path`, `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |
 | `apply` | `apply` | `op_id` (`null` for dry runs), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` |
 | `pending` | `pending list` | `entries: [{item, requested_by: Actor, requested_at, plan_id, reason}]` |
@@ -57,7 +58,7 @@ Formal JSON Schema files are planned for M4, shared with the MCP server. The fie
 | `policy_remember` | `policy remember` | `path`, `answer` |
 | `explain` | `policy explain` | `path`, `matched`, `item?`, `decision?: {action, trace: [{source, action, detail}]}` |
 | `rules` | `rules` | `rules: [{id, category, risk, description, platforms, matcher}]` |
-| `error` | any failure | `code: usage \| not_human \| not_found \| error`, `error` (message) |
+| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| error`, `error` (message) |
 
 ## Exit codes
 

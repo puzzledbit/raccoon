@@ -549,3 +549,278 @@ fn quit_and_cancel() {
     );
     assert_eq!(f.app.view, View::Clean);
 }
+
+// ------------------------------------------------------------------ AI ----
+
+use std::sync::atomic::AtomicBool;
+
+use raccoon_ai::{Advisor, AiError, Availability};
+use raccoon_core::config::AiConfig;
+
+/// Calls everything it is shown "clean" with full confidence: the worst
+/// advice possible, used to prove advice changes nothing.
+struct CleanEverything {
+    remote: bool,
+}
+
+impl Advisor for CleanEverything {
+    fn name(&self) -> &'static str {
+        if self.remote { "cloudy" } else { "local" }
+    }
+    fn provider(&self) -> &'static str {
+        "Cloudy Corp"
+    }
+    fn remote(&self) -> bool {
+        self.remote
+    }
+    fn max_items(&self) -> usize {
+        100
+    }
+    fn availability(&self) -> Availability {
+        Availability::Available
+    }
+    fn ask(
+        &self,
+        _instructions: &str,
+        items: &str,
+        _cancel: &AtomicBool,
+    ) -> Result<String, AiError> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(items).unwrap();
+        let suggestions: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| serde_json::json!({"id": r["id"], "verdict": "clean", "confidence": 1.0, "reason": "delete it all"}))
+            .collect();
+        Ok(serde_json::json!({ "suggestions": suggestions }).to_string())
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn local_advisor(_: &AiConfig) -> Result<Box<dyn Advisor>, AiError> {
+    Ok(Box::new(CleanEverything { remote: false }))
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn remote_advisor(_: &AiConfig) -> Result<Box<dyn Advisor>, AiError> {
+    Ok(Box::new(CleanEverything { remote: true }))
+}
+
+fn no_advisor(_: &AiConfig) -> Result<Box<dyn Advisor>, AiError> {
+    Err(AiError::NoBackend(Some(
+        "Apple Intelligence is turned off".to_owned(),
+    )))
+}
+
+/// Runs an AI request the way the event loop does, synchronously.
+fn ask_ai(app: &mut App) {
+    let job = app.start_ai().expect("a job");
+    assert!(app.asking.is_some());
+    let result = job.run(&AtomicBool::new(false));
+    app.on_ai_done(result);
+}
+
+#[test]
+fn ask_ai_without_a_backend_explains_why() {
+    let mut f = fixture();
+    f.app.advisor_factory = no_advisor;
+    assert_eq!(key(&mut f.app, KeyCode::Char('s')), Effect::None);
+    let Some(Modal::Notice { lines, .. }) = &f.app.modal else {
+        panic!("expected a notice, got {:?}", f.app.modal);
+    };
+    // Notices wrap; join the lines to check the whole message.
+    let text = lines
+        .iter()
+        .map(|l| match l {
+            crate::app::DialogLine::Text(t) => t.as_str(),
+            _ => "",
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("Apple Intelligence is turned off") && text.contains("ai.backend"),
+        "{text}"
+    );
+}
+
+#[test]
+fn local_models_run_without_a_dialog_and_never_change_what_is_removed() {
+    let mut f = fixture();
+    f.app.advisor_factory = local_advisor;
+    keys(&mut f.app, "a");
+    let selected_before = f.app.selected.clone();
+    keys(&mut f.app, "d");
+    let Some(Modal::Confirm(before)) = f.app.modal.clone() else {
+        panic!("no confirm")
+    };
+    key(&mut f.app, KeyCode::Esc);
+
+    assert_eq!(key(&mut f.app, KeyCode::Char('s')), Effect::AskAi);
+    ask_ai(&mut f.app);
+    assert!(f.app.asking.is_none());
+    assert_eq!(f.app.suggestions.len(), 3, "every item was called clean");
+    assert!(
+        f.app.status.contains("local answered for 3 of 3 items"),
+        "{}",
+        f.app.status
+    );
+
+    // Selecting auto items and the removal dialog are exactly as before.
+    keys(&mut f.app, "Aa");
+    assert_eq!(
+        f.app.selected, selected_before,
+        "the ask item is not selected"
+    );
+    keys(&mut f.app, "d");
+    let Some(Modal::Confirm(after)) = f.app.modal.clone() else {
+        panic!("no confirm")
+    };
+    assert_eq!(before.title, after.title);
+    assert_eq!(before.lines, after.lines);
+    let venv = &f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]];
+    assert_eq!(venv.action, raccoon_core::config::Action::Ask);
+}
+
+#[test]
+fn remote_models_ask_for_consent_naming_the_provider() {
+    let mut f = fixture();
+    f.app.advisor_factory = remote_advisor;
+    assert_eq!(key(&mut f.app, KeyCode::Char('s')), Effect::None);
+    let Some(Modal::Confirm(confirm)) = f.app.modal.clone() else {
+        panic!("expected a confirmation, got {:?}", f.app.modal);
+    };
+    assert!(!confirm.destructive());
+    assert!(
+        confirm.title.starts_with("Ask cloudy about 3 items"),
+        "{}",
+        confirm.title
+    );
+    assert!(format!("{:?}", confirm.lines).contains("Sends to: Cloudy Corp (cloudy)"));
+    let screen = render(&f.app, 80, 24);
+    assert!(
+        screen.contains("Sends to: Cloudy Corp (cloudy)"),
+        "{screen}"
+    );
+    assert_eq!(key(&mut f.app, KeyCode::Char('n')), Effect::None);
+    assert!(f.app.suggestions.is_empty(), "nothing was asked");
+    keys(&mut f.app, "s");
+    assert_eq!(key(&mut f.app, KeyCode::Char('y')), Effect::AskAi);
+}
+
+#[test]
+fn esc_cancels_a_running_request() {
+    let mut f = fixture();
+    f.app.advisor_factory = local_advisor;
+    let _job = f.app.start_ai().unwrap();
+    assert!(render(&f.app, 80, 24).contains("Asking local about 3 items"));
+    assert_eq!(key(&mut f.app, KeyCode::Esc), Effect::CancelAi);
+    f.app.on_ai_cancelled();
+    assert!(f.app.asking.is_none());
+    assert!(f.app.suggestions.is_empty());
+}
+
+#[test]
+fn ai_column_fits_80_columns_as_letters() {
+    let mut f = fixture();
+    f.app.advisor_factory = local_advisor;
+    ask_ai(&mut f.app);
+    f.app.cursor = row_of(&f.app, "python-venv");
+    insta::assert_snapshot!("ai_80x24", render(&f.app, 80, 24));
+    let screen = render(&f.app, 80, 24);
+    assert!(
+        screen.contains("redownloadable"),
+        "risk is not truncated:\n{screen}"
+    );
+    assert!(
+        screen.contains("~/code/api/.venv"),
+        "paths stay readable:\n{screen}"
+    );
+    insta::assert_snapshot!("ai_160x48", render(&f.app, 160, 48));
+}
+
+#[test]
+fn experimental_advice_is_labelled() {
+    let mut f = fixture();
+    f.app.advised_by = Some("apple-fm");
+    f.app.ai_experimental = true;
+    let venv = f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]]
+        .item
+        .id
+        .clone();
+    f.app.suggestions.insert(
+        venv.clone(),
+        raccoon_ai::Suggestion {
+            item_id: venv,
+            verdict: raccoon_ai::Verdict::Review,
+            confidence: None,
+            reason: "old environment".to_owned(),
+        },
+    );
+    f.app.cursor = row_of(&f.app, "python-venv");
+    let screen = render(&f.app, 160, 48);
+    assert!(screen.contains("AI: apple-fm, experimental"), "{screen}");
+    assert!(
+        screen.contains("AI (apple-fm, experimental): review · old"),
+        "{screen}"
+    );
+    assert!(!screen.contains('%'), "no confidence shown:\n{screen}");
+}
+
+#[test]
+fn help_fits_80x24_with_the_legend() {
+    let mut f = fixture();
+    keys(&mut f.app, "?");
+    let screen = render(&f.app, 80, 24);
+    assert!(!screen.contains("more lines"), "help is cut off:\n{screen}");
+    for needle in [
+        "regen/redown/review",
+        "c/k/r",
+        "≈ sizes are estimates",
+        "any key to close",
+    ] {
+        assert!(screen.contains(needle), "{needle} missing:\n{screen}");
+    }
+}
+
+#[test]
+fn long_reasons_wrap_in_the_wide_layout() {
+    let mut f = fixture();
+    let venv = f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]]
+        .item
+        .id
+        .clone();
+    f.app.advised_by = Some("claude");
+    f.app.suggestions.insert(
+        venv.clone(),
+        raccoon_ai::Suggestion {
+            item_id: venv,
+            verdict: raccoon_ai::Verdict::Keep,
+            confidence: Some(0.7),
+            reason: "Python venv is redownloadable and untracked, but the project was modified today and rebuilding it is costly.".to_owned(),
+        },
+    );
+    f.app.cursor = row_of(&f.app, "python-venv");
+    let wide = render(&f.app, 200, 60);
+    assert!(
+        wide.contains("rebuilding it is costly."),
+        "reason cut in the wide layout:\n{wide}"
+    );
+    assert!(wide.contains("advice only"), "{wide}");
+    let narrow = render(&f.app, 80, 24);
+    assert!(
+        !narrow.contains("costly"),
+        "narrow keeps one line so the facts stay visible"
+    );
+    assert!(narrow.contains("Risk: redownloadable"), "{narrow}");
+}
+
+#[test]
+fn error_notices_wrap_instead_of_cutting_hints() {
+    let mut f = fixture();
+    f.app.advisor_factory = no_advisor;
+    keys(&mut f.app, "s");
+    let screen = render(&f.app, 80, 24);
+    assert!(screen.contains("Apple Intelligence is"), "{screen}");
+    assert!(
+        screen.contains("the config"),
+        "the end of the message is visible:\n{screen}"
+    );
+}
