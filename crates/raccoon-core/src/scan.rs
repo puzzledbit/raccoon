@@ -31,8 +31,8 @@ pub struct Identity {
     /// Creation time in nanoseconds since the epoch, where the file system
     /// records it (APFS; ext4 and others through statx). A directory
     /// deleted and recreated within a second can get the same inode back
-    /// (common on ext4) but never the same creation time. Absent in plans
-    /// made before it was recorded.
+    /// (common on ext4) but never the same creation time. Absent where the
+    /// file system does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_ns: Option<i64>,
 }
@@ -58,11 +58,11 @@ impl Identity {
         self.dev == now.dev
             && self.ino == now.ino
             && now.mtime <= self.mtime + tolerance
-            && match (self.created_ns, now.created_ns) {
-                (Some(then), Some(now)) => then == now,
-                // Not recorded on one side: the other fields decide.
-                _ => true,
-            }
+            // Both absent only where the file system does not record it. A
+            // plan or queued item without it on a file system that has it
+            // is treated as changed, so leaving it out of a plan cannot
+            // weaken the check.
+            && self.created_ns == now.created_ns
     }
 }
 
@@ -463,21 +463,25 @@ mod tests {
             "contents may change a little"
         );
         assert!(!then.same_as(&Identity { ino: 43, ..then }, 2));
-        let unrecorded = Identity {
+        let without = Identity {
             created_ns: None,
-            ..reused
+            ..then
         };
         assert!(
-            then.same_as(&unrecorded, 2),
-            "older plans fall back to dev, ino and mtime"
+            !without.same_as(&then, 2),
+            "a plan that omits it is not trusted where it is recorded"
         );
+        assert!(without.same_as(&without, 2), "file systems without it");
     }
 
     #[test]
     fn identities_record_creation_time_here() {
-        // APFS and ext4 (statx) both record it; CI runs on both.
+        // APFS and ext4 (statx) both record it, and CI runs on both; skip
+        // where the temporary directory's file system does not.
         let dir = tempfile::tempdir().unwrap();
-        assert!(Identity::of(dir.path()).unwrap().created_ns.is_some());
+        if fs::metadata(dir.path()).unwrap().created().is_ok() {
+            assert!(Identity::of(dir.path()).unwrap().created_ns.is_some());
+        }
     }
 
     fn setup() -> (tempfile::TempDir, Env, Catalog) {
