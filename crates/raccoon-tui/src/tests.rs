@@ -253,18 +253,26 @@ fn help_explore_and_empty_views_snapshots() {
     snapshot("explore", &f.app);
 }
 
+/// Like the app's measurement, with file-system independent sizes.
 fn explore(dir: &Path) -> std::io::Result<Vec<raccoon_core::explore::Entry>> {
-    raccoon_core::explore::children(
+    let mut entries = raccoon_core::explore::children(
         dir,
         &raccoon_core::size::Progress::default(),
         &std::sync::atomic::AtomicBool::new(false),
-    )
+    )?;
+    for e in &mut entries {
+        e.bytes = apparent_size(&e.path);
+    }
+    Ok(entries)
 }
 
 /// Queues the venv for approval through the agent path.
 fn queue_for_approval(app: &mut App) {
     let session = &app.session;
-    let items = scan::scan(&session.env, &session.catalog, &ScanOptions::default()).items;
+    let mut items = scan::scan(&session.env, &session.catalog, &ScanOptions::default()).items;
+    for item in &mut items {
+        item.bytes = apparent_size(&item.path);
+    }
     let plan = Plan::build(
         &session.env,
         &session.config,

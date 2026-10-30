@@ -222,10 +222,7 @@ impl Applier<'_> {
             return Err(refused(format!("path is not a {} item", rule.id)));
         }
         let identity = Identity::of(&item.path).map_err(|e| changed(&e.to_string()))?;
-        if identity.dev != item.identity.dev
-            || identity.ino != item.identity.ino
-            || identity.mtime > item.identity.mtime + MTIME_TOLERANCE
-        {
+        if !item.identity.same_as(&identity, MTIME_TOLERANCE) {
             return Err(changed("directory was replaced or modified after the scan"));
         }
 

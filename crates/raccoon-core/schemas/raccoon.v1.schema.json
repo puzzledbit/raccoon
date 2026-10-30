@@ -95,6 +95,10 @@
         },
         "mtime": {
           "type": "integer"
+        },
+        "created_ns": {
+          "type": "integer",
+          "description": "creation time in ns since the epoch, where the file system records it"
         }
       },
       "required": [

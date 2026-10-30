@@ -28,6 +28,13 @@ pub struct Identity {
     pub dev: u64,
     pub ino: u64,
     pub mtime: i64,
+    /// Creation time in nanoseconds since the epoch, where the file system
+    /// records it (APFS; ext4 and others through statx). A directory
+    /// deleted and recreated within a second can get the same inode back
+    /// (common on ext4) but never the same creation time. Absent in plans
+    /// made before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ns: Option<i64>,
 }
 
 impl Identity {
@@ -37,7 +44,25 @@ impl Identity {
             dev: meta.dev(),
             ino: meta.ino(),
             mtime: meta.mtime(),
+            created_ns: meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_nanos()).ok()),
         })
+    }
+
+    /// Whether `now` (measured again) is still the directory this identity
+    /// was taken from, allowing its contents' mtime to move by `tolerance`.
+    pub fn same_as(&self, now: &Self, tolerance: i64) -> bool {
+        self.dev == now.dev
+            && self.ino == now.ino
+            && now.mtime <= self.mtime + tolerance
+            && match (self.created_ns, now.created_ns) {
+                (Some(then), Some(now)) => then == now,
+                // Not recorded on one side: the other fields decide.
+                _ => true,
+            }
     }
 }
 
@@ -83,6 +108,7 @@ impl Item {
                 dev: env.home_dev,
                 ino: 0,
                 mtime: 0,
+                created_ns: None,
             },
             git: artifact.then_some(GitStatus::Untracked),
             contains_git: false,
@@ -409,6 +435,50 @@ mod tests {
     use super::*;
     use crate::env::Platform;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_recreated_directory_is_not_the_same_even_with_the_inode_reused() {
+        let then = Identity {
+            dev: 1,
+            ino: 42,
+            mtime: 1_000,
+            created_ns: Some(1_000_000_000_123),
+        };
+        // ext4 often hands a deleted directory's inode to the next one
+        // created, within the same second.
+        let reused = Identity {
+            created_ns: Some(1_000_000_000_456),
+            ..then
+        };
+        assert!(!then.same_as(&reused, 2));
+        assert!(then.same_as(&then, 2));
+        assert!(
+            then.same_as(
+                &Identity {
+                    mtime: 1_002,
+                    ..then
+                },
+                2
+            ),
+            "contents may change a little"
+        );
+        assert!(!then.same_as(&Identity { ino: 43, ..then }, 2));
+        let unrecorded = Identity {
+            created_ns: None,
+            ..reused
+        };
+        assert!(
+            then.same_as(&unrecorded, 2),
+            "older plans fall back to dev, ino and mtime"
+        );
+    }
+
+    #[test]
+    fn identities_record_creation_time_here() {
+        // APFS and ext4 (statx) both record it; CI runs on both.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Identity::of(dir.path()).unwrap().created_ns.is_some());
+    }
 
     fn setup() -> (tempfile::TempDir, Env, Catalog) {
         let dir = tempfile::tempdir().unwrap();

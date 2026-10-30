@@ -15,7 +15,7 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 { "id": "3f2a…", "path": "/Users/me/code/app/node_modules", "rule_id": "node-modules",
   "category": "javascript", "risk": "regenerable", "artifact": true,
   "bytes": 123456, "files": 42, "newest_mtime": 1761600000,
-  "identity": { "dev": 16777230, "ino": 123, "mtime": 1761600000 },
+  "identity": { "dev": 16777230, "ino": 123, "mtime": 1761600000, "created_ns": 1761600000123456789 },
   "git": { "state": "untracked" }, "contains_git": false, "foreign_mounts": 0, "unreadable": 0 }
 ```
 

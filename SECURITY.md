@@ -29,7 +29,7 @@ These are enforced by the binary, not by documentation or prompts. Each has test
    The MCP server (`raccoon mcp`) acts as an agent on every call. Its tool list has no way to approve, reject, remember or restore (a test asserts this). `apply_plan` takes only a plan id that `create_plan` produced in the same server process less than 10 minutes ago by both the process and the wall clock (so sleep does not extend it), so an agent cannot hand it a plan file it wrote or edited. A real run uses the plan up and discards the scan it came from. At most 64 plans are kept. Every tool rejects arguments it does not define, and path arguments must be absolute or `~/…`. `suggest` uses only the backend in the user's config. The client's self-reported name is reduced to 1-32 safe characters before it is journaled; it is a label, not an identity.
 3. **Plans are re-validated.** Before removing anything, each item is checked again:
    - its path must still match its rule and pass the protections;
-   - its directory identity (device, inode, mtime) must match what the scan recorded;
+   - its directory identity (device, inode, mtime, and creation time where the file system records it) must match what the scan recorded, so a directory deleted and recreated at the same path is not mistaken for the planned one even if it gets the same inode back;
    - it is measured again for age, nested repositories and mount points;
    - it is decided again under the current policy.
 

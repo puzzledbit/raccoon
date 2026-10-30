@@ -181,7 +181,11 @@ mod tests {
 
     #[test]
     fn refuses_system_homes() {
-        for home in ["/", "/etc", "/usr", "/Users", "/home"] {
+        // Only the ones that exist here: /Users is macOS, /home is Linux.
+        for home in ["/", "/etc", "/usr", "/Users", "/home"]
+            .into_iter()
+            .filter(|h| Path::new(h).exists())
+        {
             assert!(
                 matches!(
                     Env::with_home(Path::new(home)),
