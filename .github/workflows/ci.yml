@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.features }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            features: default
+          - os: macos-26
+            features: default
+          # Builds without the Apple Foundation Models dependency.
+          - os: macos-26
+            features: no-default
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - name: Flags
+        id: flags
+        run: |
+          if [ "${{ matrix.features }}" = no-default ]; then
+            echo "args=--no-default-features" >> "$GITHUB_OUTPUT"
+          fi
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked ${{ steps.flags.outputs.args }} -- -D warnings
+      - run: cargo test --workspace --locked ${{ steps.flags.outputs.args }}
+
+  msrv:
+    name: build with the minimum Rust (1.89)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89 --profile minimal && rustup default 1.89
+      - run: cargo build --workspace --locked
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install cargo-deny --version 0.20.2 --locked
+      - run: cargo deny check

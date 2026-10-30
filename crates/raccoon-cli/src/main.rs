@@ -29,7 +29,21 @@ impl From<Exit> for ExitCode {
     }
 }
 
+/// On macOS, file-system metadata calls from more than about 8 threads
+/// contend in the kernel and get slower, not faster (measured on the §12
+/// benchmark; `dua` uses the same limit). `RAYON_NUM_THREADS` overrides it.
+fn limit_walk_threads() {
+    if cfg!(target_os = "macos") && std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let available = std::thread::available_parallelism().map_or(8, usize::from);
+        // Fails only if the pool already exists, which it cannot here.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(available.min(8))
+            .build_global();
+    }
+}
+
 fn main() -> ExitCode {
+    limit_walk_threads();
     let json = std::env::args_os().any(|a| a == "--json");
     let cli = match args::Cli::try_parse() {
         Ok(cli) => cli,

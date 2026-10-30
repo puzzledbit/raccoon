@@ -74,7 +74,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Find cleanup candidates and what the user's policy allows for each: auto (removed without asking), ask (needs a human) or never. Read-only. Sizes are estimates.",
+        description = "Find cleanup candidates and what the user's policy allows for each: auto (removed without asking), ask (needs a human) or never. Read-only. Sizes are estimates. A full scan (no roots or rules) also reports Docker's reclaimable space with a command for the user; raccoon never runs it, and neither should you without the user's consent.",
         output_schema = output("scan"),
         annotations(read_only_hint = true, open_world_hint = false)
     )]

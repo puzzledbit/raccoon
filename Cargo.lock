@@ -1722,6 +1722,7 @@ dependencies = [
  "raccoon-core",
  "raccoon-mcp",
  "raccoon-tui",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

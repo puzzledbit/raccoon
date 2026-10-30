@@ -32,6 +32,9 @@ pub fn tracked_status(dir: &Path) -> GitStatus {
             reason: "path has no parent".to_owned(),
         };
     };
+    if !may_be_in_repository(parent) {
+        return GitStatus::Untracked;
+    }
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(parent)
@@ -79,6 +82,21 @@ pub fn tracked_status(dir: &Path) -> GitStatus {
     }
 }
 
+/// git finds a repository through a `.git` entry in a directory or one of
+/// its ancestors, or by a directory being a git directory itself (`HEAD`,
+/// `objects/`, `refs/`, possibly with a work tree configured). `GIT_DIR` is
+/// removed above. When neither can apply, starting git would only answer
+/// "not a git repository", which costs a process per item. Any lookup error
+/// other than "not found" counts as a maybe, so git still decides.
+fn may_be_in_repository(dir: &Path) -> bool {
+    let exists = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    dir.ancestors()
+        .any(|a| exists(&a.join(".git")) || exists(&a.join("HEAD")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +112,37 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success(), "{status:?}");
+    }
+
+    #[test]
+    fn only_a_git_entry_above_makes_git_worth_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        // The temp dir may itself sit inside a repository (e.g. a checkout
+        // used as TMPDIR); only assert the negative case when it does not.
+        if !dir.path().ancestors().any(|a| a.join(".git").exists()) {
+            assert!(!may_be_in_repository(&deep));
+        }
+        fs::write(dir.path().join("a/.git"), b"gitdir: elsewhere").unwrap();
+        assert!(may_be_in_repository(&deep), "a gitfile counts");
+    }
+
+    #[test]
+    fn a_directory_that_is_a_git_dir_with_a_work_tree_is_asked() {
+        // git also finds a repository when a directory is itself a git
+        // directory; with `core.bare = false` its files can be tracked
+        // without any `.git` entry around.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        git(dir.path(), &["init", "-q", "--bare", "repo"]);
+        git(&repo, &["config", "core.bare", "false"]);
+        git(&repo, &["config", "core.worktree", "."]);
+        fs::create_dir(repo.join("build")).unwrap();
+        fs::write(repo.join("build/tracked.txt"), b"x").unwrap();
+        git(&repo, &["add", "build/tracked.txt"]);
+        assert!(!repo.join(".git").exists());
+        assert_eq!(tracked_status(&repo.join("build")), GitStatus::Tracked);
     }
 
     #[test]

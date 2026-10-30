@@ -63,6 +63,7 @@ pub fn measure(root: &Path, progress: &Progress, cancel: &AtomicBool) -> Usage {
         cancel,
     };
     let own = ctx.account(&meta);
+    ctx.report(&own, u64::from(meta.is_dir()));
     ctx.descend(root, &meta, own)
 }
 
@@ -90,19 +91,24 @@ impl Ctx<'_> {
                 };
             }
         }
-        let bytes = meta.blocks() * 512;
-        self.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-        if meta.is_dir() {
-            self.progress.dirs.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.progress.files.fetch_add(1, Ordering::Relaxed);
-        }
         Usage {
-            bytes,
+            bytes: meta.blocks() * 512,
             files: u64::from(!meta.is_dir()),
             newest_mtime: mtime,
             ..Usage::default()
         }
+    }
+
+    /// Publishes progress once per directory: shared counters updated per
+    /// file make every thread contend for the same cache line.
+    fn report(&self, usage: &Usage, dirs: u64) {
+        self.progress
+            .bytes
+            .fetch_add(usage.bytes, Ordering::Relaxed);
+        self.progress
+            .files
+            .fetch_add(usage.files, Ordering::Relaxed);
+        self.progress.dirs.fetch_add(dirs, Ordering::Relaxed);
     }
 
     /// Adds the contents of `path` to `own` when it is a directory that may
@@ -120,6 +126,9 @@ impl Ctx<'_> {
         }
     }
 
+    /// Entries of one directory are measured on this thread; only
+    /// subdirectories fan out, since a task per file costs more than its
+    /// `lstat`.
     fn walk(&self, dir: &Path) -> Usage {
         if self.cancel.load(Ordering::Relaxed) {
             return Usage::default();
@@ -130,35 +139,43 @@ impl Ctx<'_> {
                 ..Usage::default()
             };
         };
-        let entries: Vec<_> = entries.collect();
-        entries
-            .into_par_iter()
-            .map(|entry| {
-                let Ok(entry) = entry else {
-                    return Usage {
-                        unreadable: 1,
-                        ..Usage::default()
-                    };
-                };
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    return Usage {
-                        unreadable: 1,
-                        ..Usage::default()
-                    };
-                };
-                if meta.dev() != self.dev {
-                    // A mount point inside the tree: not ours to measure.
-                    return Usage {
-                        foreign_mounts: 1,
-                        ..Usage::default()
-                    };
-                }
-                let mut own = self.account(&meta);
-                own.contains_git = entry.file_name() == ".git";
-                self.descend(&path, &meta, own)
-            })
-            .reduce(Usage::default, Usage::merge)
+        let mut here = Usage::default();
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                here.unreadable += 1;
+                continue;
+            };
+            // Does not follow symlinks; stats relative to the open
+            // directory where the platform allows.
+            let Ok(meta) = entry.metadata() else {
+                here.unreadable += 1;
+                continue;
+            };
+            if meta.dev() != self.dev {
+                // A mount point inside the tree: not ours to measure.
+                here.foreign_mounts += 1;
+                continue;
+            }
+            let mut own = self.account(&meta);
+            own.contains_git = entry.file_name() == ".git";
+            if meta.is_dir() {
+                subdirs.push((entry.path(), meta, own));
+            } else {
+                here = here.merge(own);
+            }
+        }
+        let dirs = subdirs.len() as u64;
+        let dir_own = subdirs
+            .iter()
+            .fold(Usage::default(), |acc, (_, _, own)| acc.merge(*own));
+        self.report(&here.merge(dir_own), dirs);
+        here.merge(
+            subdirs
+                .into_par_iter()
+                .map(|(path, meta, own)| self.descend(&path, &meta, own))
+                .reduce(Usage::default, Usage::merge),
+        )
     }
 }
 

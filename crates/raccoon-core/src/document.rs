@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
+use crate::docker::DockerUsage;
 use crate::explore::{self, Entry};
 use crate::journal::{Journal, Operation, operations};
 use crate::policy::{Decided, Decision, Policy};
@@ -23,10 +24,19 @@ pub struct ScanDocument<'a> {
     pub warnings: &'a [ScanWarning],
     pub totals: Totals,
     pub elapsed_ms: u64,
+    /// Docker's own estimate, reported for the user to act on; absent when
+    /// docker is not installed or the scan was limited to roots or rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker: Option<DockerUsage>,
 }
 
 impl<'a> ScanDocument<'a> {
-    pub fn new(report: &'a ScanReport, policy: &Policy<'_>, now: i64) -> Self {
+    pub fn new(
+        report: &'a ScanReport,
+        policy: &Policy<'_>,
+        now: i64,
+        docker: Option<DockerUsage>,
+    ) -> Self {
         let items = policy.decide_all(&report.items, now);
         Self {
             roots: &report.roots,
@@ -34,6 +44,7 @@ impl<'a> ScanDocument<'a> {
             items,
             warnings: &report.warnings,
             elapsed_ms: report.elapsed_ms,
+            docker,
         }
     }
 }

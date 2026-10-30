@@ -12,6 +12,10 @@ use serde_json::Value;
 
 struct Home {
     dir: tempfile::TempDir,
+    /// First on PATH: a stub `docker` that logs its arguments to `calls`
+    /// and answers `system df` with `df.txt`, or fails like a stopped
+    /// daemon, so no test depends on the host's Docker.
+    bin: tempfile::TempDir,
 }
 
 impl Home {
@@ -20,7 +24,9 @@ impl Home {
     fn new() -> Self {
         let home = Self {
             dir: tempfile::tempdir().unwrap(),
+            bin: tempfile::tempdir().unwrap(),
         };
+        home.stub_docker();
         home.write_config("[policy]\nrecent_window = \"0s\"\n");
         home
     }
@@ -49,9 +55,41 @@ impl Home {
         self.file("code/api/.venv/lib/site.py");
     }
 
+    fn stub_docker(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.bin.path().display();
+        let docker = self.bin.path().join("docker");
+        fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {bin}/calls\n\
+                 case \"$*\" in\n\
+                 'context inspect'*) echo unix:///var/run/docker.sock;;\n\
+                 'system df'*) [ -f {bin}/df.txt ] && cat {bin}/df.txt && exit 0\n\
+                   echo 'Cannot connect to the Docker daemon (stub)' >&2; exit 1;;\n\
+                 *) exit 2;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn docker_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.bin.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn cmd(&self) -> Command {
         let mut cmd = Command::cargo_bin("raccoon").unwrap();
-        cmd.env("RACCOON_HOME", self.dir.path())
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{path}", self.bin.path().display()))
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .env("RACCOON_HOME", self.dir.path())
             .env("HOME", self.dir.path())
             .env("XDG_DATA_HOME", self.dir.path().join(".local/share"))
             .env_remove("XDG_CONFIG_HOME")
@@ -610,4 +648,47 @@ fn policy_and_empty_plan_documents_match_the_schema() {
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     check_schema(&doc);
     assert_eq!(doc["kind"], "policy_init", "{doc}");
+}
+
+#[test]
+fn scan_reports_docker_space_but_never_runs_prune() {
+    let home = Home::new();
+    // A stopped daemon: the JSON says why, the human output says nothing.
+    let (down, _) = home.json(&["scan"]);
+    assert_eq!(down["docker"]["status"], "unavailable", "{down}");
+    fs::write(
+        home.bin.path().join("df.txt"),
+        "{\"Reclaimable\":\"1.5GB (60%)\",\"Size\":\"2.5GB\",\"Type\":\"Images\"}\n\
+         {\"Reclaimable\":\"3GB (100%)\",\"Size\":\"3GB\",\"Type\":\"Local Volumes\"}\n",
+    )
+    .unwrap();
+    let (doc, _) = home.json(&["scan"]);
+    assert_eq!(doc["docker"]["status"], "ok", "{doc}");
+    assert_eq!(
+        doc["docker"]["reclaimable_bytes"], 1_500_000_000_u64,
+        "volumes are not counted: prune keeps them"
+    );
+    assert_eq!(doc["docker"]["command"], "docker system prune");
+
+    let out = home.cmd().arg("scan").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("docker system prune"), "{text}");
+    assert!(text.contains("up to"), "{text}");
+
+    let before = home.docker_calls().len();
+    let (limited, _) = home.json(&["scan", &home.path().display().to_string()]);
+    assert!(limited.get("docker").is_none());
+    let calls = home.docker_calls();
+    assert_eq!(
+        calls.len(),
+        before,
+        "a scan limited to roots does not ask docker"
+    );
+    assert!(
+        calls.iter().all(
+            |c| c == "context inspect --format {{.Endpoints.docker.Host}}"
+                || c == "system df --format {{json .}}"
+        ),
+        "raccoon only ever reads docker: {calls:?}"
+    );
 }

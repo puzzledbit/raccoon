@@ -43,7 +43,7 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 
 | kind | command | fields |
 |---|---|---|
-| `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms` |
+| `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms`, `docker?` (scans without roots or rule filters, docker installed: `{status: "ok", reclaimable_bytes, by_type: [{type, size_bytes, reclaimable_bytes}], command, note}` or `{status: "unavailable", reason}`). `reclaimable_bytes` is at most what `command` frees: Docker's estimate without volumes, which it keeps; `by_type` lists every type. Advice for the user only: raccoon never runs it, and the daemon is asked only through a local socket |
 | `explore` | `explore` | `path`, `total_bytes`, `total_entries`, `entries: [{path, is_dir, bytes, files, newest_mtime}]` (limited by `--limit`) |
 | `suggest` | `suggest` | `backend`, `remote`, `experimental`, `advice_only: true`, `sent_items`, `dropped`, `unanswered: [id]`, `items: [{item_id, path, bytes, action, verdict: clean \| keep \| review \| null, confidence: number \| null, reason}]` |
 | `plan` | `plan` | `plan_path` (CLI only), `ttl_seconds` (MCP only), `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |

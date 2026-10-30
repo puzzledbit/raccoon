@@ -6,11 +6,21 @@ raccoon finds reclaimable space (build artifacts, package manager and tool cache
 
 > Status: early development. Done: core engine, CLI, terminal UI, AI suggestions, MCP server. In progress: web UI.
 
+## Install
+
+Rust 1.89 or newer. Clone the repository, then from its root:
+
+```bash
+cargo install --locked --path crates/raccoon-cli
+```
+
+This puts `raccoon` in `~/.cargo/bin`, which must be on your `PATH` (agents start it by name too). Prebuilt binaries and Homebrew are not available yet.
+
+The default build on Apple silicon includes on-device AI and needs the macOS 26 SDK (Xcode 26) to build; the binary still runs on older macOS. Without that SDK, or to leave the feature out, add `--no-default-features`.
+
 ## Quick start
 
 ```sh
-cargo install --path crates/raccoon-cli
-
 raccoon                      # interactive terminal UI
 
 raccoon scan                 # what can be cleaned, and what the policy would do
@@ -20,6 +30,21 @@ raccoon restore              # put trashed items back
 ```
 
 `--json` on any command prints a machine-readable `raccoon.v1` document; see [docs/cli-json.md](docs/cli-json.md).
+
+## Safety model
+
+- **Risk classes.** Every rule is `regenerable` (rebuilt automatically), `redownloadable` (needs a fetch or long rebuild), or `review` (may hold your data).
+- **Policy.** The `auto` profile removes regenerable items without asking and asks for the rest. Anything modified in the last day (`policy.recent_window`) is always asked about, so a first `raccoon plan` right after a build can be empty. The `ask` profile asks for everything. The `per-directory` profile asks once per directory and remembers the answer. `raccoon policy explain PATH` shows every step of a decision.
+- **Hard protections** cannot be overridden: the home directory and its ancestors, system locations, credentials (`~/.ssh`, keychains, cloud CLIs), iCloud and cloud-storage folders, mail and messages, media libraries, symlinks, mount points, and build directories that contain git-tracked files or a nested git repository.
+- **Agents get less authority than you.** The MCP server, and anything without an interactive terminal (or run with `--as-agent`), can remove only `auto` items. Everything else goes to `raccoon pending`, where only a human at a terminal can approve or reject it. Remembered answers (`raccoon policy remember`) and `raccoon restore` are human-only too.
+- **Re-validated at apply time.** Each plan item is re-matched against its rule, checked against the protections, compared with the directory identity recorded at scan time, and re-decided under the current policy. Plans are hash-sealed.
+- **Reversible by default.** Regenerable items are deleted; everything else goes to the system trash, and `raccoon restore` brings it back. Every operation is journaled (`raccoon history`).
+
+Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
+
+**Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI and MCP, not yet the TUI) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
+
+**Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
 ## Terminal UI
 
@@ -42,15 +67,17 @@ Press `?` for all keys. The TUI always acts as a human, so it only starts on an 
 | `claude` | Anthropic, through your Claude Code login | `claude` on PATH; set `ai.backend = "claude"` |
 | `codex` | OpenAI, through your Codex login | `codex` on PATH; set `ai.backend = "codex"`. Refused while codex keeps command execution on (true of codex-cli 0.164.0) |
 
-`auto` never picks a remote backend. Models see metadata only: the path (relative to home; the last two folder names with `ai.send_paths = "basename-only"` and for anything outside home), rule, risk, size, file count, age and git status, never file contents. Claude runs with every tool, MCP server and plugin disabled. Codex runs in a read-only sandbox with your Codex config ignored and its shell, apps, plugins, hooks and agent features switched off; raccoon refuses codex if it reports command execution still on after that (codex-cli 0.164.0 does, so it is refused for now). Both run from an empty temporary directory and can be cancelled with Esc in the TUI. The TUI asks before sending anything. Agents (no terminal) may use a remote backend only when your config selects it; `--backend claude` on an agent's command line is refused. Pick cheaper models with `ai.claude_model` / `ai.codex_model`.
+`auto` never picks a remote backend. Models see metadata only: the path (relative to home; the last two folder names with `ai.send_paths = "basename-only"` and for anything outside home), rule, risk, size, file count, age and git status, never file contents. Claude runs with every tool, MCP server and plugin disabled; codex runs in a read-only sandbox with its tools switched off, and is refused while it reports command execution still on. Both run from an empty temporary directory and can be cancelled with Esc in the TUI. The TUI asks before sending anything. Agents (no terminal) may use a remote backend only when your config selects it; `--backend claude` on an agent's command line is refused. Pick cheaper models with `ai.claude_model` / `ai.codex_model`.
 
-On-device suggestions need an Apple silicon Mac with macOS 26 and Apple Intelligence. The default build has only been verified on macOS 26; for older Macs, build with `cargo install --path crates/raccoon-cli --no-default-features` (no Apple-framework dependency, other backends still work).
+On-device suggestions need an Apple silicon Mac with macOS 26 and Apple Intelligence; see Install for building without them.
 
 The on-device model is private and free but often wrong, so its answers are labelled **experimental**: confidence is hidden, and it can never call a `review`-risk item "clean". When the item list is narrow (under 90 columns, e.g. an 80- or 120-column terminal) the TUI shows risks as regen/redown/review and AI verdicts as c/k/r; the details pane spells them out.
 
 ## For AI agents (MCP)
 
 `raccoon mcp` is an MCP server on stdin/stdout. Every call has agent authority: agents can scan, ask for advice, plan and apply, but only `auto` items are removed. Everything else is queued for you, and there is no tool to approve, reject or restore.
+
+These limits hold for what the agent does through raccoon's MCP tools. An agent that also has a shell (Claude Code and Codex usually do) can run `raccoon` itself, edit raccoon's config, or delete files directly; raccoon cannot stop that. Use your agent's own permission settings to keep it to the MCP tools if that matters to you.
 
 ```bash
 claude mcp add --scope user raccoon -- raccoon mcp
@@ -74,22 +101,11 @@ codex mcp add raccoon -- raccoon mcp
 
 Results are the same `raccoon.v1` documents `raccoon --json` prints, and each tool declares their JSON Schema ([crates/raccoon-core/schemas/raccoon.v1.schema.json](crates/raccoon-core/schemas/raccoon.v1.schema.json)). When an agent's apply queues items, it gets `next.human_command` (`raccoon pending approve …`) to pass on to you; `raccoon pending` shows what is waiting before you approve. The journal records the agent by the name its client reports, e.g. `agent:claude-code`.
 
-## Safety model
-
-- **Risk classes.** Every rule is `regenerable` (rebuilt automatically), `redownloadable` (needs a fetch or long rebuild), or `review` (may hold your data).
-- **Policy.** The `auto` profile removes regenerable items without asking and asks for the rest. The `ask` profile asks for everything. The `per-directory` profile asks once per directory and remembers the answer. `raccoon policy explain PATH` shows every step of a decision.
-- **Hard protections** cannot be overridden: the home directory and its ancestors, system locations, credentials (`~/.ssh`, keychains, cloud CLIs), iCloud and cloud-storage folders, mail and messages, media libraries, symlinks, mount points, and build directories that contain git-tracked files or a nested git repository.
-- **Agents get less authority than you.** The MCP server, and anything without an interactive terminal (or run with `--as-agent`), can remove only `auto` items. Everything else goes to `raccoon pending`, where only a human at a terminal can approve or reject it. Remembered answers (`raccoon policy remember`) and `raccoon restore` are human-only too.
-- **Re-validated at apply time.** Each plan item is re-matched against its rule, checked against the protections, compared with the directory identity recorded at scan time, and re-decided under the current policy. Plans are hash-sealed.
-- **Reversible by default.** Regenerable items are deleted; everything else goes to the system trash, and `raccoon restore` brings it back. Every operation is journaled (`raccoon history`).
-
-Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
-
 ## Configuration
 
 `raccoon policy init` writes a commented `~/.config/raccoon/config.toml`. State (journal, plans, pending queue) lives in `~/.local/state/raccoon`. Both respect `XDG_CONFIG_HOME` / `XDG_STATE_HOME`. `RACCOON_HOME` points raccoon at a different home directory and sends trashed items to a private trash there instead of the system trash.
 
-See [SECURITY.md](SECURITY.md) for the threat model and accepted residual risks.
+See [SECURITY.md](SECURITY.md) for the threat model and accepted residual risks, and [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and change raccoon.
 
 ## License
 

@@ -10,6 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use clap::CommandFactory;
 use raccoon_core::config::{Action, Config, Profile, Remembered, RemoveMode};
+use raccoon_core::docker::DockerUsage;
 use raccoon_core::document::{ExplainDocument, ExploreDocument, HistoryDocument, ScanDocument};
 use raccoon_core::exec::{Actor, ApplyReport, approval_command};
 use raccoon_core::journal::{Outcome, OutcomeKind};
@@ -198,9 +199,16 @@ fn print_warnings(ctx: &Ctx, report: &ScanReport) {
 }
 
 fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
-    let report = run_scan(ctx, args)?;
+    // Docker is not a path, so only a full scan reports it.
+    let full = args.roots.is_empty() && args.rules.is_empty();
+    let cancel = AtomicBool::new(false);
+    let (report, docker) = raccoon_core::docker::alongside(
+        full.then_some(|| raccoon_core::docker::usage(&cancel)),
+        || run_scan(ctx, args),
+    );
+    let report = report?;
     let policy = ctx.session.policy()?;
-    let doc = ScanDocument::new(&report, &policy, now());
+    let doc = ScanDocument::new(&report, &policy, now(), docker);
     if ctx.json {
         output::json("scan", &doc)?;
         return Ok(Exit::Ok);
@@ -209,6 +217,7 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
 
     if items.is_empty() {
         println!("Nothing to clean.");
+        print_docker(doc.docker.as_ref());
         return Ok(Exit::Ok);
     }
     let mut table = Table::new(&["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"]).right_align(&[1]);
@@ -235,7 +244,24 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
     println!(
         "Next: `raccoon plan` (auto items) or `raccoon plan --select all`, then `raccoon apply PLAN`."
     );
+    print_docker(doc.docker.as_ref());
     Ok(Exit::Ok)
+}
+
+/// Docker's space is the user's to reclaim; raccoon only points at it.
+fn print_docker(docker: Option<&DockerUsage>) {
+    if let Some(DockerUsage::Ok {
+        reclaimable_bytes,
+        command,
+        ..
+    }) = docker
+        && *reclaimable_bytes > 0
+    {
+        println!(
+            "Docker: up to {} can be freed with `{command}` (stopped containers, unused networks, dangling images, build cache; volumes are kept). raccoon only read Docker's usage; running it is up to you.",
+            human_bytes(*reclaimable_bytes)
+        );
+    }
 }
 
 fn print_totals(totals: &Totals) {

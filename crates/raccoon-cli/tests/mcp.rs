@@ -24,6 +24,9 @@ impl Client {
             .arg("mcp")
             .env("RACCOON_HOME", home)
             .env("HOME", home)
+            // Docker is not asked about a remote daemon; this keeps the
+            // host's Docker out of these tests.
+            .env("DOCKER_HOST", "tcp://not-asked.invalid")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())

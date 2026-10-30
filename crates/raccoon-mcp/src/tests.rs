@@ -47,8 +47,9 @@ fn fixture() -> Fixture {
     Fixture { _dir: dir, env }
 }
 
+/// No docker installed, unless a test says otherwise.
 fn calls(f: &Fixture, ttl: Duration) -> Calls {
-    Calls::new(f.env.clone(), ttl)
+    Calls::new(f.env.clone(), ttl).with_docker("/nonexistent/docker".into())
 }
 
 fn no_cancel() -> Arc<AtomicBool> {
@@ -388,4 +389,38 @@ fn the_tool_list_has_no_way_to_approve_and_one_destructive_tool() {
         jsonschema::validator_for(&schema).unwrap();
         assert_eq!(schema["type"], "object");
     }
+}
+
+#[test]
+fn a_full_scan_tells_the_agent_docker_space_is_the_users_call() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let bin = tempfile::tempdir().unwrap();
+    let docker = bin.path().join("docker");
+    fs::write(
+        &docker,
+        "#!/bin/sh\ncase \"$*\" in 'context inspect'*) echo unix:///var/run/docker.sock;; *) echo '{\"Reclaimable\":\"2GB (50%)\",\"Size\":\"4GB\",\"Type\":\"Build Cache\"}';; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let c = Calls::new(f.env.clone(), PLAN_TTL).with_docker(docker);
+    let doc = scan_all(&c);
+    assert_eq!(doc["docker"]["status"], "ok", "{doc:#}");
+    assert!(
+        doc["docker"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("the user, who decides")
+    );
+    // Limited scans do not ask docker.
+    let limited = c
+        .scan(
+            ScanInput {
+                roots: vec!["~/code".to_owned()],
+                ..ScanInput::default()
+            },
+            no_cancel(),
+        )
+        .unwrap();
+    assert!(limited.get("docker").is_none());
 }

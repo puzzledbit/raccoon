@@ -982,6 +982,9 @@
         "elapsed_ms": {
           "type": "integer",
           "minimum": 0
+        },
+        "docker": {
+          "$ref": "#/$defs/DockerUsage"
         }
       },
       "required": [
@@ -1525,6 +1528,75 @@
         "code",
         "error"
       ]
+    },
+    "DockerUsage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "ok"
+            },
+            "reclaimable_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "by_type": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "reclaimable_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "type",
+                  "size_bytes",
+                  "reclaimable_bytes"
+                ]
+              }
+            },
+            "command": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reclaimable_bytes",
+            "by_type",
+            "command",
+            "note"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "unavailable"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ]
+        }
+      ],
+      "description": "Docker's reclaimable space as `docker system df` estimates it. raccoon never runs docker; `command` is for the user."
     }
   }
 }

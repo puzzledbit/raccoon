@@ -208,6 +208,8 @@ pub struct Calls {
     env: Env,
     ttl: Duration,
     state: Mutex<State>,
+    /// The docker program a full scan asks; tests replace it.
+    docker: PathBuf,
 }
 
 impl Calls {
@@ -216,7 +218,14 @@ impl Calls {
             env,
             ttl,
             state: Mutex::default(),
+            docker: PathBuf::from("docker"),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_docker(mut self, program: PathBuf) -> Self {
+        self.docker = program;
+        self
     }
 
     fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
@@ -255,6 +264,7 @@ impl Calls {
 
     pub fn scan(&self, input: ScanInput, cancel: Arc<AtomicBool>) -> Result {
         let session = self.session()?;
+        let full = input.roots.is_empty() && input.rules.is_empty();
         let roots = input
             .roots
             .iter()
@@ -272,13 +282,24 @@ impl Calls {
                 format!("unknown rule {id:?}; see list_rules"),
             ));
         }
-        let report = session.scan(&ScanOptions {
-            roots,
-            min_bytes: input.min_size.unwrap_or(DEFAULT_MIN_SIZE),
-            rules,
-            cancel,
-            progress: Arc::new(Progress::default()),
-        });
+        // Docker is not a path, so only a full scan reports it; it is
+        // asked while the walk runs.
+        let host = std::env::var("DOCKER_HOST").ok();
+        let probe_cancel = Arc::clone(&cancel);
+        let (report, docker) = raccoon_core::docker::alongside(
+            full.then_some(|| {
+                raccoon_core::docker::usage_with(&self.docker, host.as_deref(), &probe_cancel)
+            }),
+            || {
+                session.scan(&ScanOptions {
+                    roots,
+                    min_bytes: input.min_size.unwrap_or(DEFAULT_MIN_SIZE),
+                    rules,
+                    cancel,
+                    progress: Arc::new(Progress::default()),
+                })
+            },
+        );
         if report.cancelled {
             // A partial scan has wrong sizes and missing items; never plan
             // from it.
@@ -286,7 +307,7 @@ impl Calls {
         }
         let doc = document(
             "scan",
-            &ScanDocument::new(&report, &session.policy()?, now()),
+            &ScanDocument::new(&report, &session.policy()?, now(), docker),
         )?;
         self.with_state(|s| s.scan = Some(report));
         Ok(doc)
