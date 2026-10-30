@@ -454,13 +454,18 @@ fn explain_human_output_snapshot() {
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
+    // Allocated size depends on the file system (APFS and ext4 differ by a
+    // block), so the snapshot leaves it out; other tests check sizes.
+    let (before, after) = text.split_once("(regenerable), ").unwrap();
+    let (size, rest) = after.split_once('\n').unwrap();
+    assert!(size.ends_with(" MiB"), "{size}");
     let expected = "\
 ~/code/web/node_modules
-  rule node-modules: npm/yarn/pnpm dependencies; `npm install` restores them (regenerable), 1.1 MiB
+  rule node-modules: npm/yarn/pnpm dependencies; `npm install` restores them (regenerable), SIZE
   1. profile            auto   the auto profile cleans regenerable items without asking
 Action: auto
 ";
-    assert_eq!(text, expected);
+    assert_eq!(format!("{before}(regenerable), SIZE\n{rest}"), expected);
 }
 
 #[test]
