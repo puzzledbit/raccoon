@@ -81,12 +81,30 @@ fn age_everything(dir: &Path) {
 }
 
 fn rescan(app: &mut App) {
-    let report = scan::scan(
+    let mut report = scan::scan(
         &app.session.env,
         &app.session.catalog,
         &ScanOptions::default(),
     );
+    // Allocated sizes differ between file systems (ext4 also counts the
+    // directories' blocks), so snapshots use the files' lengths instead.
+    for item in &mut report.items {
+        item.bytes = apparent_size(&item.path);
+    }
     app.on_scan_done(&report);
+}
+
+fn apparent_size(path: &Path) -> u64 {
+    let meta = fs::symlink_metadata(path).unwrap();
+    if meta.is_dir() {
+        fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .map(|e| apparent_size(&e.path()))
+            .sum()
+    } else {
+        meta.len()
+    }
 }
 
 fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Effect {
@@ -309,7 +327,7 @@ fn only_the_focused_pane_has_the_strong_highlight() {
     let mut f = fixture();
     let terminal = draw(&f.app, 160, 48, false);
     let buffer = terminal.backend().buffer();
-    let item_row = find_row(buffer, "296.0 KiB regenerable");
+    let item_row = find_row(buffer, "293.0 KiB regenerable");
     let cell = &buffer[(40, item_row)];
     assert!(
         cell.modifier.contains(Modifier::REVERSED),
