@@ -76,7 +76,7 @@ pub fn run_with(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .process_group(0);
-    let mut child = cmd.spawn().map_err(|source| RunError::Spawn {
+    let mut child = spawn(&mut cmd).map_err(|source| RunError::Spawn {
         program: program.clone(),
         source,
     })?;
@@ -151,6 +151,22 @@ pub fn run_with(
         stdout: collect(stdout)?,
         stderr: collect(stderr)?,
     })
+}
+
+/// Starts `cmd`, retrying briefly while the executable is busy: on Linux a
+/// file that was just written can still be open for writing in a child
+/// another thread is forking, which makes `exec` fail with ETXTBSY.
+fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Kills every process in the group led by `pid`; it is gone already when

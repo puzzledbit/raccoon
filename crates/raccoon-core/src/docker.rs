@@ -317,10 +317,11 @@ mod tests {
             dir.path(),
             "case \"$*\" in 'context inspect'*) echo unix:///x;; *) echo 'Cannot connect to the Docker daemon' >&2; exit 1;; esac",
         );
-        assert!(matches!(
-            usage_with(&down, None, &no_cancel()),
-            Some(DockerUsage::Unavailable { reason }) if reason.contains("Cannot connect")
-        ));
+        let usage = usage_with(&down, None, &no_cancel());
+        assert!(
+            matches!(&usage, Some(DockerUsage::Unavailable { reason }) if reason.contains("Cannot connect")),
+            "{usage:?}"
+        );
         let dir = tempfile::tempdir().unwrap();
         let odd = fake(dir.path(), &local("'not json'"));
         assert!(matches!(
