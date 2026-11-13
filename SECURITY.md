@@ -15,7 +15,7 @@ These are enforced by the binary, not by documentation or prompts. Each has test
    - media libraries;
    - raccoon's own state;
    - symlinks, and paths that go through a symlink;
-   - build directories that contain git-tracked files or a nested git repository;
+   - build directories that contain git-tracked files or a nested git repository (except the dependency clones the Swift package manager and Xcode keep in a `.build` folder, exactly at `…/checkouts/<package>/.git`);
    - anything that contains a mount point.
 
    Restore only moves items back from a canonical trash location (`~/.Trash`, a volume's `.Trashes`, or raccoon's private trash); journal paths with `..` are refused. The destination must still be a location raccoon cleans (its rule matches and it passes the protections), so a forged journal entry cannot place a file elsewhere.

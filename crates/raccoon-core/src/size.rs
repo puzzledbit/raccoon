@@ -49,6 +49,17 @@ impl Usage {
 
 /// Measures `root` without following symlinks or crossing devices.
 pub fn measure(root: &Path, progress: &Progress, cancel: &AtomicBool) -> Usage {
+    measure_with(root, &[], progress, cancel)
+}
+
+/// [`measure`], not counting git clones a tool manages in `managed_git`
+/// subdirectories (see `Rule::managed_git`) as nested repositories.
+pub fn measure_with(
+    root: &Path,
+    managed_git: &[&str],
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Usage {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return Usage {
             unreadable: 1,
@@ -57,6 +68,8 @@ pub fn measure(root: &Path, progress: &Progress, cancel: &AtomicBool) -> Usage {
     };
     let seen = Mutex::new(HashSet::new());
     let ctx = Ctx {
+        root,
+        managed_git,
         dev: meta.dev(),
         seen: &seen,
         progress,
@@ -68,6 +81,8 @@ pub fn measure(root: &Path, progress: &Progress, cancel: &AtomicBool) -> Usage {
 }
 
 struct Ctx<'a> {
+    root: &'a Path,
+    managed_git: &'a [&'a str],
     dev: u64,
     seen: &'a Mutex<HashSet<(u64, u64)>>,
     progress: &'a Progress,
@@ -75,6 +90,20 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Whether `git` (a `.git` entry) is `…/<managed>/<child>/.git` inside
+    /// the root.
+    fn is_managed_clone(&self, git: &Path) -> bool {
+        let Ok(rel) = git.strip_prefix(self.root) else {
+            return false;
+        };
+        let parts: Vec<_> = rel.components().collect();
+        parts.len() >= 3
+            && self
+                .managed_git
+                .iter()
+                .any(|m| parts[parts.len() - 3].as_os_str() == *m)
+    }
+
     fn account(&self, meta: &fs::Metadata) -> Usage {
         let mtime = meta.mtime();
         if meta.nlink() > 1 && !meta.is_dir() {
@@ -158,7 +187,10 @@ impl Ctx<'_> {
                 continue;
             }
             let mut own = self.account(&meta);
-            own.contains_git = entry.file_name() == ".git";
+            // Only a `.git` directory can be the tool's clone; a `.git` file
+            // there is a worktree or submodule of the user's.
+            own.contains_git = entry.file_name() == ".git"
+                && !(meta.is_dir() && self.is_managed_clone(&entry.path()));
             if meta.is_dir() {
                 subdirs.push((entry.path(), meta, own));
             } else {
@@ -236,6 +268,62 @@ mod tests {
         if !owned_by_root(dir.path()) {
             assert_eq!(usage.unreadable, 1);
         }
+    }
+
+    #[test]
+    fn only_clones_directly_in_a_managed_directory_are_not_repositories() {
+        let managed = ["checkouts"];
+        let git_at = |rel: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(rel)).unwrap();
+            measure_with(
+                dir.path(),
+                &managed,
+                &Progress::default(),
+                &AtomicBool::new(false),
+            )
+            .contains_git
+        };
+        for rel in [
+            "checkouts/swift-collections/.git",
+            "index-build/checkouts/swift-collections/.git",
+            "DerivedData/SourcePackages/checkouts/swift-collections/.git",
+        ] {
+            assert!(!git_at(rel), "{rel} is a managed clone");
+        }
+        for rel in [
+            ".git",
+            "checkouts/.git",
+            "checkouts/pkg/nested/.git",
+            "index-build/checkouts/.git",
+            "repositories/pkg/.git",
+            "other/pkg/.git",
+        ] {
+            assert!(git_at(rel), "{rel} is still a nested repository");
+        }
+        // At a managed position, only a `.git` directory is the tool's.
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("checkouts/pkg");
+        fs::create_dir_all(&clone).unwrap();
+        fs::write(clone.join(".git"), b"gitdir: /elsewhere/.git/worktrees/pkg").unwrap();
+        let usage = measure_with(
+            dir.path(),
+            &managed,
+            &Progress::default(),
+            &AtomicBool::new(false),
+        );
+        assert!(usage.contains_git, "a .git file is a worktree or submodule");
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("checkouts/pkg");
+        fs::create_dir_all(&clone).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", clone.join(".git")).unwrap();
+        let usage = measure_with(
+            dir.path(),
+            &managed,
+            &Progress::default(),
+            &AtomicBool::new(false),
+        );
+        assert!(usage.contains_git, "a .git symlink is not the tool's clone");
     }
 
     #[test]

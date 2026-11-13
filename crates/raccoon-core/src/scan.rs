@@ -286,7 +286,7 @@ fn measure_item(
     cancel: &AtomicBool,
 ) -> std::io::Result<Item> {
     let identity = Identity::of(path)?;
-    let usage = size::measure(path, progress, cancel);
+    let usage = size::measure_with(path, rule.managed_git, progress, cancel);
     let artifact = rule.is_project_artifact();
     Ok(Item {
         id: item_id(path, &rule.id),
@@ -489,6 +489,52 @@ mod tests {
         let env = Env::with_home(dir.path()).unwrap();
         let catalog = Catalog::new(Platform::current(), &[]);
         (dir, env, catalog)
+    }
+
+    #[test]
+    fn swiftpm_checkouts_do_not_protect_the_build_folder() {
+        let (dir, env, catalog) = setup();
+        let project = dir.path().join("app");
+        write(&project.join("Package.swift"), 10);
+        write(&project.join(".build/debug/app"), 5000);
+        // SwiftPM's own clone of a dependency.
+        write(
+            &project.join(".build/checkouts/swift-collections/.git/HEAD"),
+            10,
+        );
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.rule_id == "swiftpm-build")
+            .expect("the build folder is found");
+        assert!(
+            !item.contains_git,
+            "managed clones are not nested repositories"
+        );
+        assert_eq!(
+            item.risk,
+            Risk::Redownloadable,
+            "checkouts are fetched again"
+        );
+        let config = crate::Config::default();
+        let decisions = crate::config::Decisions::default();
+        let policy = crate::policy::Policy::new(&env, &config, &decisions).unwrap();
+        assert_eq!(
+            policy.decide(item, crate::util::now() + 7 * 86_400).action,
+            crate::config::Action::Ask,
+            "a human decides; nothing is removed automatically"
+        );
+
+        // A repository the user put there is still respected.
+        write(&project.join(".build/mine/.git/HEAD"), 10);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.rule_id == "swiftpm-build")
+            .unwrap();
+        assert!(item.contains_git);
     }
 
     fn write(path: &Path, bytes: usize) {

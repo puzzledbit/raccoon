@@ -77,6 +77,16 @@ pub struct Rule {
     pub description: String,
     pub platforms: Vec<Platform>,
     pub matcher: Matcher,
+    /// Names of directories whose direct children are git clones the tool
+    /// itself manages: `checkouts` for the Swift package manager, at any
+    /// depth in `.build` (`checkouts`, `index-build/checkouts`, and
+    /// `SourcePackages/checkouts` of a `DerivedData` folder kept there). A
+    /// `.git` directory exactly at `.../<name>/<child>/.git` does not count
+    /// as a nested repository. Any other `.git`, including a `.git` file
+    /// there (a worktree or submodule) or a dependency's own submodules,
+    /// still protects the item. Built-in rules only.
+    #[serde(skip)]
+    pub managed_git: &'static [&'static str],
 }
 
 impl Rule {
@@ -194,6 +204,7 @@ fn known(
         matcher: Matcher::KnownPath {
             path: path.to_owned(),
         },
+        managed_git: &[],
     }
 }
 
@@ -215,6 +226,7 @@ fn artifact(
             dir_name: dir_name.to_owned(),
             markers: markers.iter().map(|m| (*m).to_owned()).collect(),
         },
+        managed_git: &[],
     }
 }
 
@@ -371,14 +383,19 @@ pub fn builtin() -> Vec<Rule> {
             &[],
             "ruff cache",
         ),
-        artifact(
-            "swiftpm-build",
-            C::Apple,
-            Regen,
-            ".build",
-            &["Package.swift"],
-            "SwiftPM build output",
-        ),
+        // Dependencies are git clones in `checkouts/`, fetched again on the
+        // next build: redownloadable, and those clones are SwiftPM's own.
+        Rule {
+            managed_git: &["checkouts"],
+            ..artifact(
+                "swiftpm-build",
+                C::Apple,
+                Redl,
+                ".build",
+                &["Package.swift"],
+                "SwiftPM build output and dependency checkouts",
+            )
+        },
         artifact(
             "cocoapods-pods",
             C::Apple,
