@@ -30,7 +30,7 @@ cargo install --locked cargo-deny --version 0.20.2
 cargo deny check
 ```
 
-CI runs the same on Ubuntu and macOS (`.github/workflows/ci.yml`), on macOS also with `--no-default-features`, plus a build with Rust 1.89.
+CI runs the same on Ubuntu and macOS (`.github/workflows/ci.yml`), on macOS also with `--no-default-features`, plus a build with Rust 1.89. It does not run on push; start it from the Actions tab or with `gh workflow run ci.yml --ref <branch>`.
 
 ## Rules for changes
 
