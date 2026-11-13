@@ -1,8 +1,15 @@
 name: CI
 
-# Runs only when started by hand (Actions tab, or `gh workflow run ci.yml`),
-# to save Actions minutes.
+# While the repository is private, CI runs only when started by hand
+# (Actions tab, or `gh workflow run ci.yml`), and then on Linux only: every
+# job is skipped on pushes and pull requests, and skipped jobs use no
+# runner minutes. Once the repository is public, standard hosted runners
+# (Linux and macOS) are free, and pushes and pull requests run everything,
+# macOS included, with no change here.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -17,19 +24,14 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}, ${{ matrix.features }})
+    name: test (Linux, ${{ matrix.features }})
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            features: default
-          - os: macos-26
-            features: default
-          # Builds without the Apple Foundation Models dependency.
-          - os: macos-26
-            features: no-default
-    runs-on: ${{ matrix.os }}
+        # `no-default` builds without the optional web UI and on-device AI.
+        features: [default, no-default]
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,14 +47,44 @@ jobs:
           if [ "${{ matrix.features }}" = no-default ]; then
             echo "args=--no-default-features" >> "$GITHUB_OUTPUT"
           fi
-      - if: matrix.os == 'ubuntu-24.04'
+      - if: matrix.features == 'default'
         run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked ${{ steps.flags.outputs.args }} -- -D warnings
       # Every failing test, not just the first failing crate.
       - run: cargo test --workspace --locked --no-fail-fast ${{ steps.flags.outputs.args }}
 
+  # Public repositories only: macOS minutes cost ten times Linux ones on
+  # private repositories, so manual runs there skip this.
+  macos:
+    name: test (macOS, ${{ matrix.features }})
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `no-default` also builds without Apple Foundation Models.
+        features: [default, no-default]
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Flags
+        id: flags
+        run: |
+          if [ "${{ matrix.features }}" = no-default ]; then
+            echo "args=--no-default-features" >> "$GITHUB_OUTPUT"
+          fi
+      - run: cargo clippy --workspace --all-targets --locked ${{ steps.flags.outputs.args }} -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast ${{ steps.flags.outputs.args }}
+
   msrv:
     name: build with the minimum Rust (1.89)
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -64,6 +96,7 @@ jobs:
 
   deny:
     name: cargo deny
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
