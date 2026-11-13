@@ -697,3 +697,15 @@ fn scan_reports_docker_space_but_never_runs_prune() {
         "raccoon only ever reads docker: {calls:?}"
     );
 }
+
+#[cfg(feature = "web")]
+#[test]
+fn the_web_ui_does_not_start_for_an_agent() {
+    // The browser acts as the human; an agent without a terminal must not
+    // get a link it could use to approve its own queued items.
+    let home = Home::new();
+    let (doc, code) = home.json(&["web", "--no-open"]);
+    assert_eq!(code, 4, "{doc}");
+    assert_eq!(doc["code"], "not_human");
+    assert!(doc["error"].as_str().unwrap().contains("terminal"), "{doc}");
+}

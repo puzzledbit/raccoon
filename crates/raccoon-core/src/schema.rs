@@ -11,6 +11,24 @@ pub const SCHEMA: &str = "raccoon.v1";
 /// The schema bundle: one `$defs/doc_<kind>` per document kind.
 pub const RACCOON_V1: &str = include_str!("../schemas/raccoon.v1.schema.json");
 
+/// `body` as a `raccoon.v1` document of `kind`. Fails only when the body
+/// cannot be represented as JSON (e.g. a path that is not UTF-8).
+pub fn wrap(kind: &str, body: &impl serde::Serialize) -> Result<Value, serde_json::Error> {
+    let mut doc = Map::new();
+    doc.insert("schema".to_owned(), SCHEMA.into());
+    doc.insert("kind".to_owned(), kind.into());
+    match serde_json::to_value(body)? {
+        Value::Object(fields) => doc.extend(fields),
+        other => unreachable!("a document body is a struct or map, not {other}"),
+    }
+    Ok(Value::Object(doc))
+}
+
+/// A `raccoon.v1` error document.
+pub fn error(code: &str, message: &str) -> Value {
+    serde_json::json!({ "schema": SCHEMA, "kind": "error", "code": code, "error": message })
+}
+
 /// A self-contained schema for documents of `kind`, or `None` for an
 /// unknown kind.
 pub fn document(kind: &str) -> Option<Map<String, Value>> {

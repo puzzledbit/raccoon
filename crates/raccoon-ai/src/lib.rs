@@ -166,7 +166,7 @@ pub enum AiError {
         reason: String,
     },
     #[error(
-        "no AI backend is available{}; set ai.backend to apple-fm, claude or codex in the config",
+        "no AI backend is available{}; the user can choose one with ai.backend (apple-fm, claude or codex) in raccoon's config",
         .0.as_ref().map(|r| format!(" (the on-device model: {r})")).unwrap_or_default()
     )]
     NoBackend(Option<String>),
@@ -182,6 +182,33 @@ pub enum AiError {
     },
     #[error("asking {backend} was cancelled")]
     Cancelled { backend: &'static str },
+}
+
+impl AiError {
+    /// The `raccoon.v1` error code for this failure.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unavailable { .. } | Self::NoBackend(_) => "ai_unavailable",
+            _ => "ai_failed",
+        }
+    }
+}
+
+/// What a remote backend receives about each item, for consent prompts.
+pub const fn payload(send_paths: SendPaths) -> &'static str {
+    match send_paths {
+        SendPaths::HomeRelative => "paths relative to your home",
+        SendPaths::BasenameOnly => "the last two folder names of each path",
+    }
+}
+
+/// The items worth asking about: those the policy does not refuse.
+pub fn candidates<'a>(decided: &'a [Decided<'a>]) -> Vec<&'a Item> {
+    decided
+        .iter()
+        .filter(|d| d.action != Action::Never)
+        .map(|d| d.item)
+        .collect()
 }
 
 /// A model that can judge cleanup candidates.

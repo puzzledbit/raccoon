@@ -4,7 +4,7 @@ Fast disk cleanup for developers, safe for humans and AI agents.
 
 raccoon finds reclaimable space (build artifacts, package manager and tool caches, model downloads), labels each item with a risk class, and only removes what your policy allows. It is a single Rust binary for macOS and Linux.
 
-> Status: early development. Done: core engine, CLI, terminal UI, AI suggestions, MCP server. In progress: web UI.
+> Status: early development. Done: core engine, CLI, terminal UI, web UI, AI suggestions, MCP server.
 
 ## Install
 
@@ -56,6 +56,10 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, sw
 - **History**: past operations and the items they touched; `u` puts trashed items back.
 
 Press `?` for all keys. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
+
+## Web UI
+
+`raccoon web` shows the same views in your browser: Clean, Explore, Pending and History. It listens on 127.0.0.1 only, on a free port, and opens a link that contains a token that works until the server stops (`--no-open` prints the link instead). The page acts as you, with the same policy and a confirmation for anything that removes files. It starts only from an interactive terminal, and stops after 30 minutes without use (change with `--idle-minutes`) or on Ctrl-C; run it again for a new link. `--no-default-features` builds without it (and without on-device AI).
 
 ## AI suggestions
 

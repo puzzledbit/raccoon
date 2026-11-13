@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raccoon</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>raccoon</h1>
+  <nav aria-label="Views">
+    <button type="button" class="tab" data-view="clean" aria-current="page">Clean</button>
+    <button type="button" class="tab" data-view="explore">Explore</button>
+    <button type="button" class="tab" data-view="pending">Pending</button>
+    <button type="button" class="tab" data-view="history">History</button>
+  </nav>
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+</header>
+
+<main>
+  <p id="no-token" class="notice" hidden>This page needs the link that <code>raccoon web</code> printed in your terminal; it contains a token that works until that server stops. Paste the link into this tab, or run <code>raccoon web</code> again for a new one.</p>
+  <p id="alert" class="alert" role="alert" hidden></p>
+
+  <section id="view-clean" class="view" aria-labelledby="h-clean">
+    <h2 id="h-clean" class="visually-hidden">Clean</h2>
+    <div class="toolbar">
+      <button type="button" id="scan">Scan</button>
+      <button type="button" id="cancel-scan" hidden>Cancel scan</button>
+      <button type="button" id="select-auto">Select all auto</button>
+      <button type="button" id="clear-selection">Clear selection</button>
+      <button type="button" id="ask-ai">Ask AI</button>
+      <button type="button" id="remove" class="danger" disabled>Remove selected</button>
+    </div>
+    <div id="problems-clean" class="problems" hidden></div>
+    <p id="totals" class="muted"></p>
+    <div class="split">
+      <div class="table-wrap">
+        <table id="items">
+          <caption class="visually-hidden">Cleanup candidates</caption>
+          <thead><tr>
+            <th scope="col"><span class="visually-hidden">Select</span></th>
+            <th scope="col">Path</th>
+            <th scope="col" class="num">Size</th>
+            <th scope="col">Risk</th>
+            <th scope="col">Action</th>
+            <th scope="col">AI</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <p id="empty-clean" class="muted" hidden></p>
+      </div>
+      <aside id="details" class="details" aria-label="Details"><p class="muted">Select a row to see why raccoon decided what it did.</p></aside>
+    </div>
+    <p id="docker" class="muted" hidden></p>
+    <p class="muted legend"><b>auto</b> removed without asking &middot; <b>ask</b> needs you &middot; <b>never</b> kept. Sizes are estimates; clones and hard links may free less.</p>
+  </section>
+
+  <section id="view-explore" class="view" aria-labelledby="h-explore" hidden>
+    <h2 id="h-explore" class="visually-hidden">Explore</h2>
+    <div class="toolbar">
+      <button type="button" id="explore-up">Up</button>
+      <span id="explore-path" class="path"></span>
+    </div>
+    <p class="muted">Read-only: sizes of what is here. raccoon only ever removes what a cleanup rule matches.</p>
+    <div class="table-wrap">
+    <table id="explore">
+      <caption class="visually-hidden">Largest entries</caption>
+      <thead><tr><th scope="col">Name</th><th scope="col" class="num">Size</th><th scope="col" class="num">Files</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="view-pending" class="view" aria-labelledby="h-pending" hidden>
+    <h2 id="h-pending" class="visually-hidden">Pending</h2>
+    <p class="muted">Items an agent wanted to remove but your policy asks you about.</p>
+    <div class="toolbar">
+      <button type="button" id="approve" class="danger" disabled>Approve and remove selected</button>
+      <button type="button" id="reject" disabled>Reject selected</button>
+    </div>
+    <div id="problems-pending" class="problems" hidden></div>
+    <div class="table-wrap">
+    <table id="pending">
+      <caption class="visually-hidden">Waiting for your approval</caption>
+      <thead><tr>
+        <th scope="col"><span class="visually-hidden">Select</span></th>
+        <th scope="col">Path</th><th scope="col" class="num">Size</th><th scope="col">Risk</th><th scope="col">Requested by</th><th scope="col">Why</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+    <p id="empty-pending" class="muted" hidden>Nothing is waiting for approval.</p>
+  </section>
+
+  <section id="view-history" class="view" aria-labelledby="h-history" hidden>
+    <h2 id="h-history" class="visually-hidden">History</h2>
+    <div id="problems-history" class="problems" hidden></div>
+    <ol id="history" class="history"></ol>
+    <p id="empty-history" class="muted" hidden>No cleanup history yet.</p>
+  </section>
+</main>
+
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <div id="confirm-body"></div>
+    <div class="dialog-buttons">
+      <button type="submit" value="cancel" autofocus>Cancel</button>
+      <button type="submit" value="ok" id="confirm-ok" class="danger"></button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

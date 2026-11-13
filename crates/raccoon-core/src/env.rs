@@ -1,5 +1,6 @@
 //! Process environment: home directory, config/state locations and platform.
 
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -141,6 +142,20 @@ impl Env {
         }
     }
 
+    /// A path given by a user or agent: absolute or `~/…`, made canonical.
+    /// Relative paths are refused because they would depend on the
+    /// directory the program was started in.
+    pub fn resolve(&self, raw: &str) -> Result<PathBuf, ResolveError> {
+        let path = self.expand(raw);
+        if !path.is_absolute() {
+            return Err(ResolveError::Relative(raw.to_owned()));
+        }
+        path.canonicalize().map_err(|source| ResolveError::Missing {
+            path: raw.to_owned(),
+            source,
+        })
+    }
+
     /// Renders `path` relative to home as `~/...` when possible.
     pub fn display(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
@@ -162,6 +177,14 @@ fn xdg_dir(var: &str) -> Option<PathBuf> {
     let path = PathBuf::from(value);
     // The XDG spec says relative paths are invalid and must be ignored.
     path.is_absolute().then_some(path)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    #[error("{0:?} is relative; use an absolute path or ~/…")]
+    Relative(String),
+    #[error("{path}: {source}")]
+    Missing { path: String, source: io::Error },
 }
 
 #[cfg(test)]

@@ -90,6 +90,20 @@ pub enum Command {
     /// Serve the MCP tools on stdin/stdout for an AI agent (always agent
     /// authority; nothing can be approved through it).
     Mcp,
+    /// Open the views of the TUI in your browser, served on 127.0.0.1 only
+    /// (acts as you; needs an interactive terminal to start).
+    #[cfg(feature = "web")]
+    Web {
+        /// Port to listen on (default: any free port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the link instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
+        /// Stop after this many minutes without a request.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        idle_minutes: u64,
+    },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
 }

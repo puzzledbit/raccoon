@@ -12,7 +12,9 @@ keywords = ["disk", "cleanup", "cache", "cli", "mcp"]
 categories = ["command-line-utilities", "filesystem"]
 
 [features]
-default = ["apple-fm"]
+default = ["apple-fm", "web"]
+# `raccoon web`: the TUI's views in a browser, on 127.0.0.1 only.
+web = ["dep:raccoon-web"]
 # On-device AI suggestions with Apple Foundation Models (Apple silicon,
 # macOS 26+; the binary still runs on older systems without it).
 apple-fm = ["raccoon-ai/apple-fm"]
@@ -26,6 +28,7 @@ raccoon-core.workspace = true
 raccoon-ai.workspace = true
 raccoon-tui = { path = "../raccoon-tui", version = "0.1.0" }
 raccoon-mcp = { path = "../raccoon-mcp", version = "0.1.0" }
+raccoon-web = { path = "../raccoon-web", version = "0.1.0", optional = true }
 anyhow.workspace = true
 clap.workspace = true
 clap_complete = "4.6.11"

@@ -846,7 +846,7 @@ fn error_notices_wrap_instead_of_cutting_hints() {
     let screen = render(&f.app, 80, 24);
     assert!(screen.contains("Apple Intelligence is"), "{screen}");
     assert!(
-        screen.contains("the config"),
+        screen.contains("raccoon's config"),
         "the end of the message is visible:\n{screen}"
     );
 }

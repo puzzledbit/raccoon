@@ -1,0 +1,716 @@
+//! The server over a real loopback socket, with a throwaway home.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use raccoon_core::Env;
+use raccoon_core::exec::Actor;
+use raccoon_core::plan::{Plan, Selection};
+use raccoon_core::scan::ScanOptions;
+use serde_json::{Value, json};
+
+use crate::Running;
+use crate::api::Api;
+
+struct Server {
+    _dir: tempfile::TempDir,
+    env: Env,
+    port: u16,
+    token: String,
+}
+
+fn write(home: &Path, rel: &str) {
+    let p = home.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, vec![1u8; 4096]).unwrap();
+}
+
+/// A home with a node project (auto) and a Python venv (ask), and a
+/// server for it running in the background.
+fn start(config: &str) -> Server {
+    start_with(config, |api| api)
+}
+
+fn start_with(config: &str, setup: impl FnOnce(Api) -> Api) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = Env::with_home(dir.path()).unwrap();
+    env.isolated = true;
+    write(&env.home, "code/web/package.json");
+    write(&env.home, "code/web/node_modules/dep/index.js");
+    write(&env.home, "code/api/pyproject.toml");
+    write(&env.home, "code/api/.venv/lib/site.py");
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_file(),
+        format!("[policy]\nrecent_window = \"0s\"\n{config}"),
+    )
+    .unwrap();
+    let running = Running::bind(0).unwrap();
+    let (port, token) = (running.port, running.token.clone());
+    let api = setup(Api::new(env.clone()).with_docker("/nonexistent/docker".into()));
+    std::thread::spawn(move || running.run(api, Duration::from_secs(600)));
+    Server {
+        _dir: dir,
+        env,
+        port,
+        token,
+    }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+}
+
+/// Sends a raw HTTP/1.1 request with exactly the given headers.
+fn raw(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+    use std::fmt::Write as _;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // A stalled server fails the test instead of hanging it.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        let _ = write!(request, "{k}: {v}\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&response[..split]).into_owned();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    Reply {
+        status,
+        head,
+        body: response[split + 4..].to_vec(),
+    }
+}
+
+impl Server {
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// A request as the page makes it.
+    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Reply {
+        let host = self.host();
+        let auth = format!("Bearer {}", self.token);
+        let origin = format!("http://{host}");
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Authorization", auth.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+        if body.is_some() {
+            headers.push(("Content-Type", "application/json"));
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        raw(self.port, method, path, &headers, &body)
+    }
+
+    fn scan(&self) -> Value {
+        assert_eq!(
+            self.call("POST", "/api/scan/start", Some(&json!({})))
+                .status,
+            202
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.call("GET", "/api/status", None).json()["scanning"] == true {
+            assert!(Instant::now() < deadline, "scan did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let reply = self.call("GET", "/api/scan", None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    }
+}
+
+fn id_of(scan: &Value, suffix: &str) -> String {
+    scan["scan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["item"]["path"].as_str().unwrap().ends_with(suffix))
+        .unwrap()["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn it_listens_on_loopback_only() {
+    let running = Running::bind(0).unwrap();
+    let addr = running.local_addr().unwrap();
+    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(running.token.len(), 64, "256 bits, hex");
+    assert!(
+        running
+            .url()
+            .starts_with(&format!("http://127.0.0.1:{}/#token=", running.port))
+    );
+    assert_ne!(Running::bind(0).unwrap().token, running.token);
+}
+
+#[test]
+fn requests_without_the_token_a_wrong_host_or_a_foreign_origin_are_refused() {
+    let s = start("");
+    let host = s.host();
+    let auth = format!("Bearer {}", s.token);
+    let missing = raw(s.port, "GET", "/api/pending", &[("Host", &host)], "");
+    assert_eq!(missing.status, 401);
+    let wrong = raw(
+        s.port,
+        "GET",
+        "/api/pending",
+        &[("Host", &host), ("Authorization", "Bearer nope")],
+        "",
+    );
+    assert_eq!(wrong.status, 401);
+    // DNS rebinding: a foreign name resolving to 127.0.0.1.
+    let rebound = raw(
+        s.port,
+        "GET",
+        "/api/pending",
+        &[("Host", "evil.example"), ("Authorization", &auth)],
+        "",
+    );
+    assert_eq!(rebound.status, 421);
+    let page = raw(s.port, "GET", "/", &[("Host", "evil.example")], "");
+    assert_eq!(page.status, 421, "even the page needs the right host");
+    let foreign = raw(
+        s.port,
+        "POST",
+        "/api/remove",
+        &[
+            ("Host", &host),
+            ("Authorization", &auth),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"ids":["x"]}"#,
+    );
+    assert_eq!(foreign.status, 403);
+}
+
+#[test]
+fn changes_need_post_with_json() {
+    let s = start("");
+    assert_eq!(s.call("GET", "/api/remove", None).status, 405);
+    assert_eq!(s.call("GET", "/api/scan/start", None).status, 405);
+    assert_eq!(s.call("POST", "/api/nope", Some(&json!({}))).status, 404);
+    let host = s.host();
+    let auth = format!("Bearer {}", s.token);
+    let form = raw(
+        s.port,
+        "POST",
+        "/api/pending/approve",
+        &[
+            ("Host", &host),
+            ("Authorization", &auth),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        "ids=x",
+    );
+    assert_eq!(form.status, 415);
+    let unknown = s.call(
+        "POST",
+        "/api/remove",
+        Some(&json!({ "ids": ["x"], "as": "agent" })),
+    );
+    assert_eq!(unknown.status, 400);
+    assert!(
+        unknown.text().contains("unknown field"),
+        "{}",
+        unknown.text()
+    );
+    let big = format!("{{\"ids\":[\"{}\"]}}", "x".repeat(1024 * 1024));
+    let host = s.host();
+    let auth = format!("Bearer {}", s.token);
+    let too_large = raw(
+        s.port,
+        "POST",
+        "/api/remove",
+        &[
+            ("Host", &host),
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        &big,
+    );
+    assert_eq!(too_large.status, 413);
+}
+
+#[test]
+fn the_page_is_self_contained_with_a_strict_policy() {
+    let s = start("");
+    let host = s.host();
+    let page = raw(s.port, "GET", "/", &[("Host", &host)], "");
+    assert_eq!(page.status, 200);
+    let csp = page.header("Content-Security-Policy").unwrap();
+    assert!(
+        csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"),
+        "{csp}"
+    );
+    assert_eq!(page.header("X-Content-Type-Options"), Some("nosniff"));
+    assert!(
+        page.header("Access-Control-Allow-Origin").is_none(),
+        "no CORS"
+    );
+    for path in ["/", "/app.js", "/style.css"] {
+        let (_, body) = crate::asset(path).unwrap();
+        let text = String::from_utf8_lossy(body);
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "{path}: no external URLs"
+        );
+        assert!(!text.contains("innerHTML"), "{path}: data goes in as text");
+        // Invisible characters (bidirectional controls in particular) could
+        // make the code read differently from what it does; escapes only.
+        assert!(
+            body.iter()
+                .all(|&b| b == b'\n' || (0x20..0x7f).contains(&b)),
+            "{path}: printable ASCII only"
+        );
+    }
+    assert_eq!(
+        raw(s.port, "GET", "/nope", &[("Host", &host)], "").status,
+        404
+    );
+}
+
+#[test]
+fn the_browser_scans_and_removes_as_the_human() {
+    let s = start("");
+    let scan = s.scan();
+    assert_eq!(scan["scan"]["items"].as_array().unwrap().len(), 2);
+    let venv = id_of(&scan, ".venv");
+    assert_eq!(scan["remove_modes"][&venv], "trash");
+    // An `ask` item: the human may remove it after the page's confirmation.
+    let removed = s.call("POST", "/api/remove", Some(&json!({ "ids": [venv] })));
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    let doc = removed.json();
+    assert_eq!(doc["actor"], "human");
+    assert_eq!(doc["counts"]["trashed"], 1, "{doc}");
+    assert!(!s.env.home.join("code/api/.venv").exists());
+    // The scan is stale now; the page scans again.
+    assert_eq!(s.call("GET", "/api/scan", None).json()["scan"], Value::Null);
+
+    let history = s.call("GET", "/api/history", None).json();
+    let op = history["operations"][0]["op_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restored = s.call("POST", "/api/restore", Some(&json!({ "op_id": op })));
+    assert_eq!(restored.status, 200, "{}", restored.text());
+    assert!(s.env.home.join("code/api/.venv/lib/site.py").exists());
+}
+
+#[test]
+fn the_browser_approves_what_an_agent_queued() {
+    let s = start("");
+    let session = raccoon_core::Session::load(s.env.clone()).unwrap();
+    let items = session.scan(&ScanOptions::default()).items;
+    let at = raccoon_core::util::now();
+    let plan = Plan::build(
+        &s.env,
+        &session.config,
+        &session.policy().unwrap(),
+        &items,
+        &Selection::All,
+        at,
+    )
+    .unwrap();
+    session
+        .apply(&plan, &Actor::agent("claude-code"), false, at)
+        .unwrap();
+
+    let pending = s.call("GET", "/api/pending", None).json();
+    let entries = pending["pending"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let id = entries[0]["item"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(pending["remove_modes"][&id], "trash");
+    let approved = s.call(
+        "POST",
+        "/api/pending/approve",
+        Some(&json!({ "ids": [id] })),
+    );
+    assert_eq!(approved.status, 200, "{}", approved.text());
+    assert_eq!(approved.json()["apply"]["actor"], "human");
+    assert!(!s.env.home.join("code/api/.venv").exists());
+    let after = s.call("GET", "/api/pending", None).json();
+    assert_eq!(after["pending"]["entries"], json!([]));
+}
+
+/// A remote backend that is available and fails when asked, so a test can
+/// see whether the request got past the consent check.
+#[derive(Debug)]
+struct FakeRemote;
+
+impl raccoon_ai::Advisor for FakeRemote {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+    fn provider(&self) -> &'static str {
+        "Anthropic"
+    }
+    fn remote(&self) -> bool {
+        true
+    }
+    fn max_items(&self) -> usize {
+        100
+    }
+    fn availability(&self) -> raccoon_ai::Availability {
+        raccoon_ai::Availability::Available
+    }
+    fn ask(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, raccoon_ai::AiError> {
+        Err(raccoon_ai::AiError::Backend {
+            backend: "claude",
+            message: "asked".to_owned(),
+        })
+    }
+}
+
+#[test]
+fn a_remote_ai_backend_needs_consent_first() {
+    let s = start_with("[ai]\nsend_paths = \"basename-only\"\n", |api| {
+        api.with_advisor(|_| Ok(Box::new(FakeRemote)))
+    });
+    s.scan();
+    let asked = s.call("POST", "/api/suggest", Some(&json!({})));
+    assert_eq!(asked.status, 409, "{}", asked.text());
+    let consent = &asked.json()["needs_consent"];
+    assert_eq!(consent["backend"], "claude");
+    assert_eq!(consent["sends"], "the last two folder names of each path");
+    let sent = s.call("POST", "/api/suggest", Some(&json!({ "consent": true })));
+    assert_eq!(sent.status, 502, "{}", sent.text());
+    assert!(sent.text().contains("asked"), "the backend was asked");
+}
+
+/// A remote backend that is not installed.
+#[derive(Debug)]
+struct MissingRemote;
+
+impl raccoon_ai::Advisor for MissingRemote {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+    fn provider(&self) -> &'static str {
+        "Anthropic"
+    }
+    fn remote(&self) -> bool {
+        true
+    }
+    fn max_items(&self) -> usize {
+        100
+    }
+    fn availability(&self) -> raccoon_ai::Availability {
+        raccoon_ai::Availability::Unavailable("not installed".to_owned())
+    }
+    fn ask(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, raccoon_ai::AiError> {
+        unreachable!("never asked")
+    }
+}
+
+#[test]
+fn an_unavailable_backend_is_reported_before_asking_for_consent() {
+    let s = start_with("", |api| api.with_advisor(|_| Ok(Box::new(MissingRemote))));
+    s.scan();
+    let asked = s.call("POST", "/api/suggest", Some(&json!({})));
+    assert_eq!(asked.status, 409, "{}", asked.text());
+    assert!(
+        asked.json().get("needs_consent").is_none(),
+        "{}",
+        asked.text()
+    );
+    assert_eq!(asked.json()["code"], "ai_unavailable");
+}
+
+#[test]
+fn a_second_scan_waits_and_a_cancelled_one_keeps_the_previous_results() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let slow = bin.path().join("slow");
+    let docker = bin.path().join("docker");
+    // Slow only once `slow` exists, so the first scan is quick.
+    fs::write(
+        &docker,
+        format!("#!/bin/sh\n[ -f {} ] && sleep 5\nexit 1\n", slow.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let s = start_with("", |api| api.with_docker(docker.clone()));
+    let first = s.scan();
+    // Something new on disk that only the cancelled scan would see.
+    write(&s.env.home, "code/new/package.json");
+    write(&s.env.home, "code/new/node_modules/x/y.js");
+    fs::write(&slow, b"").unwrap();
+    assert_eq!(
+        s.call("POST", "/api/scan/start", Some(&json!({}))).status,
+        202
+    );
+    let again = s.call("POST", "/api/scan/start", Some(&json!({})));
+    assert_eq!(again.json()["started"], false, "{}", again.text());
+    s.call("POST", "/api/scan/cancel", Some(&json!({})));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while s.call("GET", "/api/status", None).json()["scanning"] == true {
+        assert!(Instant::now() < deadline, "cancel did not stop the scan");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let kept = s.call("GET", "/api/scan", None).json();
+    let ids = |doc: &Value| -> Vec<String> {
+        doc["scan"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["item"]["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&kept), ids(&first), "the previous scan is kept");
+    assert!(
+        !kept.to_string().contains("code/new"),
+        "the cancelled scan's results are not shown"
+    );
+}
+
+#[test]
+fn reject_can_remember_the_answer() {
+    let s = start("");
+    let session = raccoon_core::Session::load(s.env.clone()).unwrap();
+    let items = session.scan(&ScanOptions::default()).items;
+    let at = raccoon_core::util::now();
+    let plan = Plan::build(
+        &s.env,
+        &session.config,
+        &session.policy().unwrap(),
+        &items,
+        &Selection::All,
+        at,
+    )
+    .unwrap();
+    session.apply(&plan, &Actor::agent("t"), false, at).unwrap();
+    let pending = s.call("GET", "/api/pending", None).json();
+    let id = pending["pending"]["entries"][0]["item"]["id"].clone();
+    let rejected = s.call(
+        "POST",
+        "/api/pending/reject",
+        Some(&json!({ "ids": [id], "remember": true })),
+    );
+    assert_eq!(rejected.status, 200, "{}", rejected.text());
+    assert!(
+        s.env.home.join("code/api/.venv").exists(),
+        "nothing removed"
+    );
+    assert!(s.env.decisions_file().exists(), "the answer is remembered");
+}
+
+fn serve_for(idle: Duration) -> (u16, String, std::thread::JoinHandle<std::io::Result<()>>) {
+    let running = Running::bind(0).unwrap();
+    let (port, token) = (running.port, running.token.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::with_home(dir.path()).unwrap();
+    let server = std::thread::spawn(move || {
+        let _dir = dir;
+        running.run(Api::new(env), idle)
+    });
+    (port, token, server)
+}
+
+fn wait_for_exit(server: &std::thread::JoinHandle<std::io::Result<()>>, limit: Duration) -> bool {
+    let started = Instant::now();
+    while !server.is_finished() && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.is_finished()
+}
+
+#[test]
+fn refused_requests_and_page_loads_do_not_keep_the_server_alive() {
+    let (port, _, server) = serve_for(Duration::from_secs(2));
+    let started = Instant::now();
+    // A page elsewhere keeps knocking with the wrong host, or loads the
+    // page itself (which needs no token) as an image.
+    let host = format!("127.0.0.1:{port}");
+    // The server may stop between knocks; a refused connection is fine.
+    let knock = |path: &str, host: &str| {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(request.as_bytes());
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    };
+    while !server.is_finished() && started.elapsed() < Duration::from_secs(8) {
+        knock("/api/status", "evil.example");
+        knock("/", &host);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        server.is_finished(),
+        "still running after {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+/// Opens a connection that sends `request` and then neither sends a body
+/// nor reads.
+fn hold(port: u16, request: &str) -> TcpStream {
+    let mut held = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    held.write_all(request.as_bytes()).unwrap();
+    held
+}
+
+fn status_answered(port: u16, token: &str) -> bool {
+    let host = format!("127.0.0.1:{port}");
+    let auth = format!("Bearer {token}");
+    let started = Instant::now();
+    let reply = raw(
+        port,
+        "GET",
+        "/api/status",
+        &[("Host", &host), ("Authorization", &auth)],
+        "",
+    );
+    reply.status == 200 && started.elapsed() < Duration::from_secs(2)
+}
+
+#[test]
+fn clients_that_hold_back_bodies_stall_nothing() {
+    let (port, token, server) = serve_for(Duration::from_secs(2));
+    let host = format!("127.0.0.1:{port}");
+    // Refused (wrong host), with a body that never comes.
+    let _refused = hold(
+        port,
+        "POST /x HTTP/1.1\r\nHost: evil:1\r\nContent-Length: 100000\r\n\r\n",
+    );
+    // The page needs no token: same trick on it.
+    let _page = hold(
+        port,
+        &format!("GET / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 100000\r\n\r\n"),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        status_answered(port, &token),
+        "the API is answered while those are held"
+    );
+    assert!(
+        wait_for_exit(&server, Duration::from_secs(6)),
+        "idle shutdown still happens"
+    );
+}
+
+#[test]
+fn a_flood_of_hanging_connections_stops_the_server_cleanly() {
+    let (port, _, server) = serve_for(Duration::from_secs(600));
+    let mut held = Vec::new();
+    // More than the responders, their queue and the allowance for
+    // unanswered requests together.
+    for _ in 0..(super::RESPONDERS + super::QUEUED + super::MAX_UNANSWERED + 10) {
+        if server.is_finished() {
+            break;
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream
+                .write_all(b"POST /x HTTP/1.1\r\nHost: evil:1\r\nContent-Length: 100000\r\n\r\n");
+            held.push(stream);
+        }
+    }
+    assert!(
+        wait_for_exit(&server, Duration::from_secs(10)),
+        "stops instead of running out of connections"
+    );
+    assert!(server.join().unwrap().is_ok());
+}
+
+#[test]
+fn pipelined_requests_that_are_never_read_stop_the_server_cleanly() {
+    let (port, _, server) = serve_for(Duration::from_secs(600));
+    let host = format!("127.0.0.1:{port}");
+    // Hundreds of page requests on one connection, answers never read: the
+    // responders block on writing, the queue fills, and the server stops
+    // rather than hold ever more requests.
+    let pipelined = format!("GET /app.js HTTP/1.1\r\nHost: {host}\r\n\r\n").repeat(400);
+    let _unread = hold(port, &pipelined);
+    assert!(wait_for_exit(&server, Duration::from_secs(10)));
+    assert!(server.join().unwrap().is_ok());
+}
+
+#[test]
+fn using_the_page_keeps_the_server_alive() {
+    let (port, token, server) = serve_for(Duration::from_secs(1));
+    let host = format!("127.0.0.1:{port}");
+    let auth = format!("Bearer {token}");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let status = raw(
+            port,
+            "GET",
+            "/api/status",
+            &[("Host", &host), ("Authorization", &auth)],
+            "",
+        );
+        assert_eq!(status.status, 200);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(!server.is_finished(), "polled every 300 ms, idle limit 1 s");
+    assert!(
+        wait_for_exit(&server, Duration::from_secs(4)),
+        "stops once the polling stops"
+    );
+}
+
+#[test]
+fn query_values_are_percent_decoded() {
+    let q = crate::api::query;
+    assert_eq!(
+        q("/api/explore?path=%7E%2Fcode%20x", "path").as_deref(),
+        Some("~/code x")
+    );
+    assert_eq!(
+        q("/api/explore?a=1&path=%zz", "path").as_deref(),
+        Some("%zz")
+    );
+    assert_eq!(
+        q("/api/explore?path=%E2%82%AC%", "path").as_deref(),
+        Some("€%")
+    );
+    assert_eq!(q("/api/explore", "path"), None);
+}

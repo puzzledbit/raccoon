@@ -104,6 +104,12 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         Command::Restore { op_id } => restore_cmd(&ctx, op_id.as_deref()),
         Command::Policy { action } => policy_cmd(&mut ctx, action),
         Command::Rules => rules_cmd(&ctx),
+        #[cfg(feature = "web")]
+        Command::Web {
+            port,
+            no_open,
+            idle_minutes,
+        } => web_cmd(&ctx, port, !no_open, idle_minutes),
         Command::Mcp | Command::Completions { .. } => unreachable!("handled above"),
     }
 }
@@ -348,20 +354,13 @@ fn suggest_cmd(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Exit> {
     let at = now();
     let decided = policy.decide_all(&report.items, at);
     // Items the policy refuses are not worth asking about.
-    let candidates: Vec<&raccoon_core::Item> = decided
-        .iter()
-        .filter(|d| d.action != Action::Never)
-        .map(|d| d.item)
-        .collect();
+    let candidates = raccoon_ai::candidates(&decided);
     let send_paths = ctx.session.config.ai.send_paths;
     let answer = if candidates.is_empty() {
         None
     } else {
         if !ctx.json {
-            let what = match send_paths {
-                raccoon_core::config::SendPaths::HomeRelative => "paths relative to home",
-                raccoon_core::config::SendPaths::BasenameOnly => "last two folder names",
-            };
+            let what = raccoon_ai::payload(send_paths);
             let sent = candidates.len().min(advisor.max_items());
             if advisor.remote() {
                 eprintln!(
@@ -1001,6 +1000,29 @@ fn mcp_cmd(env: Env) -> anyhow::Result<Exit> {
         );
     }
     raccoon_mcp::serve(env)?;
+    Ok(Exit::Ok)
+}
+
+// ----------------------------------------------------------------- web ----
+
+/// The browser acts as the human, so like the TUI the server starts only
+/// from an interactive terminal: an agent cannot start it and use the
+/// link to approve its own queued items.
+#[cfg(feature = "web")]
+fn web_cmd(ctx: &Ctx, port: u16, open: bool, idle_minutes: u64) -> anyhow::Result<Exit> {
+    if !io::stdin().is_terminal() {
+        return Err(
+            SessionError::NotHuman("the web UI (start `raccoon web` from a terminal)").into(),
+        );
+    }
+    raccoon_web::serve(
+        ctx.session.env.clone(),
+        &raccoon_web::Options {
+            port,
+            open,
+            idle: Duration::from_secs(idle_minutes * 60),
+        },
+    )?;
     Ok(Exit::Ok)
 }
 

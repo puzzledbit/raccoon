@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use raccoon_core::config::Action;
 use raccoon_core::document::{ExplainDocument, ExploreDocument, HistoryDocument, ScanDocument};
 use raccoon_core::exec::Actor;
 use raccoon_core::plan::{Plan, Selection};
@@ -18,7 +17,7 @@ use raccoon_core::util::now;
 use raccoon_core::{Env, Session};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// A failed call, reported as a `raccoon.v1` error document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +35,7 @@ impl ToolError {
     }
 
     pub fn document(&self) -> Value {
-        let mut doc = envelope("error");
-        doc.insert("code".to_owned(), self.code.into());
-        doc.insert("error".to_owned(), self.message.clone().into());
-        Value::Object(doc)
+        raccoon_core::schema::error(self.code, &self.message)
     }
 }
 
@@ -72,41 +68,17 @@ impl From<raccoon_core::document::ExplainError> for ToolError {
 
 impl From<raccoon_ai::AiError> for ToolError {
     fn from(e: raccoon_ai::AiError) -> Self {
-        let code = match &e {
-            raccoon_ai::AiError::Unavailable { .. } | raccoon_ai::AiError::NoBackend(_) => {
-                "ai_unavailable"
-            }
-            _ => "ai_failed",
-        };
-        Self::new(code, e.to_string())
+        Self::new(e.code(), e.to_string())
     }
 }
 
 pub type Result<T = Value> = std::result::Result<T, ToolError>;
 
-fn envelope(kind: &str) -> Map<String, Value> {
-    let mut doc = Map::new();
-    doc.insert("schema".to_owned(), raccoon_core::schema::SCHEMA.into());
-    doc.insert("kind".to_owned(), kind.into());
-    doc
-}
-
 /// `body` as a `raccoon.v1` document of `kind`.
 pub fn document(kind: &str, body: &impl Serialize) -> Result {
     // Fails, for example, on a path that is not UTF-8 (possible on Linux).
-    let fields = match serde_json::to_value(body) {
-        Ok(Value::Object(fields)) => fields,
-        Ok(_) => unreachable!("every document body is a struct or map"),
-        Err(e) => {
-            return Err(ToolError::new(
-                "error",
-                format!("cannot report the result: {e}"),
-            ));
-        }
-    };
-    let mut doc = envelope(kind);
-    doc.extend(fields);
-    Ok(Value::Object(doc))
+    raccoon_core::schema::wrap(kind, body)
+        .map_err(|e| ToolError::new("error", format!("cannot report the result: {e}")))
 }
 
 // -------------------------------------------------------------- inputs ----
@@ -239,18 +211,13 @@ impl Calls {
         Ok(Session::load(self.env.clone())?)
     }
 
-    /// An absolute path or `~/…`. Relative paths are refused: they would
-    /// depend on the directory the client started the server in.
     fn resolve(&self, raw: &str) -> Result<PathBuf> {
-        let path = self.env.expand(raw);
-        if !path.is_absolute() {
-            return Err(ToolError::new(
-                "usage",
-                format!("{raw:?} is relative; use an absolute path or ~/…"),
-            ));
-        }
-        path.canonicalize()
-            .map_err(|e| ToolError::new("not_found", format!("{raw}: {e}")))
+        self.env.resolve(raw).map_err(|e| match e {
+            raccoon_core::env::ResolveError::Relative(_) => ToolError::new("usage", e.to_string()),
+            raccoon_core::env::ResolveError::Missing { .. } => {
+                ToolError::new("not_found", e.to_string())
+            }
+        })
     }
 
     fn last_scan<T>(&self, f: impl FnOnce(&ScanReport) -> T) -> Result<T> {
@@ -337,11 +304,7 @@ impl Calls {
         let items = self.last_scan(|r| r.items.clone())?;
         let at = now();
         let decided = session.policy()?.decide_all(&items, at);
-        let candidates: Vec<&raccoon_core::Item> = decided
-            .iter()
-            .filter(|d| d.action != Action::Never)
-            .map(|d| d.item)
-            .collect();
+        let candidates = raccoon_ai::candidates(&decided);
         let answer = if candidates.is_empty() {
             None
         } else {

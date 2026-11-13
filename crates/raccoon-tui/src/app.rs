@@ -995,12 +995,7 @@ impl App {
         if !advisor.remote() {
             return Effect::AskAi;
         }
-        let paths = match self.session.config.ai.send_paths {
-            raccoon_core::config::SendPaths::HomeRelative => "paths relative to your home",
-            raccoon_core::config::SendPaths::BasenameOnly => {
-                "the last two folder names of each path"
-            }
-        };
+        let paths = raccoon_ai::payload(self.session.config.ai.send_paths);
         self.modal = Some(Modal::Confirm(Confirm {
             title: format!("Ask {} about {}?", advisor.name(), count(count_items)),
             lines: vec![
