@@ -541,8 +541,17 @@ fn reject_can_remember_the_answer() {
     assert!(s.env.decisions_file().exists(), "the answer is remembered");
 }
 
+/// Deadlines short enough for tests; a small connection cap.
+const TEST_LIMITS: crate::Limits = crate::Limits {
+    headers: Duration::from_secs(1),
+    body: Duration::from_secs(1),
+    write: Duration::from_secs(1),
+    connections: 16,
+};
+
 fn serve_for(idle: Duration) -> (u16, String, std::thread::JoinHandle<std::io::Result<()>>) {
-    let running = Running::bind(0).unwrap();
+    let mut running = Running::bind(0).unwrap();
+    running.limits = TEST_LIMITS;
     let (port, token) = (running.port, running.token.clone());
     let dir = tempfile::tempdir().unwrap();
     let env = Env::with_home(dir.path()).unwrap();
@@ -637,44 +646,145 @@ fn clients_that_hold_back_bodies_stall_nothing() {
     );
 }
 
-#[test]
-fn a_flood_of_hanging_connections_never_wedges_the_server() {
-    let (port, token, server) = serve_for(Duration::from_secs(600));
-    let mut held = Vec::new();
-    // More than the responders, their queue and the allowance for
-    // unanswered requests together.
-    for _ in 0..(super::RESPONDERS + super::QUEUED + super::MAX_UNANSWERED + 10) {
-        if server.is_finished() {
-            break;
-        }
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream
-                .write_all(b"POST /x HTTP/1.1\r\nHost: evil:1\r\nContent-Length: 100000\r\n\r\n");
-            held.push(stream);
-        }
+/// Whether the server closed `stream` (end of stream or reset) within
+/// `limit`, reading whatever it had sent.
+fn closed_by_server(stream: &mut TcpStream, limit: Duration) -> bool {
+    // macOS refuses options on a socket the peer has already reset.
+    if stream.set_read_timeout(Some(limit)).is_err() {
+        return true;
     }
-    // Where answering a refusal waits for its body (seen on macOS), the
-    // queue fills and the server stops cleanly; where it may not (the
-    // Linux CI did not stop), the server keeps serving. Either is fine;
-    // running with a dead API is not. The pipelined test covers the stop.
-    if wait_for_exit(&server, Duration::from_secs(10)) {
-        assert!(server.join().unwrap().is_ok());
-    } else {
-        assert!(status_answered(port, &token), "running but not answering");
+    let mut sink = vec![0u8; 64 * 1024];
+    loop {
+        match stream.read(&mut sink) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => {
+                return !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn pipelined_requests_that_are_never_read_stop_the_server_cleanly() {
-    let (port, _, server) = serve_for(Duration::from_secs(600));
+fn a_flood_of_hanging_connections_never_wedges_the_server() {
+    let (port, token, server) = serve_for(Duration::from_secs(600));
+    // More than the connection cap, each stuck halfway through its headers.
+    let held: Vec<TcpStream> = (0..TEST_LIMITS.connections * 3)
+        .filter_map(|_| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+            stream.write_all(b"GET / HTTP/1.1\r\nHo").ok()?;
+            Some(stream)
+        })
+        .collect();
+    assert!(!held.is_empty());
+    // The header deadline frees the slots; the API is answered again.
+    std::thread::sleep(TEST_LIMITS.headers * 2);
+    assert!(status_answered(port, &token), "answered once slots free up");
+    assert!(!server.is_finished(), "the server keeps running");
+}
+
+#[test]
+fn slow_headers_and_held_api_bodies_are_cut_off() {
+    let (port, token, _server) = serve_for(Duration::from_secs(600));
+    let mut slow = hold(port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    assert!(
+        closed_by_server(&mut slow, TEST_LIMITS.headers * 4),
+        "headers that never finish"
+    );
     let host = format!("127.0.0.1:{port}");
-    // Hundreds of page requests on one connection, answers never read: the
-    // responders block on writing, the queue fills, and the server stops
-    // rather than hold ever more requests.
+    let mut held = hold(
+        port,
+        &format!(
+            "POST /api/pending/reject HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n"
+        ),
+    );
+    held.set_read_timeout(Some(TEST_LIMITS.body * 4)).unwrap();
+    let mut answer = String::new();
+    let _ = held.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+}
+
+#[test]
+fn a_client_that_never_reads_is_cut_off() {
+    let (port, token, server) = serve_for(Duration::from_secs(600));
+    let host = format!("127.0.0.1:{port}");
+    // Hundreds of page requests on one connection, answers never read.
     let pipelined = format!("GET /app.js HTTP/1.1\r\nHost: {host}\r\n\r\n").repeat(400);
-    let _unread = hold(port, &pipelined);
-    assert!(wait_for_exit(&server, Duration::from_secs(10)));
-    assert!(server.join().unwrap().is_ok());
+    let mut unread = hold(port, &pipelined);
+    std::thread::sleep(TEST_LIMITS.write * 3);
+    assert!(status_answered(port, &token), "the API is not affected");
+    // Only what fit in the socket buffers before the write deadline cut the
+    // connection arrives, far from all 400 answers.
+    let full = 400 * crate::asset("/app.js").unwrap().1.len();
+    let mut received = Vec::new();
+    // macOS refuses options on a socket the peer has already reset.
+    let _ = unread.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = unread.read_to_end(&mut received);
+    assert!(
+        received.len() < full / 2,
+        "{} of {full} bytes: the stalled connection was not cut",
+        received.len()
+    );
+    assert!(!server.is_finished(), "the server keeps running");
+}
+
+#[test]
+fn idle_kept_alive_connections_are_closed() {
+    let (port, _, _server) = serve_for(Duration::from_secs(600));
+    let host = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(format!("GET /style.css HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .unwrap();
+    // Read the answer, then send nothing more on the kept-alive connection.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut first = [0u8; 12];
+    stream.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200");
+    assert!(
+        closed_by_server(&mut stream, TEST_LIMITS.headers * 4),
+        "closed after the header deadline"
+    );
+}
+
+#[test]
+fn a_second_host_or_another_server_in_the_url_is_refused() {
+    let s = start("");
+    let host = s.host();
+    let auth = format!("Bearer {}", s.token);
+    let twice = raw(
+        s.port,
+        "GET",
+        "/api/status",
+        &[
+            ("Host", &host),
+            ("Host", "evil.example"),
+            ("Authorization", &auth),
+        ],
+        "",
+    );
+    assert_eq!(twice.status, 421);
+    let other = raw(
+        s.port,
+        "GET",
+        "http://evil.example/api/status",
+        &[("Host", &host), ("Authorization", &auth)],
+        "",
+    );
+    assert_eq!(other.status, 421);
+    let same = raw(
+        s.port,
+        "GET",
+        &format!("http://{host}/api/status"),
+        &[("Host", &host), ("Authorization", &auth)],
+        "",
+    );
+    assert_eq!(same.status, 200, "{}", same.text());
 }
 
 #[test]

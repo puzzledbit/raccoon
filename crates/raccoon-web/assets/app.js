@@ -29,14 +29,21 @@ async function api(method, path, body) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  try {
-    const response = await fetch(path, init);
-    const data = await response.json().catch(() => ({}));
-    return { status: response.status, data };
-  } catch (_) {
-    showGone();
-    return { status: 0, data: {} };
+  // One retry for reads: a connection can be refused briefly while the
+  // server is busy, which is not the same as the server having stopped.
+  // Changes are never re-sent; the first try may have been applied.
+  const attempts = method === "GET" ? 2 : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetch(path, init);
+      const data = await response.json().catch(() => ({}));
+      return { status: response.status, data };
+    } catch (_) {
+      if (attempt + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
   }
+  showGone();
+  return { status: 0, data: {} };
 }
 
 function showGone() {
