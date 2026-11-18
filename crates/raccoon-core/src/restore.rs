@@ -146,6 +146,10 @@ mod tests {
     use crate::remove::testing::FakeRemover;
     use crate::rules::Risk;
 
+    fn id(path: &Path) -> crate::scan::Identity {
+        crate::scan::Identity::of(path).unwrap()
+    }
+
     fn entry(op: &str, item: &str, path: &Path, outcome: Outcome) -> Entry {
         Entry {
             op_id: op.to_owned(),
@@ -168,7 +172,7 @@ mod tests {
         let original = dir.path().join("cache");
         fs::create_dir(&original).unwrap();
         fs::write(original.join("f"), b"x").unwrap();
-        let trashed = crate::remove::Remover::trash(&remover, &original).unwrap();
+        let trashed = crate::remove::Remover::trash(&remover, &original, &id(&original)).unwrap();
         journal
             .append(&entry(
                 "op1",
@@ -216,7 +220,7 @@ mod tests {
         let remover = FakeRemover::new(&dir.path().join("trash"));
         let original = dir.path().join("cache");
         fs::create_dir(&original).unwrap();
-        let trashed = crate::remove::Remover::trash(&remover, &original).unwrap();
+        let trashed = crate::remove::Remover::trash(&remover, &original, &id(&original)).unwrap();
         fs::create_dir(&original).unwrap();
         journal
             .append(&entry(

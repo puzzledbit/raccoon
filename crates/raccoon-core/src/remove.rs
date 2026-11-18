@@ -3,26 +3,28 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::fsat::{self, Target};
+use crate::scan::Identity;
+
 /// Performs removals. Abstracted so tests never touch the real trash.
+///
+/// `expected` is the identity raccoon just checked. The directory is
+/// opened without following symlinks and compared with it before anything
+/// is removed; a mismatch is an [`fsat::Replaced`] error.
 pub trait Remover: Sync {
     /// Permanently deletes a directory tree without following symlinks.
-    fn delete(&self, path: &Path) -> io::Result<()>;
+    fn delete(&self, path: &Path, expected: &Identity) -> io::Result<()>;
     /// Moves `path` to the trash; returns where it went when the platform
     /// reports it.
-    fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>>;
+    fn trash(&self, path: &Path, expected: &Identity) -> io::Result<Option<PathBuf>>;
     /// Moves a trashed item back to `original`.
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()>;
 }
 
-/// Permanently deletes a directory tree (or file) without following
-/// symlinks: std's `remove_dir_all` is safe here since CVE-2022-21658.
-pub fn delete_tree(path: &Path) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+/// Permanently deletes the directory tree at `path` if it is `expected`,
+/// working through directory file descriptors only.
+pub fn delete_tree(path: &Path, expected: &Identity) -> io::Result<()> {
+    Target::open(path, expected)?.delete()
 }
 
 /// The system trash of the user whose home is `home`.
@@ -40,12 +42,18 @@ impl SystemRemover {
 }
 
 impl Remover for SystemRemover {
-    fn delete(&self, path: &Path) -> io::Result<()> {
-        delete_tree(path)
+    fn delete(&self, path: &Path, expected: &Identity) -> io::Result<()> {
+        delete_tree(path, expected)
     }
 
-    fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        platform::trash(path)
+    /// The system trash APIs take a path, so the check happens right
+    /// before the call (and, where the trash location is known, after it).
+    fn trash(&self, path: &Path, expected: &Identity) -> io::Result<Option<PathBuf>> {
+        let target = Target::open(path, expected)?;
+        if !target.is_at(path) {
+            return Err(fsat::replaced());
+        }
+        platform::trash(path, &target)
     }
 
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()> {
@@ -93,20 +101,19 @@ impl PrivateTrash {
 }
 
 impl Remover for PrivateTrash {
-    fn delete(&self, path: &Path) -> io::Result<()> {
-        delete_tree(path)
+    fn delete(&self, path: &Path, expected: &Identity) -> io::Result<()> {
+        delete_tree(path, expected)
     }
 
-    fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+    fn trash(&self, path: &Path, expected: &Identity) -> io::Result<Option<PathBuf>> {
         crate::util::create_private_dir(&self.dir)?;
+        let target = Target::open(path, expected)?;
         let name = path
             .file_name()
             .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
-        let dest = self
-            .dir
-            .join(format!("{}-{name}", crate::util::unique_suffix()));
-        std::fs::rename(path, &dest)?;
-        Ok(Some(dest))
+        let dest_name = format!("{}-{name}", crate::util::unique_suffix());
+        target.move_into(&self.dir, dest_name.as_ref())?;
+        Ok(Some(self.dir.join(dest_name)))
     }
 
     fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()> {
@@ -120,15 +127,10 @@ impl Remover for PrivateTrash {
     }
 }
 
-/// Moves a trashed item back, refusing to overwrite anything.
+/// Moves a trashed item back; the rename itself refuses to overwrite, so
+/// nothing created at `original` meanwhile can be replaced.
 fn rename_back(trashed: &Path, original: &Path) -> io::Result<()> {
-    if std::fs::symlink_metadata(original).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "original path is occupied",
-        ));
-    }
-    std::fs::rename(trashed, original)
+    fsat::rename_noreplace(trashed, original)
 }
 
 #[cfg(target_os = "macos")]
@@ -139,7 +141,11 @@ mod platform {
     use objc2::rc::Retained;
     use objc2_foundation::{NSFileManager, NSString, NSURL};
 
-    pub fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
+    use crate::fsat::{self, Target};
+
+    /// Trashes `path`. If the item that landed in the trash is not
+    /// `target` (it was swapped after the check), it is put back.
+    pub fn trash(path: &Path, target: &Target) -> io::Result<Option<PathBuf>> {
         let path_str = path.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
         })?;
@@ -149,9 +155,16 @@ mod platform {
         manager
             .trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
             .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
-        Ok(resulting
+        let trashed = resulting
             .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string())))
+            .map(|p| PathBuf::from(p.to_string()));
+        if let Some(trashed) = &trashed
+            && !target.is_at(trashed)
+        {
+            fsat::rename_noreplace(trashed, path)?;
+            return Err(fsat::replaced());
+        }
+        Ok(trashed)
     }
 
     /// Restores only items sitting directly in `~/.Trash` or in a volume's
@@ -182,7 +195,9 @@ mod platform {
 
     use trash::os_limited;
 
-    pub fn trash(path: &Path) -> io::Result<Option<PathBuf>> {
+    /// The freedesktop trash is path-based and does not report where the
+    /// item went, so only the check right before the call applies.
+    pub fn trash(path: &Path, _target: &crate::fsat::Target) -> io::Result<Option<PathBuf>> {
         trash::delete(path).map_err(|e| io::Error::other(e.to_string()))?;
         // The freedesktop trash stores files under files/<name>; find the
         // entry we just created by original location, newest first.
@@ -196,6 +211,9 @@ mod platform {
 
     /// The freedesktop trash is looked up by entry id, so only real trash
     /// entries can be restored; `home` is not needed.
+    /// The trash crate reserves `original` (create_dir / create_new) and
+    /// then renames over its own placeholder; that refuses an occupied path
+    /// but is not the atomic no-replace rename used elsewhere.
     pub fn untrash(_home: &Path, trashed: &Path, original: &Path) -> io::Result<()> {
         if std::fs::symlink_metadata(original).is_ok() {
             return Err(io::Error::new(
@@ -222,10 +240,15 @@ pub mod testing {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
+    use crate::scan::Identity;
+
     #[derive(Debug)]
     pub struct FakeRemover {
         pub trash_dir: PathBuf,
         pub fail: Mutex<Option<io::ErrorKind>>,
+        /// Runs with the item's path right before it is removed: simulates
+        /// another process changing the disk after raccoon's checks.
+        pub before: Mutex<Option<fn(&Path)>>,
     }
 
     impl FakeRemover {
@@ -234,10 +257,15 @@ pub mod testing {
             Self {
                 trash_dir: trash_dir.to_path_buf(),
                 fail: Mutex::new(None),
+                before: Mutex::new(None),
             }
         }
 
-        fn check_fail(&self) -> io::Result<()> {
+        /// Runs the `before` hook, then the injected failure if any.
+        fn before_removal(&self, path: &Path) -> io::Result<()> {
+            if let Some(hook) = *self.before.lock().unwrap() {
+                hook(path);
+            }
             match *self.fail.lock().unwrap() {
                 Some(kind) => Err(io::Error::new(kind, "injected failure")),
                 None => Ok(()),
@@ -246,24 +274,21 @@ pub mod testing {
     }
 
     impl super::Remover for FakeRemover {
-        fn delete(&self, path: &Path) -> io::Result<()> {
-            self.check_fail()?;
-            super::delete_tree(path)
+        fn delete(&self, path: &Path, expected: &Identity) -> io::Result<()> {
+            self.before_removal(path)?;
+            super::delete_tree(path, expected)
         }
 
-        fn trash(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-            self.check_fail()?;
-            let n = std::fs::read_dir(&self.trash_dir)?.count();
-            let dest = self.trash_dir.join(format!("{n}"));
-            std::fs::rename(path, &dest)?;
-            Ok(Some(dest))
+        fn trash(&self, path: &Path, expected: &Identity) -> io::Result<Option<PathBuf>> {
+            self.before_removal(path)?;
+            let target = crate::fsat::Target::open(path, expected)?;
+            let n = std::fs::read_dir(&self.trash_dir)?.count().to_string();
+            target.move_into(&self.trash_dir, n.as_ref())?;
+            Ok(Some(self.trash_dir.join(n)))
         }
 
         fn untrash(&self, trashed: &Path, original: &Path) -> io::Result<()> {
-            if original.exists() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "occupied"));
-            }
-            std::fs::rename(trashed, original)
+            crate::fsat::rename_noreplace(trashed, original)
         }
     }
 }
@@ -281,7 +306,7 @@ mod tests {
         let victim = dir.path().join("victim");
         std::fs::create_dir(&victim).unwrap();
         symlink(outside.path(), victim.join("link")).unwrap();
-        delete_tree(&victim).unwrap();
+        delete_tree(&victim, &Identity::of(&victim).unwrap()).unwrap();
         assert!(!victim.exists());
         assert!(outside.path().join("keep").exists());
     }
@@ -295,7 +320,10 @@ mod tests {
         std::fs::create_dir(&victim).unwrap();
         std::fs::write(victim.join("f"), b"x").unwrap();
         let remover = SystemRemover::new(Path::new(&std::env::var("HOME").unwrap()));
-        let trashed = remover.trash(&victim).unwrap().expect("trash location");
+        let trashed = remover
+            .trash(&victim, &Identity::of(&victim).unwrap())
+            .unwrap()
+            .expect("trash location");
         assert!(!victim.exists());
         remover.untrash(&trashed, &victim).unwrap();
         assert!(victim.join("f").exists());
@@ -307,7 +335,10 @@ mod tests {
         let trash = PrivateTrash::new(&dir.path().join("trash"));
         let item = dir.path().join("item");
         std::fs::create_dir(&item).unwrap();
-        let trashed = trash.trash(&item).unwrap().unwrap();
+        let trashed = trash
+            .trash(&item, &Identity::of(&item).unwrap())
+            .unwrap()
+            .unwrap();
 
         let secret = dir.path().join("secret");
         std::fs::write(&secret, b"x").unwrap();

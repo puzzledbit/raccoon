@@ -39,8 +39,11 @@ pub struct Identity {
 
 impl Identity {
     pub fn of(path: &Path) -> std::io::Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        Ok(Self {
+        Ok(Self::from_metadata(&fs::symlink_metadata(path)?))
+    }
+
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
             dev: meta.dev(),
             ino: meta.ino(),
             mtime: meta.mtime(),
@@ -49,7 +52,13 @@ impl Identity {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|d| i64::try_from(d.as_nanos()).ok()),
-        })
+        }
+    }
+
+    /// Whether `now` is the same file system object (device, inode and
+    /// creation time), whatever happened to its contents.
+    pub fn same_object(&self, now: &Self) -> bool {
+        self.dev == now.dev && self.ino == now.ino && self.created_ns == now.created_ns
     }
 
     /// Whether `now` (measured again) is still the directory this identity

@@ -13,6 +13,7 @@ pub mod document;
 pub mod env;
 pub mod exec;
 pub mod explore;
+pub mod fsat;
 pub mod git;
 pub mod journal;
 pub mod pending;

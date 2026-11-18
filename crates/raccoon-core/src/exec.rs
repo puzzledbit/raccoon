@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Action, RemoveMode};
 use crate::env::Env;
+use crate::fsat;
 use crate::journal::{Entry, Journal, Outcome, OutcomeKind};
 use crate::pending::{PendingEntry, PendingStore};
 use crate::plan::{Plan, PlanItem};
@@ -230,6 +231,11 @@ impl Applier<'_> {
         // stale or edited plan cannot carry old ages, sizes or risk classes.
         let fresh = scan::inspect(rule, &item.path, &AtomicBool::new(false))
             .map_err(|e| changed(&e.to_string()))?;
+        // `inspect` measures the path again. The remover checks against
+        // `fresh.identity`, so it must be the directory checked above.
+        if !fresh.identity.same_object(&identity) {
+            return Err(changed("directory was replaced during the check"));
+        }
         let decision = self.policy.decide(&fresh, self.now);
         match (decision.action, actor) {
             (Action::Never, _) => Err(refused(decision.reason().to_owned())),
@@ -256,14 +262,27 @@ impl Applier<'_> {
 
     fn remove(&self, item: &Item, mode: RemoveMode) -> Outcome {
         let result = match mode {
-            RemoveMode::Delete => self.remover.delete(&item.path).map(|()| Outcome::Deleted),
+            RemoveMode::Delete => self
+                .remover
+                .delete(&item.path, &item.identity)
+                .map(|()| Outcome::Deleted),
             RemoveMode::Trash => self
                 .remover
-                .trash(&item.path)
+                .trash(&item.path, &item.identity)
                 .map(|trash_path| Outcome::Trashed { trash_path }),
         };
-        result.unwrap_or_else(|e| Outcome::Failed {
-            error: e.to_string(),
+        result.unwrap_or_else(|e| {
+            if fsat::is_replaced(&e) {
+                // Nothing was removed: the directory at the path is no
+                // longer the one that was checked a moment ago.
+                Outcome::ChangedSincePlan {
+                    detail: e.to_string(),
+                }
+            } else {
+                Outcome::Failed {
+                    error: e.to_string(),
+                }
+            }
         })
     }
 }
@@ -435,6 +454,46 @@ mod tests {
         let report = w.apply(&plan, &Actor::Human, now);
         assert_eq!(report.count(OutcomeKind::Refused), 1);
         assert!(w.env.home.join("code/app/node_modules").exists());
+    }
+
+    /// The swap happens after every check, right before the remover runs:
+    /// `code/` becomes a symlink to `other/`, which has its own
+    /// `app/node_modules`.
+    fn swap_parent(path: &std::path::Path) {
+        let code = path.parent().unwrap().parent().unwrap();
+        let home = code.parent().unwrap();
+        fs::rename(code, home.join("code-real")).unwrap();
+        fs::create_dir_all(home.join("other/app/node_modules")).unwrap();
+        fs::write(home.join("other/app/node_modules/keep"), b"x").unwrap();
+        symlink(home.join("other"), code).unwrap();
+    }
+
+    #[test]
+    fn swap_after_the_checks_is_changed_and_removes_nothing() {
+        for mode in [RemoveMode::Delete, RemoveMode::Trash] {
+            let w = World::new();
+            w.file("code/app/package.json");
+            w.file("code/app/node_modules/dep/index.js");
+            let now = later();
+            let mut plan = w.plan(&Selection::Auto, now);
+            assert_eq!(plan.items.len(), 1);
+            plan.items[0].mode = mode;
+            *w.remover.before.lock().unwrap() = Some(swap_parent);
+
+            let report = w.apply(&plan, &Actor::Human, now);
+            assert_eq!(report.count(OutcomeKind::ChangedSincePlan), 1, "{mode:?}");
+            let home = &w.env.home;
+            assert!(home.join("other/app/node_modules/keep").exists());
+            assert!(
+                home.join("code-real/app/node_modules/dep/index.js")
+                    .exists()
+            );
+            let journaled = w.journal.read().unwrap();
+            assert!(matches!(
+                journaled.entries[0].outcome,
+                Outcome::ChangedSincePlan { .. }
+            ));
+        }
     }
 
     #[test]
