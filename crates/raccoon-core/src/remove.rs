@@ -211,7 +211,8 @@ mod platform {
 
     /// The freedesktop trash is looked up by entry id, so only real trash
     /// entries can be restored; `home` is not needed.
-    /// The trash crate reserves `original` (create_dir / create_new) and
+    ///
+    /// The trash crate reserves `original` (`create_dir` / `create_new`) and
     /// then renames over its own placeholder; that refuses an occupied path
     /// but is not the atomic no-replace rename used elsewhere.
     pub fn untrash(_home: &Path, trashed: &Path, original: &Path) -> io::Result<()> {
