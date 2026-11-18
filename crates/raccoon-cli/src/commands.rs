@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::CommandFactory;
@@ -819,11 +819,7 @@ fn history_cmd(ctx: &Ctx, limit: usize) -> anyhow::Result<Exit> {
     let mut table =
         Table::new(&["OP", "WHEN", "ACTOR", "ITEMS", "FREED", "OUTCOMES"]).right_align(&[3, 4]);
     for op in ops.iter().rev() {
-        let when = u64::try_from(op.at)
-            .map(|s| {
-                humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(s)).to_string()
-            })
-            .unwrap_or_default();
+        let when = raccoon_core::time::format_utc(op.at);
         let outcomes: Vec<String> = op
             .counts
             .iter()

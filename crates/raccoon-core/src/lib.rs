@@ -28,6 +28,7 @@ pub mod scan;
 pub mod schema;
 pub mod session;
 pub mod size;
+pub mod time;
 pub mod util;
 
 pub use config::Config;

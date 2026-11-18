@@ -92,7 +92,7 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub profile: Profile,
     /// Items changed more recently than this are always asked.
-    #[serde(default = "default_recent_window", with = "humantime_serde_compat")]
+    #[serde(default = "default_recent_window", with = "duration_text")]
     pub recent_window: Duration,
     #[serde(default)]
     pub risk: RiskActions,
@@ -375,18 +375,18 @@ fn write_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
 }
 
 /// Serde adapter for durations written like `"24h"` or `"30m"`.
-mod humantime_serde_compat {
+mod duration_text {
     use std::time::Duration;
 
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(value: &Duration, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&humantime::format_duration(*value).to_string())
+        s.serialize_str(&crate::time::format_duration(*value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         let text = String::deserialize(d)?;
-        humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+        crate::time::parse_duration(&text).map_err(serde::de::Error::custom)
     }
 }
 

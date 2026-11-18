@@ -716,14 +716,7 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .ops
         .iter()
         .map(|op| {
-            let when = u64::try_from(op.at)
-                .map(|s| {
-                    humantime::format_rfc3339_seconds(
-                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(s),
-                    )
-                    .to_string()
-                })
-                .unwrap_or_default();
+            let when = raccoon_core::time::format_utc(op.at);
             TableRow::new(vec![
                 Cell::from(head(&sanitize_display(&op.op_id), 20)),
                 Cell::from(when),

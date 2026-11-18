@@ -4,6 +4,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is marked unmaintained and has no replacement release. raccoon
+    # does not use it; it comes in through rmcp, schemars and trash, which
+    # need it for their date types. Remove this once they move off it.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via rmcp/schemars/trash; no safe upgrade" },
+]
 
 [licenses]
 version = 2
