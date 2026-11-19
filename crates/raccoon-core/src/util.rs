@@ -81,8 +81,13 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn is_dataless(meta: &fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
+    is_dataless_flag(meta.st_flags())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_dataless_flag(flags: u32) -> bool {
     const SF_DATALESS: u32 = 0x4000_0000;
-    meta.st_flags() & SF_DATALESS != 0
+    flags & SF_DATALESS != 0
 }
 
 #[cfg(not(target_os = "macos"))]

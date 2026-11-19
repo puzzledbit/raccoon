@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -146,8 +145,8 @@ impl Applier<'_> {
             let item = &planned.item;
             let outcome = match self.authorize(planned, actor) {
                 Err(outcome) => outcome,
-                Ok((_, mode)) if dry_run => Outcome::DryRun { mode },
-                Ok((fresh, mode)) => self.remove(&fresh, mode),
+                Ok((_, mode, _target)) if dry_run => Outcome::DryRun { mode },
+                Ok((fresh, mode, _target)) => self.remove(&fresh, mode),
             };
             if let Outcome::NeedsApproval { reason } = &outcome {
                 queued.push(PendingEntry {
@@ -211,11 +210,24 @@ impl Applier<'_> {
 
     /// Re-validates a plan item and checks that `actor` may remove it.
     /// Returns the freshly measured item and how to remove it.
-    fn authorize(&self, planned: &PlanItem, actor: &Actor) -> Result<(Item, RemoveMode), Outcome> {
+    fn authorize(
+        &self,
+        planned: &PlanItem,
+        actor: &Actor,
+    ) -> Result<(Item, RemoveMode, fsat::Target), Outcome> {
         let item = &planned.item;
         let refused = |reason: String| Outcome::Refused { reason };
         let changed = |detail: &str| Outcome::ChangedSincePlan {
             detail: detail.to_owned(),
+        };
+        let measure_error = |e: std::io::Error| {
+            if fsat::is_replaced(&e) {
+                changed(&e.to_string())
+            } else {
+                Outcome::Failed {
+                    error: format!("cannot measure directory: {e}"),
+                }
+            }
         };
 
         let rule = self
@@ -230,19 +242,24 @@ impl Applier<'_> {
         if !rule.matches_path(self.env, &item.path) {
             return Err(refused(format!("path is not a {} item", rule.id)));
         }
-        let identity = Identity::of(&item.path).map_err(|e| changed(&e.to_string()))?;
+        let (target, meta) =
+            fsat::Target::open_with_metadata(&item.path, &item.identity).map_err(measure_error)?;
+        let identity = Identity::from_metadata(&meta);
         if !item.identity.same_as(&identity, MTIME_TOLERANCE) {
             return Err(changed("directory was replaced or modified after the scan"));
         }
 
         // Everything the decision depends on is measured again here, so a
         // stale or edited plan cannot carry old ages, sizes or risk classes.
-        let fresh = scan::inspect(rule, &item.path, &AtomicBool::new(false))
-            .map_err(|e| changed(&e.to_string()))?;
-        // `inspect` measures the path again. The remover checks against
-        // `fresh.identity`, so it must be the directory checked above.
-        if !fresh.identity.same_object(&identity) {
+        let fresh = scan::inspect_open(rule, &item.path, &target, &meta).map_err(measure_error)?;
+        if !target.still_named().map_err(|e| changed(&e.to_string()))? || !target.is_at(&item.path)
+        {
             return Err(changed("directory was replaced during the check"));
+        }
+        if let Some(crate::git::GitStatus::Unknown { reason }) = fresh.git.as_ref() {
+            return Err(Outcome::Failed {
+                error: format!("cannot verify Git index: {reason}"),
+            });
         }
         let decision = self.policy.decide(&fresh, self.now);
         match (decision.action, actor) {
@@ -252,7 +269,7 @@ impl Applier<'_> {
             }),
             (Action::Ask | Action::Auto, _) => {
                 let mode = self.mode(planned.mode, &fresh);
-                Ok((fresh, mode))
+                Ok((fresh, mode, target))
             }
         }
     }
@@ -315,7 +332,7 @@ fn op_id(plan_hash: &str, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
     use crate::config::{Config, Decisions, PathOverride};
@@ -462,6 +479,27 @@ mod tests {
         let report = w.apply(&plan, &Actor::Human, now);
         assert_eq!(report.count(OutcomeKind::Refused), 1);
         assert!(w.env.home.join("code/app/node_modules").exists());
+    }
+
+    #[test]
+    fn incomplete_measurement_blocks_even_a_human_apply() {
+        let w = World::new();
+        fixture_projects(&w);
+        let now = later();
+        let plan = w.plan(&Selection::Auto, now);
+        assert_eq!(plan.items.len(), 1);
+        let dir = w.env.home.join("code/app/node_modules/dep");
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still inspect the directory.
+        if fs::read_dir(&dir).is_ok() {
+            fs::set_permissions(&dir, permissions).unwrap();
+            return;
+        }
+        let report = w.apply(&plan, &Actor::Human, now);
+        fs::set_permissions(&dir, permissions).unwrap();
+        assert_eq!(report.count(OutcomeKind::Failed), 1, "{report:#?}");
+        assert!(dir.join("index.js").exists());
     }
 
     /// The swap happens after every check, right before the remover runs:

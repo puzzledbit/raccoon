@@ -294,6 +294,22 @@ pub fn inspect(rule: &Rule, path: &Path, cancel: &AtomicBool) -> std::io::Result
     Ok(item)
 }
 
+/// Apply-only inspection of the already checked target.
+pub(crate) fn inspect_open(
+    rule: &Rule,
+    path: &Path,
+    target: &crate::fsat::Target,
+    meta: &fs::Metadata,
+) -> std::io::Result<Item> {
+    let identity = Identity::from_metadata(meta);
+    let usage = size::measure_open(target.directory(), meta, rule.managed_git)?;
+    let mut item = measured_item(rule, path, identity, usage);
+    if item.artifact {
+        item.git = Some(git::tracked_status_open(target.parent(), path));
+    }
+    Ok(item)
+}
+
 /// Like [`inspect`] but without asking git; `git` is left `None`.
 fn measure_item(
     rule: &Rule,
@@ -303,8 +319,12 @@ fn measure_item(
 ) -> std::io::Result<Item> {
     let identity = Identity::of(path)?;
     let usage = size::measure_with(path, rule.managed_git, progress, cancel);
+    Ok(measured_item(rule, path, identity, usage))
+}
+
+fn measured_item(rule: &Rule, path: &Path, identity: Identity, usage: size::Usage) -> Item {
     let artifact = rule.is_project_artifact();
-    Ok(Item {
+    Item {
         id: item_id(path, &rule.id),
         path: path.to_path_buf(),
         rule_id: rule.id.clone(),
@@ -320,7 +340,7 @@ fn measure_item(
         foreign_mounts: usage.foreign_mounts,
         unreadable: usage.unreadable,
         group: None,
-    })
+    }
 }
 
 struct ArtifactRule<'a> {

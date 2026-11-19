@@ -2,14 +2,18 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rayon::prelude::*;
+use rustix::fs::{AtFlags, Dir, FileType, Stat, fstat, statat};
 
-use crate::util;
+use crate::{fsat, util};
 
 /// Shared counters that frontends poll to show scan progress.
 #[derive(Debug, Default)]
@@ -75,9 +79,72 @@ pub fn measure_with(
         progress,
         cancel,
     };
-    let own = ctx.account(&meta);
+    let own = ctx.account((&meta).into());
     ctx.report(&own, u64::from(meta.is_dir()));
     ctx.descend(root, &meta, own)
+}
+
+/// Apply-time measurement starts with a checked directory and never resolves
+/// a descendant via the original path. An incomplete walk is an error.
+pub(crate) fn measure_open(
+    root: BorrowedFd<'_>,
+    meta: &fs::Metadata,
+    managed_git: &[&str],
+) -> io::Result<Usage> {
+    let seen = Mutex::new(HashSet::new());
+    let ctx = Ctx {
+        root: Path::new(""),
+        managed_git,
+        dev: meta.dev(),
+        seen: &seen,
+        progress: &Progress::default(),
+        cancel: &AtomicBool::new(false),
+    };
+    if util::is_dataless(meta) {
+        return Err(io::Error::other("directory contents are cloud-only"));
+    }
+    let mut usage = ctx.account(meta.into());
+    let entries = Dir::new(fsat::open_child(root, ".")?)?;
+    ctx.walk_open(entries, Path::new(""), 0, &mut usage)?;
+    Ok(usage)
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    bytes: u64,
+    hard_linked: bool,
+    directory: bool,
+}
+
+impl From<&fs::Metadata> for Entry {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            bytes: meta.blocks() * 512,
+            hard_linked: meta.nlink() > 1,
+            directory: meta.is_dir(),
+        }
+    }
+}
+
+impl From<&Stat> for Entry {
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    fn from(meta: &Stat) -> Self {
+        let (dev, ino) = fsat::key(meta);
+        Self {
+            dev,
+            ino,
+            mtime: meta.st_mtime as i64,
+            bytes: (meta.st_blocks as u64) * 512,
+            hard_linked: meta.st_nlink > 1,
+            directory: FileType::from_raw_mode(meta.st_mode) == FileType::Directory,
+        }
+    }
 }
 
 struct Ctx<'a> {
@@ -104,10 +171,10 @@ impl Ctx<'_> {
                 .any(|m| parts[parts.len() - 3].as_os_str() == *m)
     }
 
-    fn account(&self, meta: &fs::Metadata) -> Usage {
-        let mtime = meta.mtime();
-        if meta.nlink() > 1 && !meta.is_dir() {
-            let key = (meta.dev(), meta.ino());
+    fn account(&self, meta: Entry) -> Usage {
+        let mtime = meta.mtime;
+        if meta.hard_linked && !meta.directory {
+            let key = (meta.dev, meta.ino);
             let first = self
                 .seen
                 .lock()
@@ -121,11 +188,60 @@ impl Ctx<'_> {
             }
         }
         Usage {
-            bytes: meta.blocks() * 512,
-            files: u64::from(!meta.is_dir()),
+            bytes: meta.bytes,
+            files: u64::from(!meta.directory),
             newest_mtime: mtime,
             ..Usage::default()
         }
+    }
+
+    fn walk_open(
+        &self,
+        mut entries: Dir,
+        relative: &Path,
+        depth: usize,
+        usage: &mut Usage,
+    ) -> io::Result<()> {
+        if depth >= fsat::MAX_DEPTH {
+            return Err(io::Error::other(
+                "directory exceeds the measurement depth limit",
+            ));
+        }
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let dir = entries.fd()?;
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if fsat::key(&stat).0 != self.dev {
+                usage.foreign_mounts += 1;
+                continue;
+            }
+            let meta = Entry::from(&stat);
+            let directory = meta.directory;
+            if name == c".git" && !(directory && self.is_managed_clone(&relative.join(".git"))) {
+                usage.contains_git = true;
+            }
+            *usage = usage.merge(self.account(meta));
+            if directory {
+                if stat_is_dataless(&stat) {
+                    return Err(io::Error::other("directory contents are cloud-only"));
+                }
+                let child = fsat::open_child(dir, name)?;
+                let opened = fstat(&child)?;
+                if fsat::key(&opened) != fsat::key(&stat) {
+                    return Err(fsat::replaced());
+                }
+                if stat_is_dataless(&opened) {
+                    return Err(io::Error::other("directory contents are cloud-only"));
+                }
+                let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                self.walk_open(Dir::new(child)?, &path, depth + 1, usage)?;
+            }
+        }
+        Ok(())
     }
 
     /// Publishes progress once per directory: shared counters updated per
@@ -186,7 +302,7 @@ impl Ctx<'_> {
                 here.foreign_mounts += 1;
                 continue;
             }
-            let mut own = self.account(&meta);
+            let mut own = self.account((&meta).into());
             // Only a `.git` directory can be the tool's clone; a `.git` file
             // there is a worktree or submodule of the user's.
             own.contains_git = entry.file_name() == ".git"
@@ -211,6 +327,16 @@ impl Ctx<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn stat_is_dataless(stat: &Stat) -> bool {
+    util::is_dataless_flag(stat.st_flags)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stat_is_dataless(_stat: &Stat) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +344,86 @@ mod tests {
 
     fn measure_dir(path: &Path) -> Usage {
         measure(path, &Progress::default(), &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn opened_measurement_matches_scan_and_survives_a_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        fs::create_dir_all(root.join("checkouts/dependency/.git")).unwrap();
+        let file = root.join("data");
+        fs::write(&file, [42; 8192]).unwrap();
+        fs::hard_link(&file, root.join("link")).unwrap();
+        symlink(temp.path(), root.join("symlink")).unwrap();
+        let identity = crate::scan::Identity::of(&root).unwrap();
+        let (target, meta) = fsat::Target::open_with_metadata(&root, &identity).unwrap();
+        let measure_path = |managed: &[&str]| {
+            measure_with(
+                &root,
+                managed,
+                &Progress::default(),
+                &AtomicBool::new(false),
+            )
+        };
+        let managed = ["checkouts"];
+        assert_eq!(
+            measure_open(target.directory(), &meta, &managed).unwrap(),
+            measure_path(&managed),
+        );
+        assert!(!measure_path(&managed).contains_git);
+        assert!(
+            measure_open(target.directory(), &meta, &[])
+                .unwrap()
+                .contains_git
+        );
+        fs::create_dir(root.join("checkouts/worktree")).unwrap();
+        fs::write(root.join("checkouts/worktree/.git"), b"gitdir: elsewhere").unwrap();
+        let expected = measure_path(&managed);
+        assert!(expected.contains_git);
+
+        fs::rename(&root, temp.path().join("renamed")).unwrap();
+        assert!(!target.is_at(&root));
+        assert_eq!(
+            measure_open(target.directory(), &meta, &managed).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in measurement timing fixture"]
+    fn compare_open_measurement_for_representative_trees() {
+        for (name, depth, files, fanout) in [
+            ("shallow", 1, 128, 1),
+            ("wide", 1, 250, 40),
+            ("deep", 48, 10, 1),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("cache");
+            for branch in 0..fanout {
+                let mut directory = root.join(branch.to_string());
+                for _ in 0..depth {
+                    fs::create_dir_all(&directory).unwrap();
+                    for file in 0..files {
+                        fs::write(directory.join(file.to_string()), b"data").unwrap();
+                    }
+                    directory.push("child");
+                }
+            }
+            let id = crate::scan::Identity::of(&root).unwrap();
+            let (target, meta) = fsat::Target::open_with_metadata(&root, &id).unwrap();
+            let started = std::time::Instant::now();
+            let path_usage = measure_dir(&root);
+            let path_time = started.elapsed();
+            let started = std::time::Instant::now();
+            let fd_usage = measure_open(target.directory(), &meta, &[]).unwrap();
+            eprintln!(
+                "{name}: {} files, path {path_time:?}, descriptor {:?}, at most {} descriptors",
+                fd_usage.files,
+                started.elapsed(),
+                depth + 3,
+            );
+            assert_eq!(path_usage, fd_usage);
+        }
     }
 
     #[test]

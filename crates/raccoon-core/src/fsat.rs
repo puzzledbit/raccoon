@@ -9,7 +9,7 @@
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -53,7 +53,7 @@ const MAX_PASSES: usize = 64;
 /// Nesting depth at which deletion stops. Removal recurses once per level
 /// (one fd and one stack frame each); this keeps it well inside the 2 MiB
 /// stack of the threads the MCP and web servers run it on.
-const MAX_DEPTH: usize = 512;
+pub(crate) const MAX_DEPTH: usize = 512;
 
 /// A directory opened without following symlinks and checked against the
 /// identity raccoon measured, together with the parent it was opened from.
@@ -72,28 +72,52 @@ impl Target {
     /// Parents are resolved normally; only the opened directory's identity
     /// matters, so a swapped parent leads to [`Replaced`], not elsewhere.
     pub fn open(path: &Path, expected: &Identity) -> io::Result<Self> {
+        Self::open_with_metadata(path, expected).map(|(target, _)| target)
+    }
+
+    pub(crate) fn open_with_metadata(
+        path: &Path,
+        expected: &Identity,
+    ) -> io::Result<(Self, std::fs::Metadata)> {
         let (parent_path, name) = split(path)?;
         let parent = open_dir(parent_path).map_err(gone_is_replaced)?;
-        let dir =
-            rustix::fs::openat(&parent, name, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
-                // A symlink (ELOOP; EMLINK on some BSDs), a non-directory, or
-                // nothing at all where the checked directory was.
-                Errno::LOOP | Errno::MLINK | Errno::NOTDIR | Errno::NOENT => replaced(),
-                e => e.into(),
-            })?;
+        #[cfg(target_os = "macos")]
+        {
+            let stat = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(gone_is_replaced)?;
+            if crate::util::is_dataless_flag(stat.st_flags) {
+                return Err(io::Error::other("directory contents are cloud-only"));
+            }
+        }
+        let dir = open_child(&parent, name).map_err(|e| match e {
+            // A symlink (ELOOP; EMLINK on some BSDs), a non-directory, or
+            // nothing at all where the checked directory was.
+            Errno::LOOP | Errno::MLINK | Errno::NOTDIR | Errno::NOENT => replaced(),
+            e => e.into(),
+        })?;
         // std's metadata on a dup of the fd, so the creation time comes
         // from the same call (statx on Linux) as `Identity::of`.
-        let found = Identity::from_metadata(&File::from(dir.try_clone()?).metadata()?);
+        let metadata = File::from(dir.try_clone()?).metadata()?;
+        let found = Identity::from_metadata(&metadata);
         if !expected.same_object(&found) {
             return Err(replaced());
         }
-        Ok(Self {
+        let target = Self {
             parent,
             name: name.to_owned(),
             dir,
             dev: found.dev,
             ino: found.ino,
-        })
+        };
+        Ok((target, metadata))
+    }
+
+    pub(crate) fn directory(&self) -> BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
+
+    pub(crate) fn parent(&self) -> BorrowedFd<'_> {
+        self.parent.as_fd()
     }
 
     /// Deletes the directory tree. Everything inside is removed through the
@@ -151,7 +175,7 @@ impl Target {
     }
 
     /// Whether `path`'s entry in the parent is still this directory.
-    fn still_named(&self) -> io::Result<bool> {
+    pub(crate) fn still_named(&self) -> io::Result<bool> {
         match rustix::fs::statat(
             &self.parent,
             self.name.as_os_str(),
@@ -194,8 +218,15 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 /// `MetadataExt::{dev, ino}` convert them (`dev_t` is `i32` on macOS), so
 /// they compare equal with [`Identity`] values.
 #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
-fn key(st: &Stat) -> (u64, u64) {
+pub(crate) fn key(st: &Stat) -> (u64, u64) {
     (st.st_dev as u64, st.st_ino as u64)
+}
+
+pub(crate) fn open_child(
+    dir: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty())
 }
 
 fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -270,7 +301,7 @@ fn remove_entry(dir: &OwnedFd, name: &CStr, dev: u64, depth: usize) -> io::Resul
         // O_NOFOLLOW: a directory swapped for a symlink after the stat is
         // an error here, never followed. The opened directory itself is
         // checked, so one renamed or mounted over in between is caught too.
-        let sub = rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty())?;
+        let sub = open_child(dir, name)?;
         let opened = key(&rustix::fs::fstat(&sub)?);
         if opened.0 != dev {
             return Err(io::Error::other(
