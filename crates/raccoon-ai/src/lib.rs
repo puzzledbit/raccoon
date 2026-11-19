@@ -182,6 +182,13 @@ pub enum AiError {
     },
     #[error("asking {backend} was cancelled")]
     Cancelled { backend: &'static str },
+    /// The backend did something while answering that raccoon does not
+    /// allow (for example ran a command); its answer was discarded.
+    #[error("{backend} {message}; raccoon discarded the answer. Use claude or apple-fm")]
+    Refused {
+        backend: &'static str,
+        message: String,
+    },
 }
 
 impl AiError {
@@ -189,6 +196,7 @@ impl AiError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Unavailable { .. } | Self::NoBackend(_) => "ai_unavailable",
+            Self::Refused { .. } => "ai_refused",
             _ => "ai_failed",
         }
     }
@@ -225,6 +233,12 @@ pub trait Advisor: Send + Sync {
     /// How many items fit in one request.
     fn max_items(&self) -> usize;
     fn availability(&self) -> Availability;
+    /// A check cheap enough for a UI thread. A backend whose full check is
+    /// slow (codex runs a subprocess) only looks for the program here and
+    /// repeats the full check inside [`Advisor::ask`].
+    fn quick_availability(&self) -> Availability {
+        self.availability()
+    }
     /// Sends `instructions` and `items` (JSON) and returns the raw JSON
     /// answer, shaped like [`response_schema`]. Setting `cancel` stops the
     /// request where the backend allows it.

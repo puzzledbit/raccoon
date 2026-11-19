@@ -1151,7 +1151,7 @@ impl App {
                 return Effect::None;
             }
         };
-        if let raccoon_ai::Availability::Unavailable(reason) = advisor.availability() {
+        if let raccoon_ai::Availability::Unavailable(reason) = advisor.quick_availability() {
             self.notice(&format!("{} is not available", advisor.name()), &reason);
             return Effect::None;
         }

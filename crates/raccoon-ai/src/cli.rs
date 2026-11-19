@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -27,8 +28,8 @@ const MAX_ITEMS: usize = 150;
 /// Codex features that could let the model act instead of answer: run
 /// commands, use the user's apps, plugins, MCP tools or hooks, search or
 /// browse the web, or spawn agents. All are switched off for raccoon's
-/// request. Checked against `codex features list` of codex-cli 0.164.0;
-/// newer versions may add tools that need adding here.
+/// request. Checked against `codex features list` of codex-cli 0.164.0
+/// and 0.166.0; newer versions may add tools that need adding here.
 const CODEX_DISABLED_FEATURES: &[&str] = &[
     "shell_tool",
     "unified_exec",
@@ -112,6 +113,19 @@ struct Run<'a> {
 }
 
 fn run(spec: &Run<'_>) -> Result<process::Output, AiError> {
+    let out = run_any_status(spec)?;
+    if !out.status.success() {
+        let text: String = failure_text(&out).chars().take(300).collect();
+        return Err(AiError::Backend {
+            backend: spec.backend,
+            message: format!("{} ({})", sanitize_display(&text), spec.hint),
+        });
+    }
+    Ok(out)
+}
+
+/// Runs the backend and returns its output whatever its exit status.
+fn run_any_status(spec: &Run<'_>) -> Result<process::Output, AiError> {
     let mut cmd = Command::new(spec.program);
     cmd.args(&spec.args).current_dir(spec.cwd);
     let limits = Limits {
@@ -127,13 +141,6 @@ fn run(spec: &Run<'_>) -> Result<process::Output, AiError> {
             message: other.to_string(),
         },
     })?;
-    if !out.status.success() {
-        let text: String = failure_text(&out).chars().take(300).collect();
-        return Err(AiError::Backend {
-            backend,
-            message: format!("{} ({})", sanitize_display(&text), spec.hint),
-        });
-    }
     Ok(out)
 }
 
@@ -253,6 +260,11 @@ pub struct CodexCli {
     program: PathBuf,
     model: Option<String>,
     timeout: Duration,
+    /// The lockdown check, run at most once per advisor: a request checks
+    /// availability and then asks, and each check starts codex. Callers make
+    /// a new advisor per request, so a result never outlives one (a clone
+    /// carries it along).
+    lockdown: OnceLock<Availability>,
 }
 
 impl CodexCli {
@@ -265,6 +277,7 @@ impl CodexCli {
             program: program.to_path_buf(),
             model,
             timeout: TIMEOUT,
+            lockdown: OnceLock::new(),
         }
     }
 
@@ -275,6 +288,86 @@ impl CodexCli {
     }
 }
 
+/// Item types that are only the model writing or thinking.
+const CODEX_ANSWER_ITEMS: &[&str] = &["agent_message", "reasoning"];
+
+/// What codex's event log (`--json`) says about a run that used no tool.
+#[derive(Debug, PartialEq, Eq)]
+enum CodexRun {
+    /// The turn completed after the model wrote a message.
+    Answered,
+    /// The turn failed; codex's own error message.
+    Failed(String),
+}
+
+/// Untrusted text from the event log, made safe and short for a message.
+fn event_text(text: &str) -> String {
+    sanitize_display(&text.chars().take(120).collect::<String>())
+}
+
+/// Reads codex's event log. Fails closed (`Err`, the reason): a command,
+/// tool or MCP call, web search, file change, unknown event or unreadable
+/// line rejects the run, and so does a log that does not show a finished
+/// answer (no events at all, no message, or a turn that never completed).
+/// The log is codex's own report, so this only catches what codex reports.
+fn codex_run(events: &[u8]) -> Result<CodexRun, String> {
+    let mut answered = false;
+    let mut completed = false;
+    let mut failure: Option<String> = None;
+    for line in String::from_utf8_lossy(events).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Err("printed an event raccoon cannot read".to_owned());
+        };
+        let kind = event["type"].as_str().unwrap_or("");
+        // Anything after the turn completed is unexpected.
+        completed = false;
+        match kind {
+            "thread.started" | "turn.started" => {}
+            "turn.completed" => completed = true,
+            "turn.failed" | "error" => {
+                let message = event["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["message"].as_str())
+                    .unwrap_or("no reason given");
+                failure = Some(event_text(message));
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let Some(item_kind) = event["item"]["type"].as_str() else {
+                    return Err(format!("reported `{kind}` without an item type"));
+                };
+                // codex reports its own problems as `error` items.
+                if item_kind == "error" {
+                    let message = event["item"]["message"]
+                        .as_str()
+                        .unwrap_or("no reason given");
+                    failure = Some(event_text(message));
+                    continue;
+                }
+                if !CODEX_ANSWER_ITEMS.contains(&item_kind) {
+                    return Err(format!("used a tool (`{}`)", event_text(item_kind)));
+                }
+                answered |= item_kind == "agent_message" && kind == "item.completed";
+            }
+            other => return Err(format!("reported `{}`", event_text(other))),
+        }
+    }
+    if let Some(message) = failure {
+        return Ok(CodexRun::Failed(message));
+    }
+    if answered && completed {
+        Ok(CodexRun::Answered)
+    } else {
+        Err("did not report a finished answer".to_owned())
+    }
+}
+
+/// What to try when codex fails.
+const HINT: &str =
+    "run `codex` once in a terminal to check that you are logged in and the model is available";
+
 /// Codex features that execute commands. raccoon refuses to use codex while
 /// any of them is still on after its `--disable` flags.
 const CODEX_EXEC_FEATURES: &[&str] = &["shell_tool", "unified_exec", "unified_exec_tty"];
@@ -282,9 +375,14 @@ const CODEX_EXEC_FEATURES: &[&str] = &["shell_tool", "unified_exec", "unified_ex
 impl CodexCli {
     /// Asks codex which features are actually on with raccoon's flags, and
     /// fails closed unless every command-running feature is off. codex-cli
-    /// 0.164.0 keeps `unified_exec` on regardless (verified with a real
-    /// run), so codex is unavailable there.
+    /// 0.164.0 and 0.166.0 (the versions measured) keep `unified_exec` on
+    /// regardless (a real run on 0.164.0 executed commands), so codex is
+    /// unavailable there.
     fn exec_lockdown(&self) -> Availability {
+        self.lockdown.get_or_init(|| self.check_lockdown()).clone()
+    }
+
+    fn check_lockdown(&self) -> Availability {
         // An empty CODEX_HOME mirrors `--ignore-user-config` of the real
         // call: the user's config must not make this check look safer than
         // the request will be.
@@ -376,6 +474,10 @@ impl Advisor for CodexCli {
         }
     }
 
+    fn quick_availability(&self) -> Availability {
+        availability(&self.program)
+    }
+
     fn ask(&self, instructions: &str, items: &str, cancel: &AtomicBool) -> Result<String, AiError> {
         // Checked here too, so a caller that skips `availability` cannot
         // reach a codex that can still run commands.
@@ -394,6 +496,7 @@ impl Advisor for CodexCli {
         })?;
         let mut args: Vec<OsString> = [
             "exec",
+            "--json",
             "--sandbox",
             "read-only",
             "--skip-git-repo-check",
@@ -413,7 +516,7 @@ impl Advisor for CodexCli {
             args.extend([OsString::from("-m"), OsString::from(model)]);
         }
         args.push(OsString::from("-"));
-        run(&Run {
+        let out = run_any_status(&Run {
             backend: self.name(),
             program: &self.program,
             args,
@@ -421,8 +524,36 @@ impl Advisor for CodexCli {
             cwd: dir.path(),
             timeout: self.timeout,
             cancel,
-            hint: "run `codex` once in a terminal to check that you are logged in and the model is available",
+            hint: HINT,
         })?;
+        // After the fact: what a command read has already reached the
+        // provider. This only keeps raccoon from trusting such an answer;
+        // the lockdown above is what is meant to prevent the command. It
+        // runs before the exit status is looked at, so a failed run that
+        // used a tool is reported as refused, and no raw event (which could
+        // hold a command's output) becomes the error text.
+        let failed = |message: String| AiError::Backend {
+            backend: self.name(),
+            message: format!("{message} ({HINT})"),
+        };
+        match codex_run(&out.stdout) {
+            Ok(CodexRun::Answered) if out.status.success() => {}
+            Ok(CodexRun::Failed(reason)) => return Err(failed(reason)),
+            Ok(CodexRun::Answered) => {
+                return Err(failed(format!("codex exited with {}", out.status)));
+            }
+            // A failed run with no log at all is a plain failure: nothing
+            // suggests a tool ran.
+            Err(_) if !out.status.success() && out.stdout.trim_ascii().is_empty() => {
+                return Err(failed(format!("codex exited with {}", out.status)));
+            }
+            Err(message) => {
+                return Err(AiError::Refused {
+                    backend: self.name(),
+                    message: format!("{message} while answering"),
+                });
+            }
+        }
         std::fs::read_to_string(&answer).map_err(|_| AiError::BadAnswer {
             backend: self.name(),
             message: "codex finished without writing an answer".to_owned(),

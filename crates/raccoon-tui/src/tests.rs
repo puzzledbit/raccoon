@@ -1003,3 +1003,54 @@ fn removing_a_group_removes_only_its_members() {
     let op = &f.app.history.ops[0];
     assert_eq!(op.entries.len(), 3, "one journal entry per member");
 }
+
+/// A remote advisor whose quick check passes and whose full check (slow
+/// for codex, which starts a process) says no.
+struct SlowCheck;
+
+impl Advisor for SlowCheck {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn provider(&self) -> &'static str {
+        "Slow Corp"
+    }
+    fn remote(&self) -> bool {
+        true
+    }
+    fn max_items(&self) -> usize {
+        100
+    }
+    fn availability(&self) -> Availability {
+        Availability::Unavailable("command execution stays on".to_owned())
+    }
+    fn quick_availability(&self) -> Availability {
+        Availability::Available
+    }
+    fn ask(&self, _: &str, _: &str, _: &AtomicBool) -> Result<String, AiError> {
+        unreachable!("suggest checks availability first")
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn slow_advisor(_: &AiConfig) -> Result<Box<dyn Advisor>, AiError> {
+    Ok(Box::new(SlowCheck))
+}
+
+#[test]
+fn the_slow_ai_check_runs_on_the_worker_not_on_key_press() {
+    let mut f = fixture();
+    f.app.advisor_factory = slow_advisor;
+    // `s` only runs the quick check: had it run the full one, this would
+    // be the "not available" notice instead of the consent dialog.
+    key(&mut f.app, KeyCode::Char('s'));
+    assert!(matches!(f.app.modal, Some(Modal::Confirm(_))));
+    assert_eq!(key(&mut f.app, KeyCode::Char('y')), Effect::AskAi);
+    // The worker's refusal comes back as a notice.
+    ask_ai(&mut f.app);
+    let Some(Modal::Notice { title, lines }) = &f.app.modal else {
+        panic!("expected a notice, got {:?}", f.app.modal);
+    };
+    assert!(title.contains("slow"), "{title}");
+    assert!(format!("{lines:?}").contains("command execution stays on"));
+}

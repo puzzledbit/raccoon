@@ -59,14 +59,14 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 | `policy_remember` | `policy remember` | `path`, `answer` |
 | `explain` | `policy explain` | `path`, `matched`, `item?`, `decision?: {action, trace: [{source, action, detail}]}` |
 | `rules` | `rules` | `rules: [{id, category, risk, description, platforms, matcher}]` |
-| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| plan_expired \| plan_used \| no_scan \| cancelled \| error`, `error` (message). `plan_expired`, `plan_used`, `no_scan` and `cancelled` come from MCP only. |
+| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| ai_refused \| plan_expired \| plan_used \| no_scan \| cancelled \| error`, `error` (message). `plan_expired`, `plan_used`, `no_scan` and `cancelled` come from MCP only. |
 
 ## Exit codes
 
 | code | meaning |
 |---|---|
 | 0 | ok |
-| 1 | error |
+| 1 | error (including `ai_refused`: the AI backend misbehaved, not a policy refusal) |
 | 2 | usage |
 | 3 | partial: some items need approval, changed, or failed |
 | 4 | refused: by policy, or the operation needs a human (`code: not_human`) |

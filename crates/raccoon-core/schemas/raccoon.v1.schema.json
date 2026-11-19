@@ -1532,6 +1532,7 @@
             "not_found",
             "ai_unavailable",
             "ai_failed",
+            "ai_refused",
             "plan_expired",
             "plan_used",
             "no_scan",

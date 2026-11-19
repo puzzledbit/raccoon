@@ -420,13 +420,12 @@ fn slow_backends_time_out_and_can_be_cancelled() {
 fn codex_runs_locked_down_and_reads_the_answer_file() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("args");
-    // Find the -o argument and write the answer there, like codex does.
+    let events = dir.path().join("events.jsonl");
+    fs::write(&events, CLEAN_EVENTS).unwrap();
     let body = format!(
-        "{CODEX_LOCKED}printf '%s\\n' \"$@\" > {log}; cat > /dev/null\n\
-         out=''; prev=''\n\
-         for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
-         printf '%s' '{ANSWER}' > \"$out\"",
-        log = log.display()
+        "{CODEX_LOCKED}printf '%s\\n' \"$@\" > {log}; cat > /dev/null\n{WRITE_ANSWER}cat {events}",
+        log = log.display(),
+        events = events.display()
     );
     let program = script(dir.path(), "codex", &body);
     let raw = CodexCli::with_program(&program, None)
@@ -440,6 +439,7 @@ fn codex_runs_locked_down_and_reads_the_answer_file() {
         "{args}"
     );
     for flag in [
+        "--json",
         "--ephemeral",
         "--output-schema",
         "--ignore-user-config",
@@ -462,16 +462,23 @@ fn codex_runs_locked_down_and_reads_the_answer_file() {
     }
     assert_eq!(*lines.last().unwrap(), "-", "prompt read from stdin");
 
-    let silent = script(
+    // A clean log but no answer file.
+    let no_file = script(
         dir.path(),
-        "codex-silent",
-        &format!("{CODEX_LOCKED}cat > /dev/null"),
+        "codex-no-file",
+        &format!("{CODEX_LOCKED}cat > /dev/null; cat {}", events.display()),
     );
     assert!(matches!(
-        CodexCli::with_program(&silent, None).ask("i", "[]", &no_cancel()),
+        CodexCli::with_program(&no_file, None).ask("i", "[]", &no_cancel()),
         Err(AiError::BadAnswer { .. })
     ));
 }
+
+/// Shell lines for a fake codex: find the `-o` argument and write the
+/// answer there, like codex does.
+const WRITE_ANSWER: &str = "out=''; prev=''\n\
+    for a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
+    printf '%s' '{\"suggestions\":[{\"id\":\"x\",\"verdict\":\"keep\",\"confidence\":0.5,\"reason\":\"r\"}]}' > \"$out\"\n";
 
 /// Shell prefix for a fake codex: answers `features list` with every
 /// command-execution feature off.
@@ -547,4 +554,132 @@ fn codex_ask_refuses_without_the_lockdown() {
         .ask("i", "[]", &no_cancel())
         .unwrap_err();
     assert!(matches!(err, AiError::Unavailable { .. }), "{err}");
+}
+
+/// A locked-down fake codex that writes the answer, prints the events in
+/// `events` (JSONL) like `codex exec --json`, and logs each lockdown check.
+fn codex_emitting(dir: &Path, events: &str) -> (PathBuf, PathBuf) {
+    let checks = dir.join("checks");
+    let log = dir.join("events.jsonl");
+    fs::write(&log, events).unwrap();
+    let body = format!(
+        "case \"$*\" in *'features list'*) echo x >> {checks}; printf '%s\\n' 'shell_tool s false' 'unified_exec s false' 'unified_exec_tty s false'; exit 0;; esac\n\
+         cat > /dev/null\n{WRITE_ANSWER}cat {log}; exit $(cat {status} 2>/dev/null || echo 0)",
+        checks = checks.display(),
+        log = log.display(),
+        status = dir.join("status").display()
+    );
+    (script(dir, "codex", &body), checks)
+}
+
+const CLEAN_EVENTS: &str = r#"{"type":"thread.started","thread_id":"t"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"i0","type":"reasoning","text":""}}
+{"type":"item.completed","item":{"id":"i0","type":"reasoning","text":"thinking"}}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{}"}}
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+"#;
+
+#[test]
+fn codex_answers_are_kept_only_when_codex_just_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, _) = codex_emitting(dir.path(), CLEAN_EVENTS);
+    assert_eq!(
+        CodexCli::with_program(&program, None)
+            .ask("i", "[]", &no_cancel())
+            .unwrap(),
+        ANSWER
+    );
+
+    let action = |item: &str| {
+        format!(
+            "{CLEAN_EVENTS}{{\"type\":\"item.completed\",\"item\":{{\"id\":\"i2\",\"type\":\"{item}\"}}}}\n"
+        )
+    };
+    let cases = [
+        (action("command_execution"), "command_execution"),
+        (action("mcp_tool_call"), "mcp_tool_call"),
+        (action("web_search"), "web_search"),
+        (action("file_change"), "file_change"),
+        (action("todo_list"), "todo_list"),
+        (action("something_new"), "something_new"),
+        ("{\"type\":\"item.completed\"}\n".to_owned(), "without an item type"),
+        ("{\"type\":\"something.else\"}\n".to_owned(), "something.else"),
+        // No log, or a log without a finished answer, proves nothing.
+        (String::new(), "finished answer"),
+        (
+            "{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\n".to_owned(),
+            "finished answer",
+        ),
+        (
+            format!("{CLEAN_EVENTS}{{\"type\":\"turn.started\"}}\n"),
+            "finished answer",
+        ),
+        (
+            "{\"type\":\"turn.started\"}\n{\"type\":\"turn.completed\"}\n".to_owned(),
+            "finished answer",
+        ),
+        (format!("{{\"type\":\"{}\"}}\n", "x".repeat(10_000)), "xxx"),
+        ("not json\n".to_owned(), "cannot read"),
+    ];
+    for (events, expect) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, _) = codex_emitting(dir.path(), &events);
+        let err = CodexCli::with_program(&program, None)
+            .ask("i", "[]", &no_cancel())
+            .unwrap_err();
+        assert!(matches!(err, AiError::Refused { .. }), "{expect}: {err}");
+        assert_eq!(err.code(), "ai_refused");
+        assert!(err.to_string().contains(expect), "{expect}: {err}");
+        assert!(err.to_string().contains("discarded the answer"), "{err}");
+        assert!(err.to_string().len() < 400, "untrusted text is capped");
+    }
+}
+
+#[test]
+fn codex_failures_are_reported_from_its_own_error_events() {
+    let failed = r#"{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"error","message":"rate limited"}}
+{"type":"turn.failed","error":{"message":"model unavailable"}}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (program, _) = codex_emitting(dir.path(), failed);
+    let err = CodexCli::with_program(&program, None)
+        .ask("i", "[]", &no_cancel())
+        .unwrap_err();
+    assert!(matches!(err, AiError::Backend { .. }), "{err}");
+    assert!(err.to_string().contains("model unavailable"), "{err}");
+
+    // A failed run that also ran a command is refused, and the command's
+    // output is not shown.
+    let tool = format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"aggregated_output\":\"SECRET\"}}}}\n{failed}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (program, _) = codex_emitting(dir.path(), &tool);
+    fs::write(dir.path().join("status"), "1").unwrap();
+    let err = CodexCli::with_program(&program, None)
+        .ask("i", "[]", &no_cancel())
+        .unwrap_err();
+    assert!(matches!(err, AiError::Refused { .. }), "{err}");
+    assert!(!err.to_string().contains("SECRET"), "{err}");
+}
+
+#[test]
+fn codex_checks_its_lockdown_once_per_request_and_quickly_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, checks) = codex_emitting(dir.path(), CLEAN_EVENTS);
+    let count = || fs::read_to_string(&checks).map_or(0, |t| t.lines().count());
+    let codex = CodexCli::with_program(&program, None);
+    assert_eq!(codex.quick_availability(), Availability::Available);
+    assert_eq!(count(), 0, "the quick check does not start codex");
+    assert_eq!(codex.availability(), Availability::Available);
+    codex.ask("i", "[]", &no_cancel()).unwrap();
+    assert_eq!(count(), 1, "availability and ask share one lockdown check");
+
+    let missing = CodexCli::with_program(&dir.path().join("nope"), None);
+    assert!(matches!(
+        missing.quick_availability(),
+        Availability::Unavailable(_)
+    ));
 }

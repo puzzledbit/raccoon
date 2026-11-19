@@ -70,13 +70,7 @@ fn main() -> ExitCode {
             ) {
                 (Some(SessionError::NotHuman(_)), _) => ("not_human", Exit::Refused),
                 (Some(SessionError::UnknownPending(_)), _) => ("not_found", Exit::Error),
-                (
-                    _,
-                    Some(
-                        raccoon_ai::AiError::NoBackend(_) | raccoon_ai::AiError::Unavailable { .. },
-                    ),
-                ) => ("ai_unavailable", Exit::Error),
-                (_, Some(_)) => ("ai_failed", Exit::Error),
+                (_, Some(ai)) => (ai.code(), Exit::Error),
                 _ => ("error", Exit::Error),
             };
             let message = format!("{err:#}");
