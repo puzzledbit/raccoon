@@ -752,6 +752,56 @@ fn esc_cancels_a_running_request() {
 }
 
 #[test]
+fn rescan_clears_rendered_advice_for_surviving_items() {
+    let mut f = fixture();
+    f.app.advisor_factory = local_advisor;
+    ask_ai(&mut f.app);
+    let id = f.app.rows[0].item.id.clone();
+    f.app.unanswered.insert(id.clone());
+    f.app.ai_experimental = true;
+    assert!(render(&f.app, 160, 48).contains("delete it all"));
+    assert!(render(&f.app, 160, 48).contains("local answered for"));
+
+    rescan(&mut f.app);
+
+    assert!(f.app.rows.iter().any(|row| row.item.id == id));
+    assert!(f.app.suggestions.is_empty());
+    assert!(f.app.unanswered.is_empty());
+    assert!(f.app.advised_by.is_none());
+    assert!(!f.app.ai_experimental);
+    assert!(!render(&f.app, 160, 48).contains("delete it all"));
+    assert!(!render(&f.app, 160, 48).contains("local answered for"));
+    assert_eq!(key(&mut f.app, KeyCode::Char('s')), Effect::AskAi);
+    ask_ai(&mut f.app);
+    assert!(f.app.suggestions.contains_key(&id));
+    f.app.set_status("Unrelated status");
+    rescan(&mut f.app);
+    assert_eq!(f.app.status, "Unrelated status");
+}
+
+#[test]
+fn starting_a_scan_disconnects_the_previous_ai_result() {
+    let mut f = fixture();
+    f.app.advisor_factory = local_advisor;
+    let old_job = f.app.start_ai().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut jobs = crate::Jobs {
+        ai: Some(crate::AiRun {
+            rx,
+            cancel: cancel.clone(),
+        }),
+        ..crate::Jobs::default()
+    };
+    crate::start_scan(&mut f.app, &mut jobs, &crate::Options::default());
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(f.app.asking.is_none());
+    assert!(tx.send(old_job.run(&AtomicBool::new(false))).is_err());
+    assert_eq!(key(&mut f.app, KeyCode::Char('s')), Effect::None);
+    jobs.cancel_all();
+}
+
+#[test]
 fn ai_column_fits_80_columns_as_letters() {
     let mut f = fixture();
     f.app.advisor_factory = local_advisor;

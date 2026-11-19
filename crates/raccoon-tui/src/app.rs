@@ -330,6 +330,8 @@ pub struct App {
     decision: Option<Decision>,
 }
 
+const ADVICE_STATUS_SUFFIX: &str = "Advice only: ACTION decides.";
+
 impl App {
     pub fn new(session: Session, now: i64) -> Self {
         let home = session.env.home.clone();
@@ -592,6 +594,13 @@ impl App {
                         reason: d.reason,
                     })
                     .collect();
+                if self.status.ends_with(ADVICE_STATUS_SUFFIX) {
+                    self.status.clear();
+                }
+                self.suggestions.clear();
+                self.unanswered.clear();
+                self.advised_by = None;
+                self.ai_experimental = false;
             }
             Err(e) => self.status = format!("policy error: {e}"),
         }
@@ -1140,6 +1149,10 @@ impl App {
     /// On-device models run straight away; remote ones ask first because
     /// item metadata leaves the machine.
     fn request_suggestions(&mut self) -> Effect {
+        if self.scanning {
+            self.set_status("Wait for the scan to finish before asking AI.");
+            return Effect::None;
+        }
         if self.asking.is_some() {
             self.set_status("Already asking; Esc cancels.");
             return Effect::None;
@@ -1235,7 +1248,7 @@ impl App {
         match result {
             Ok(report) => {
                 self.status = format!(
-                    "{} answered for {} of {}{}. Advice only: ACTION decides.",
+                    "{} answered for {} of {}{}. {ADVICE_STATUS_SUFFIX}",
                     report.backend,
                     report.suggestions.len(),
                     count(report.sent_items),

@@ -92,6 +92,12 @@ struct Jobs {
 }
 
 impl Jobs {
+    fn cancel_ai(&mut self) {
+        if let Some(job) = self.ai.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn cancel_all(&self) {
         if let Some(job) = &self.scan {
             job.cancel.store(true, Ordering::Relaxed);
@@ -177,9 +183,7 @@ fn event_loop(
             Effect::CancelAi => {
                 // Kills a CLI backend; an on-device request is abandoned and
                 // finishes unseen in the background.
-                if let Some(job) = jobs.ai.take() {
-                    job.cancel.store(true, Ordering::Relaxed);
-                }
+                jobs.cancel_ai();
                 app.on_ai_cancelled();
             }
             Effect::Run(op) => {
@@ -250,6 +254,8 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
 }
 
 fn start_scan(app: &mut App, jobs: &mut Jobs, options: &Options) {
+    jobs.cancel_ai();
+    app.asking = None;
     if let Some(job) = jobs.scan.take() {
         job.cancel.store(true, Ordering::Relaxed);
     }
