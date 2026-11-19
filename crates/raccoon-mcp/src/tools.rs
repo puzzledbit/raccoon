@@ -5,9 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use raccoon_core::Env;
+use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, JsonObject, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
+    ServerCapabilities, ServerConfig,
+};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use tokio_util::sync::CancellationToken;
@@ -22,7 +27,7 @@ create_plan → apply_plan with dry_run → apply_plan. apply_plan removes only 
 `auto`. Items whose action is `ask` are not removed: they are queued for the user and come back as \
 needs_approval, with next.human_command for the user to run in a terminal; the queue does not \
 expire. You cannot approve, reject or restore anything: tell the user what is waiting instead. \
-A plan must be applied within ttl_seconds and can be applied once; after an apply, scan again \
+A plan must be applied within ttl_seconds and can be applied once (a failed apply can be retried); after an apply, scan again \
 before making another plan.";
 
 /// The MCP server. Tool calls run on blocking threads; cancelling a call
@@ -135,7 +140,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Apply a plan from create_plan. Policy-limited: removes only `auto` items (deleted or moved to the trash per the user's config), queues `ask` items for a human and refuses `never` items. Each item is re-checked first. Use dry_run to preview. A real run uses the plan up.",
+        description = "Apply a plan from create_plan. Policy-limited: removes only `auto` items (deleted or moved to the trash per the user's config), queues `ask` items for a human and refuses `never` items. Each item is re-checked first. Use dry_run to preview; its next shows what a real run would ask the user to approve. A real run that succeeds uses the plan up; a failed one can be retried.",
         output_schema = output("apply"),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -199,6 +204,38 @@ impl Server {
 #[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
+    /// Routes calls like the generated handler, except that arguments the
+    /// tool cannot parse come back as a `raccoon.v1` `usage` error document,
+    /// like every other failure. rmcp reports them as an error result with
+    /// only a text message; every raccoon tool returns structured content,
+    /// so that shape is recognized and rewritten. An unknown tool stays a
+    /// protocol error.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let call = ToolCallContext::new(self, request, context);
+        match self.tool_router.call(call).await? {
+            CallToolResponse::Complete(result)
+                if result.is_error == Some(true) && result.structured_content.is_none() =>
+            {
+                let message = result
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map_or_else(|| "invalid arguments".to_owned(), |t| t.text.clone());
+                Ok(
+                    CallToolResult::structured_error(raccoon_core::schema::error(
+                        "usage", &message,
+                    ))
+                    .into(),
+                )
+            }
+            other => Ok(other),
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info = Implementation::new("raccoon", env!("CARGO_PKG_VERSION"));

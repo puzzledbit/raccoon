@@ -47,8 +47,8 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 | `scan` | `scan` | `roots`, `items: [Decided]`, `warnings: [{path, message}]`, `totals: {bytes, by_action: {auto?: {count, bytes}, ask?, never?}}`, `elapsed_ms`, `docker?` (scans without roots or rule filters, docker installed: `{status: "ok", reclaimable_bytes, by_type: [{type, size_bytes, reclaimable_bytes}], command, note}` or `{status: "unavailable", reason}`). `reclaimable_bytes` is at most what `command` frees: Docker's estimate without volumes, which it keeps; `by_type` lists every type. Advice for the user only: raccoon never runs it, and the daemon is asked only through a local socket |
 | `explore` | `explore` | `path`, `total_bytes`, `total_entries`, `entries: [{path, is_dir, bytes, files, newest_mtime}]` (limited by `--limit`) |
 | `suggest` | `suggest` | `backend`, `remote`, `experimental`, `advice_only: true`, `sent_items`, `dropped`, `unanswered: [id]`, `items: [{item_id, path, bytes, action, verdict: clean \| keep \| review \| null, confidence: number \| null, reason}]` |
-| `plan` | `plan` | `plan_path` (CLI only), `ttl_seconds` (MCP only), `plan: {schema: "raccoon.plan.v1", id, created_at, home, items: [{item, action, mode}], total_bytes, hash}`, `scan_totals` |
-| `apply` | `apply` | `op_id` (`null` for dry runs and empty plans), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` |
+| `plan` | `plan` | `plan_path` (CLI only), `ttl_seconds` (MCP only), `plan: {schema: "raccoon.plan.v1", id, created_at, nonce?, home, items: [{item, action, mode}], total_bytes, hash}` (`nonce` keeps ids of identical plans apart; older plans lack it), `scan_totals` |
+| `apply` | `apply` | `op_id` (`null` for dry runs and empty plans), `plan_id`, `actor`, `dry_run`, `results: [{item_id, path, rule_id, bytes, outcome}]`, `freed_bytes`, `counts: {status: n}`, `next?: {needs_approval: [id], human_command, note}` (also on a dry run, where nothing was queued yet) |
 | `pending` | `pending list` | `entries: [{item, requested_by: Actor, requested_at, plan_id, reason}]` |
 | `pending_approve` | `pending approve` | `apply` (an `apply` body), `dropped: [id]` (left the queue: refused, changed or gone), `kept: [id]` (failed, still queued) |
 | `pending_reject` | `pending reject` | `rejected: [entry]` |
@@ -59,7 +59,7 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 | `policy_remember` | `policy remember` | `path`, `answer` |
 | `explain` | `policy explain` | `path`, `matched`, `item?`, `decision?: {action, trace: [{source, action, detail}]}` |
 | `rules` | `rules` | `rules: [{id, category, risk, description, platforms, matcher}]` |
-| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| ai_refused \| plan_expired \| plan_used \| no_scan \| cancelled \| error`, `error` (message). `plan_expired`, `plan_used`, `no_scan` and `cancelled` come from MCP only. |
+| `error` | any failure | `code: usage \| not_human \| not_found \| ai_unavailable \| ai_failed \| ai_refused \| plan_expired \| plan_used \| plan_busy \| no_scan \| cancelled \| error`, `error` (message). `plan_expired`, `plan_used`, `plan_busy`, `no_scan` and `cancelled` come from MCP only. |
 
 ## Exit codes
 

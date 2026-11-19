@@ -292,7 +292,21 @@ fn dry_run_changes_nothing_and_queues_nothing() {
     assert_eq!(code, 3, "one item would need approval");
     assert_eq!(report["op_id"], Value::Null);
     assert_eq!(report["counts"]["dry_run"], 1);
-    assert!(report.get("next").is_none());
+    // An agent can preview what a real apply would ask the user to run.
+    let next = &report["next"];
+    assert!(
+        next["human_command"]
+            .as_str()
+            .unwrap()
+            .starts_with("raccoon pending approve "),
+        "{report}"
+    );
+    assert!(
+        next["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("dry run: nothing was queued")
+    );
     assert!(home.path().join("code/web/node_modules").exists());
     let (history, _) = home.json(&["history"]);
     assert_eq!(history["operations"].as_array().unwrap().len(), 0);

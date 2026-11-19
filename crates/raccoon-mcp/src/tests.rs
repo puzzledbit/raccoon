@@ -424,3 +424,75 @@ fn a_full_scan_tells_the_agent_docker_space_is_the_users_call() {
         .unwrap();
     assert!(limited.get("docker").is_none());
 }
+
+#[test]
+fn a_failed_apply_can_be_retried_and_a_running_one_is_busy() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let id = plan(&c, Select::Auto);
+
+    // The config breaks after the plan was made: the apply fails...
+    let config = fs::read_to_string(f.env.config_file()).unwrap();
+    fs::write(f.env.config_file(), "[policy\n").unwrap();
+    let err = apply(&c, &id, false).unwrap_err();
+    assert_eq!(err.code, "error", "{err:?}");
+    assert!(f.env.home.join("code/web/node_modules").exists());
+    // ...and once it is fixed, the same plan applies.
+    fs::write(f.env.config_file(), config).unwrap();
+    let doc = apply(&c, &id, false).unwrap();
+    assert_eq!(valid(&doc)["counts"]["deleted"], 1, "{doc:#}");
+    assert_eq!(apply(&c, &id, false).unwrap_err().code, "plan_used");
+
+    // While a real apply runs, another one is told to wait; a failure puts
+    // the plan back.
+    scan_all(&c);
+    let id = plan(&c, Select::All);
+    let (held, made) = c.begin_apply(&id);
+    let busy = apply(&c, &id, false).unwrap_err();
+    assert_eq!(busy.code, "plan_busy");
+    assert_eq!(valid(&busy.document())["code"], "plan_busy");
+    c.end_apply(held, made, false);
+    assert!(apply(&c, &id, true).is_ok(), "back after a failure");
+}
+
+#[test]
+fn identical_plans_get_different_ids() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    // Same scan, same selection, same second.
+    let first = plan(&c, Select::Auto);
+    let second = plan(&c, Select::Auto);
+    assert_ne!(first, second);
+    apply(&c, &first, false).unwrap();
+    assert_eq!(apply(&c, &first, false).unwrap_err().code, "plan_used");
+    // The second one is its own plan: its item is already gone, so it is
+    // reported as changed rather than refused as used.
+    let doc = apply(&c, &second, false).unwrap();
+    assert_eq!(valid(&doc)["counts"]["changed_since_plan"], 1, "{doc:#}");
+}
+
+#[test]
+fn a_dry_run_shows_what_a_real_apply_would_ask_the_user() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let id = plan(&c, Select::All);
+    let dry = apply(&c, &id, true).unwrap();
+    let next = &valid(&dry)["next"];
+    assert!(
+        next["human_command"]
+            .as_str()
+            .unwrap()
+            .starts_with("raccoon pending approve ")
+    );
+    assert!(
+        next["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("dry run: nothing was queued")
+    );
+    let pending = c.list_pending().unwrap();
+    assert_eq!(valid(&pending)["entries"], serde_json::json!([]));
+}

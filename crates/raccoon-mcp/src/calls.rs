@@ -173,6 +173,8 @@ struct State {
     plans: HashMap<String, (Plan, Instant)>,
     /// Plans a real apply used up, so a repeat gets a clear answer.
     used: HashSet<String>,
+    /// Plans being applied right now; a failed apply puts its plan back.
+    busy: HashSet<String>,
 }
 
 /// The tools of one server process.
@@ -359,12 +361,34 @@ impl Calls {
     }
 
     /// Applies a plan this process made, as the agent `client`. A real run
-    /// uses the plan up, so a second call cannot repeat it.
+    /// that succeeds uses the plan up, so a second call cannot repeat it; one
+    /// that fails (a broken config, a journal write error) leaves it for a
+    /// retry, which is safe because every item is checked again.
     pub fn apply_plan(&self, input: &ApplyInput, client: &str) -> Result {
+        let (plan, made) = self.take_plan(input)?;
+        let result = self.session().and_then(|session| {
+            session
+                .apply(&plan, &Actor::agent(client), input.dry_run, now())
+                .map_err(ToolError::from)
+        });
+        if let Some(made) = made {
+            self.finish_plan(plan, made, result.is_ok());
+        }
+        document("apply", &result?.document())
+    }
+
+    /// Looks the plan up for an apply. A real run takes it out and marks it
+    /// busy (`made` is `Some`); a dry run leaves it in place.
+    fn take_plan(&self, input: &ApplyInput) -> Result<(Plan, Option<Instant>)> {
         let id = &input.plan_id;
-        let plan = self.with_state(|s| {
+        self.with_state(|s| {
             let Some((plan, made)) = s.plans.get(id) else {
-                return Err(if s.used.contains(id) {
+                return Err(if s.busy.contains(id) {
+                    ToolError::new(
+                        "plan_busy",
+                        format!("plan {id} is being applied; wait for that call to finish"),
+                    )
+                } else if s.used.contains(id) {
                     ToolError::new(
                         "plan_used",
                         format!(
@@ -389,17 +413,44 @@ impl Calls {
                 ));
             }
             if input.dry_run {
-                return Ok(plan.clone());
+                return Ok((plan.clone(), None));
             }
-            s.used.insert(id.clone());
+            s.busy.insert(id.clone());
             // Its items may be gone now; a new plan needs a new scan.
             s.scan = None;
-            Ok(s.plans.remove(id).map(|(p, _)| p).expect("found above"))
-        })?;
-        let report = self
-            .session()?
-            .apply(&plan, &Actor::agent(client), input.dry_run, now())?;
-        document("apply", &report.document())
+            let (plan, made) = s.plans.remove(id).expect("found above");
+            Ok((plan, Some(made)))
+        })
+    }
+
+    /// Ends a real apply: a success uses the plan up, a failure puts it back
+    /// with its original age so the agent can retry within the TTL.
+    fn finish_plan(&self, plan: Plan, made: Instant, ok: bool) {
+        self.with_state(|s| {
+            s.busy.remove(&plan.id);
+            if ok {
+                s.used.insert(plan.id.clone());
+            } else {
+                s.plans.insert(plan.id.clone(), (plan, made));
+            }
+        });
+    }
+
+    /// Test hook: starts a real apply without finishing it.
+    #[cfg(test)]
+    pub fn begin_apply(&self, plan_id: &str) -> (Plan, Instant) {
+        let input = ApplyInput {
+            plan_id: plan_id.to_owned(),
+            dry_run: false,
+        };
+        let (plan, made) = self.take_plan(&input).unwrap();
+        (plan, made.unwrap())
+    }
+
+    /// Test hook: ends an apply started by [`Calls::begin_apply`].
+    #[cfg(test)]
+    pub fn end_apply(&self, plan: Plan, made: Instant, ok: bool) {
+        self.finish_plan(plan, made, ok);
     }
 
     pub fn list_pending(&self) -> Result {

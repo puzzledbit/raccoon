@@ -63,10 +63,14 @@ impl ApplyReport {
     /// to tell the human.
     pub fn document(&self) -> ApplyDocument<'_> {
         let queued = self.ids(OutcomeKind::NeedsApproval);
-        let next = (!queued.is_empty() && !self.dry_run).then(|| NextStep {
+        let next = (!queued.is_empty()).then(|| NextStep {
             human_command: approval_command(&queued),
             needs_approval: queued,
-            note: "these items were not removed; they wait in the queue for the user, who can approve them by running human_command in a terminal (the queue does not expire)",
+            note: if self.dry_run {
+                "dry run: nothing was queued. A real apply queues these items for the user, who approves them by running human_command in a terminal"
+            } else {
+                "these items were not removed; they wait in the queue for the user, who can approve them by running human_command in a terminal (the queue does not expire)"
+            },
         });
         ApplyDocument { report: self, next }
     }

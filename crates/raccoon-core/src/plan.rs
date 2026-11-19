@@ -29,6 +29,11 @@ pub struct Plan {
     pub schema: String,
     pub id: String,
     pub created_at: i64,
+    /// Makes ids unique: an identical plan made in the same second would
+    /// otherwise get the same id. Absent in plans made before it existed,
+    /// which therefore hash as they always did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
     pub home: PathBuf,
     pub items: Vec<PlanItem>,
     pub total_bytes: u64,
@@ -146,6 +151,7 @@ impl Plan {
             schema: PLAN_SCHEMA.to_owned(),
             id: String::new(),
             created_at: now,
+            nonce: util::unique_suffix(),
             home: env.home.clone(),
             total_bytes: items.iter().map(|i| i.item.bytes).sum(),
             items,
@@ -309,6 +315,28 @@ mod tests {
                 .is_none()
         );
         assert_eq!(Plan::from_json(&env, &value.to_string()).unwrap(), plan);
+    }
+
+    #[test]
+    fn plans_without_a_nonce_still_verify() {
+        let (_d, env, config, decisions) = setup();
+        let policy = Policy::new(&env, &config, &decisions).unwrap();
+        let items = vec![item(&env, "a/target", Risk::Regenerable)];
+        let mut plan = Plan::build(&env, &config, &policy, &items, &Selection::All, 1).unwrap();
+        assert_ne!(plan.nonce, "");
+        // A plan written before nonces existed: no field, sealed without it.
+        plan.nonce.clear();
+        plan.hash = plan.compute_hash().unwrap();
+        plan.id = plan.hash[..12].to_owned();
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(!text.contains("nonce"), "{text}");
+        assert_eq!(Plan::from_json(&env, &text).unwrap(), plan);
+        // The nonce is sealed: changing it breaks the hash.
+        let forged = text.replacen("\"created_at\"", "\"nonce\":\"x\",\"created_at\"", 1);
+        assert!(matches!(
+            Plan::from_json(&env, &forged),
+            Err(PlanError::HashMismatch)
+        ));
     }
 
     #[test]

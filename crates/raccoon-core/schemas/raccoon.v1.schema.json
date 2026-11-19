@@ -518,6 +518,10 @@
         "created_at": {
           "type": "integer"
         },
+        "nonce": {
+          "description": "Makes plan ids unique; covered by the hash. Absent in older plans.",
+          "type": "string"
+        },
         "home": {
           "type": "string"
         },
@@ -1535,6 +1539,7 @@
             "ai_refused",
             "plan_expired",
             "plan_used",
+            "plan_busy",
             "no_scan",
             "cancelled",
             "error"

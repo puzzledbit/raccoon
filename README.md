@@ -100,7 +100,7 @@ codex mcp add raccoon -- raccoon mcp
 | `explore` | Largest entries of a folder (read-only) |
 | `suggest` | Advice from the backend set in `ai.backend`; agents cannot pick another |
 | `create_plan` | A plan from the last scan (`auto`, `all` or ids); apply it within 10 minutes |
-| `apply_plan` | Applies a plan made in this session, once; `dry_run` previews it. Scan again before the next plan |
+| `apply_plan` | Applies a plan made in this session, once (a failed apply can be retried; a second call while one runs gets `plan_busy`); `dry_run` previews it, including the approval command a real run would hand to the user. Scan again before the next plan |
 | `list_pending` | Items waiting for you |
 | `explain_policy` | Why a folder is `auto`, `ask` or `never` |
 | `history` | Past operations |

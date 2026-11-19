@@ -217,27 +217,41 @@ fn invalid_arguments_are_rejected() {
     let home = home();
     let mut c = Client::start(home.path());
     c.handshake();
-    for (tool, arguments) in [
-        ("apply_plan", json!({ "plan_id": "x", "as_human": true })),
+    for (tool, arguments, expect) in [
+        (
+            "apply_plan",
+            json!({ "plan_id": "x", "as_human": true }),
+            "unknown field",
+        ),
+        ("apply_plan", json!({ "plan_id": 5 }), "invalid type"),
         // Tools without arguments reject them too, so an agent cannot
         // believe it picked a backend.
-        ("suggest", json!({ "backend": "claude" })),
-        ("list_pending", json!({ "approve": ["x"] })),
+        ("suggest", json!({ "backend": "claude" }), "unknown field"),
+        ("list_pending", json!({ "approve": ["x"] }), "unknown field"),
+        ("scan", json!({ "rootz": ["~"] }), "unknown field"),
     ] {
-        let id = c.next_id;
-        c.next_id += 1;
-        c.send(&json!({
-            "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments }
-        }));
-        let line = c.lines.recv_timeout(Duration::from_secs(30)).unwrap();
-        let msg: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(msg["id"], id);
-        // rmcp reports bad arguments as a failed call with a text message.
-        assert_eq!(msg["result"]["isError"], true, "{tool}: {msg}");
-        let text = msg["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("unknown field"), "{tool}: {text}");
+        // Like every other failure: a `raccoon.v1` error document that
+        // matches the tool's output schema.
+        let (doc, is_error) = c.call(tool, &arguments);
+        assert!(is_error, "{tool}: {doc}");
+        assert_eq!(doc["kind"], "error", "{tool}: {doc}");
+        assert_eq!(doc["code"], "usage", "{tool}: {doc}");
+        assert!(
+            doc["error"].as_str().unwrap().contains(expect),
+            "{tool}: {doc}"
+        );
     }
+    // An unknown tool is still a protocol error.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": "approve_everything", "arguments": {} }
+    }));
+    let line = c.lines.recv_timeout(Duration::from_secs(30)).unwrap();
+    let msg: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(msg["id"], id);
+    assert!(msg.get("error").is_some(), "{msg}");
     c.finish();
 }
 
