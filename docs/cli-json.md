@@ -21,6 +21,7 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 
 - `risk` is one of `regenerable`, `redownloadable` or `review`.
 - `git` is `null` for cache locations. For build artifacts it is `{ "state": "untracked" | "tracked" | "unknown", "reason"? }`.
+- `group?: { "id": "g-…", "root": "…" }` is present when the item is one of several items of its rule in one project (today: `__pycache__`). Human output shows the group as one row. The group id is accepted wherever item ids are (`plan --id`, MCP `create_plan` `ids`) and stands for every member the policy does not refuse; plans, removal and history stay per item.
 
 **Decided item**: `{ "item": Item, "action": "auto" | "ask" | "never", "reason": "…" }`.
 

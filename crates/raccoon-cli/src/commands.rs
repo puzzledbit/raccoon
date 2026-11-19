@@ -13,6 +13,7 @@ use raccoon_core::config::{Action, Config, Profile, Remembered, RemoveMode};
 use raccoon_core::docker::DockerUsage;
 use raccoon_core::document::{ExplainDocument, ExploreDocument, HistoryDocument, ScanDocument};
 use raccoon_core::exec::{Actor, ApplyReport, approval_command};
+use raccoon_core::group;
 use raccoon_core::journal::{Outcome, OutcomeKind};
 use raccoon_core::plan::{Plan, Selection};
 use raccoon_core::restore::{RestoreError, RestoreOutcome};
@@ -227,19 +228,65 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
         return Ok(Exit::Ok);
     }
     let mut table = Table::new(&["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"]).right_align(&[1]);
-    for d in items {
-        table.row([
-            d.item.id.clone(),
-            human_bytes(d.item.bytes),
-            name(&d.item.risk),
-            name(&d.action),
-            d.item.rule_id.clone(),
-            ctx.show(&d.item.path),
-        ]);
+    let mut rows = group::rows(items.iter().map(|d| d.item));
+    // A group counts with its total size, so the list stays largest first.
+    rows.sort_by_cached_key(|row| {
+        std::cmp::Reverse(match row {
+            group::Row::Single(i) => items[*i].item.bytes,
+            group::Row::Group { members, .. } => members.iter().map(|&i| items[i].item.bytes).sum(),
+        })
+    });
+    let grouped = rows.iter().any(|r| matches!(r, group::Row::Group { .. }));
+    for row in rows {
+        match row {
+            group::Row::Single(i) => {
+                let d = &items[i];
+                table.row([
+                    d.item.id.clone(),
+                    human_bytes(d.item.bytes),
+                    name(&d.item.risk),
+                    name(&d.action),
+                    d.item.rule_id.clone(),
+                    ctx.show(&d.item.path),
+                ]);
+            }
+            group::Row::Group { group, members } => {
+                let first = &items[members[0]];
+                let uniform = members.iter().all(|&i| items[i].action == first.action);
+                let dir_name = first
+                    .item
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                table.row([
+                    group.id.clone(),
+                    human_bytes(members.iter().map(|&i| items[i].item.bytes).sum()),
+                    name(&first.item.risk),
+                    if uniform {
+                        name(&first.action)
+                    } else {
+                        "mixed".to_owned()
+                    },
+                    first.item.rule_id.clone(),
+                    format!(
+                        "{}/…/{} ({} items)",
+                        ctx.show(&group.root),
+                        sanitize_display(&dir_name),
+                        members.len()
+                    ),
+                ]);
+            }
+        }
     }
     table.print();
     println!();
     print_totals(totals);
+    if grouped {
+        println!(
+            "Grouped rows stand for several items: `raccoon plan --id <group ID>` plans the ones the policy allows; --json lists each item."
+        );
+    }
     println!(
         "Scanned in {:.1}s. Sizes are estimates; clones and hard links may free less.",
         Duration::from_millis(report.elapsed_ms).as_secs_f64()

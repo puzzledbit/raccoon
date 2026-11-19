@@ -186,7 +186,8 @@ pub struct PlanArgs {
     /// Which items to include.
     #[arg(long, value_enum, default_value_t = SelectMode::Auto, conflicts_with = "ids")]
     pub select: SelectMode,
-    /// Include exactly these item ids (repeatable).
+    /// Include exactly these item ids (repeatable); a group id (g-…) adds
+    /// its members.
     #[arg(long = "id")]
     pub ids: Vec<String>,
     /// Where to write the plan (default: the raccoon state directory).

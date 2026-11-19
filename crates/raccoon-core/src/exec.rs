@@ -147,7 +147,11 @@ impl Applier<'_> {
             };
             if let Outcome::NeedsApproval { reason } = &outcome {
                 queued.push(PendingEntry {
-                    item: item.clone(),
+                    // How the item was shown has no meaning in the queue.
+                    item: Item {
+                        group: None,
+                        ..item.clone()
+                    },
                     requested_by: actor.clone(),
                     reason: reason.clone(),
                     requested_at: self.now,

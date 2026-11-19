@@ -14,7 +14,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Modifier;
 
-use crate::app::{App, Effect, Modal, Pane, View};
+use crate::app::{App, Effect, Line, Modal, Pane, View};
 use crate::ui::{self, Theme};
 
 /// Fixed clock (2027-01-15) so ages and history timestamps are stable.
@@ -107,6 +107,14 @@ fn apparent_size(path: &Path) -> u64 {
     }
 }
 
+/// The item on line `pos` of the item pane.
+fn item_at(app: &App, pos: usize) -> usize {
+    match app.visible()[pos] {
+        Line::Item(i) | Line::Member(i, _) => i,
+        Line::Group(_) => panic!("line {pos} is a group"),
+    }
+}
+
 fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Effect {
     let effect = app.on_key(KeyEvent::new(code, modifiers));
     // Behave like the event loop: run confirmed operations and rescans.
@@ -152,7 +160,7 @@ fn snapshot(name: &str, app: &App) {
 fn row_of(app: &App, rule: &str) -> usize {
     app.visible()
         .iter()
-        .position(|&i| app.rows[i].item.rule_id == rule)
+        .position(|&i| matches!(i, Line::Item(i) if app.rows[i].item.rule_id == rule))
         .unwrap()
 }
 
@@ -524,7 +532,7 @@ fn filter_sort_and_escape() {
     key(&mut f.app, KeyCode::Esc);
     assert_eq!(f.app.visible().len(), 3, "Esc clears the filter");
     keys(&mut f.app, "oo");
-    let first = &f.app.rows[f.app.visible()[0]];
+    let first = &f.app.rows[item_at(&f.app, 0)];
     assert_eq!(
         first.item.risk,
         raccoon_core::Risk::Regenerable,
@@ -701,7 +709,7 @@ fn local_models_run_without_a_dialog_and_never_change_what_is_removed() {
     };
     assert_eq!(before.title, after.title);
     assert_eq!(before.lines, after.lines);
-    let venv = &f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]];
+    let venv = &f.app.rows[item_at(&f.app, row_of(&f.app, "python-venv"))];
     assert_eq!(venv.action, raccoon_core::config::Action::Ask);
 }
 
@@ -767,7 +775,7 @@ fn experimental_advice_is_labelled() {
     let mut f = fixture();
     f.app.advised_by = Some("apple-fm");
     f.app.ai_experimental = true;
-    let venv = f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]]
+    let venv = f.app.rows[item_at(&f.app, row_of(&f.app, "python-venv"))]
         .item
         .id
         .clone();
@@ -809,7 +817,7 @@ fn help_fits_80x24_with_the_legend() {
 #[test]
 fn long_reasons_wrap_in_the_wide_layout() {
     let mut f = fixture();
-    let venv = f.app.rows[f.app.visible()[row_of(&f.app, "python-venv")]]
+    let venv = f.app.rows[item_at(&f.app, row_of(&f.app, "python-venv"))]
         .item
         .id
         .clone();
@@ -849,4 +857,149 @@ fn error_notices_wrap_instead_of_cutting_hints() {
         screen.contains("raccoon's config"),
         "the end of the message is visible:\n{screen}"
     );
+}
+
+/// The base fixture plus three `__pycache__` folders in the Python project.
+/// Each is smaller than `node_modules` (300 kB) but together they are
+/// larger, so sorting by size puts the group first.
+fn grouped() -> Fixture {
+    fixture_with(&[
+        ("code/api/a/__pycache__/m.pyc", 150_000),
+        ("code/api/b/__pycache__/m.pyc", 120_000),
+        ("code/api/c/__pycache__/m.pyc", 100_000),
+    ])
+}
+
+fn group_line(app: &App) -> usize {
+    app.visible()
+        .iter()
+        .position(|l| matches!(l, Line::Group(_)))
+        .expect("a group line")
+}
+
+#[test]
+fn pycache_folders_show_as_one_collapsed_group() {
+    let mut f = grouped();
+    assert_eq!(f.app.visible().len(), 4, "3 items and 1 group line");
+    assert_eq!(group_line(&f.app), 0, "sorted by the group's total size");
+    assert_eq!(f.app.visible_items().count(), 6);
+    f.app.cursor = group_line(&f.app);
+    assert_eq!(f.app.current_group().unwrap().members.len(), 3);
+    assert!(f.app.current().is_none());
+    snapshot("group_collapsed", &f.app);
+
+    key(&mut f.app, KeyCode::Enter);
+    assert_eq!(f.app.visible().len(), 7);
+    assert!(matches!(f.app.visible()[f.app.cursor], Line::Group(_)));
+    key(&mut f.app, KeyCode::Down);
+    let first = f.app.current().unwrap();
+    assert!(
+        first.item.path.ends_with("a/__pycache__"),
+        "largest member first"
+    );
+    snapshot("group_expanded", &f.app);
+
+    // Enter on a member closes its group and returns to the group line.
+    key(&mut f.app, KeyCode::Down);
+    key(&mut f.app, KeyCode::Enter);
+    assert_eq!(f.app.visible().len(), 4);
+    assert_eq!(f.app.cursor, group_line(&f.app));
+
+    // Enter does nothing while the categories pane has focus.
+    key(&mut f.app, KeyCode::Tab);
+    key(&mut f.app, KeyCode::Enter);
+    assert_eq!(f.app.visible().len(), 4);
+}
+
+#[test]
+fn a_group_left_with_one_item_shows_as_that_item() {
+    let mut f = grouped();
+    f.app.cursor = group_line(&f.app);
+    key(&mut f.app, KeyCode::Enter);
+    // Select the two largest members and remove only them.
+    for _ in 0..2 {
+        key(&mut f.app, KeyCode::Down);
+        key(&mut f.app, KeyCode::Char(' '));
+    }
+    key(&mut f.app, KeyCode::Char('d'));
+    key(&mut f.app, KeyCode::Char('y'));
+    assert!(exists(&f.app, "code/api/c/__pycache__"));
+    assert!(
+        !f.app
+            .visible()
+            .iter()
+            .any(|l| matches!(l, Line::Group(_) | Line::Member(..)))
+    );
+    assert!(
+        f.app
+            .rows
+            .iter()
+            .any(|r| r.item.path.ends_with("c/__pycache__"))
+    );
+}
+
+#[test]
+fn space_selects_a_whole_group_and_marks_partial_selection() {
+    let mut f = grouped();
+    f.app.cursor = group_line(&f.app);
+    let ids = f.app.selectable(f.app.current_group().unwrap());
+    assert_eq!(ids.len(), 3);
+    key(&mut f.app, KeyCode::Char(' '));
+    assert!(ids.iter().all(|id| f.app.selected.contains(id)));
+    key(&mut f.app, KeyCode::Char(' '));
+    assert!(f.app.selected.is_empty());
+
+    // One member chosen by hand: the group shows [~].
+    key(&mut f.app, KeyCode::Enter);
+    key(&mut f.app, KeyCode::Down);
+    key(&mut f.app, KeyCode::Char(' '));
+    let screen = render(&f.app, 80, 24);
+    assert!(screen.contains("[~]"), "{screen}");
+    // Space on a partly chosen group selects the rest.
+    key(&mut f.app, KeyCode::Up);
+    key(&mut f.app, KeyCode::Char(' '));
+    assert!(ids.iter().all(|id| f.app.selected.contains(id)));
+}
+
+#[test]
+fn auto_selection_and_filter_include_group_members() {
+    let mut f = grouped();
+    key(&mut f.app, KeyCode::Char('a'));
+    let pycache: Vec<_> = f
+        .app
+        .rows
+        .iter()
+        .filter(|r| r.item.rule_id == "pycache")
+        .collect();
+    assert!(pycache.iter().all(|r| f.app.selected.contains(&r.item.id)));
+
+    // A filter that matches one member keeps the whole group.
+    f.app.filter = "api/b/".to_owned();
+    key(&mut f.app, KeyCode::Char('o'));
+    key(&mut f.app, KeyCode::Char('o'));
+    key(&mut f.app, KeyCode::Char('o'));
+    assert_eq!(f.app.visible().len(), 1);
+    assert_eq!(f.app.visible_items().count(), 3);
+}
+
+#[test]
+fn removing_a_group_removes_only_its_members() {
+    let mut f = grouped();
+    f.app.cursor = group_line(&f.app);
+    key(&mut f.app, KeyCode::Char('d'));
+    let Some(Modal::Confirm(confirm)) = &f.app.modal else {
+        panic!("expected a confirmation, got {:?}", f.app.modal);
+    };
+    assert_eq!(confirm.title, "Remove 3 items?");
+    key(&mut f.app, KeyCode::Char('y'));
+    for name in ["a", "b", "c"] {
+        assert!(
+            !exists(&f.app, &format!("code/api/{name}/__pycache__")),
+            "{name}"
+        );
+    }
+    assert!(exists(&f.app, "code/api/.venv"));
+    assert!(exists(&f.app, "code/web/node_modules"));
+    let op = &f.app.history.ops[0];
+    assert_eq!(op.entries.len(), 3, "one journal entry per member");
 }

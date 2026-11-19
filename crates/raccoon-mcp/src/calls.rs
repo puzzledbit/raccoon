@@ -127,7 +127,8 @@ pub struct PlanInput {
     /// Which items of the last scan to include (default `auto`).
     #[serde(default)]
     pub select: Select,
-    /// Exact item ids from the last scan; overrides `select`.
+    /// Exact item ids from the last scan; overrides `select`. A group id
+    /// (`item.group.id`) stands for its members the policy does not refuse.
     #[serde(default)]
     pub ids: Vec<String>,
 }

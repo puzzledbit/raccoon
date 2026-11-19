@@ -175,7 +175,8 @@ let aiBackend = "";
 let aiExperimental = false;
 let lastOutcome = "";     // the last removal's result
 const selected = new Set();
-let focusedId = null;
+let focusedId = null;      // an item or group id
+const expanded = new Set(); // group ids whose items are listed
 
 async function startScan() {
   clearAlert();
@@ -205,7 +206,7 @@ async function loadScan() {
   if (code !== 200) return showError(data, "could not load the scan");
   scan = data.scan;
   modes = data.remove_modes || {};
-  const ids = new Set(scan ? scan.items.map((d) => d.item.id) : []);
+  const ids = new Set(scan ? scan.items.flatMap((d) => d.item.group ? [d.item.id, d.item.group.id] : [d.item.id]) : []);
   for (const id of [...selected]) if (!ids.has(id)) selected.delete(id);
   if (focusedId && !ids.has(focusedId)) focusedId = null;
   renderClean();
@@ -215,17 +216,73 @@ async function loadScan() {
   lastOutcome = "";
 }
 
+/// Folds the scan's items into rows: lone items, and groups of items of
+/// one rule in one project (`item.group`), largest total first.
+function cleanRows(items) {
+  const rows = [];
+  const at = new Map();
+  for (const d of items) {
+    const g = d.item.group;
+    if (!g) { rows.push({ item: d }); continue; }
+    if (!at.has(g.id)) {
+      at.set(g.id, rows.length);
+      rows.push({ group: g, members: [] });
+    }
+    rows[at.get(g.id)].members.push(d);
+  }
+  const size = (r) => r.item ? r.item.item.bytes : r.members.reduce((sum, d) => sum + d.item.bytes, 0);
+  return rows.sort((a, b) => size(b) - size(a));
+}
+
+/// Re-renders the list and puts keyboard focus back on the control the
+/// user just used (`what` is a selector inside the row with `id`).
+function rerenderKeeping(id, what) {
+  renderClean();
+  const row = [...$("items").tBodies[0].rows].find((r) => r.dataset.id === id);
+  const control = row && row.querySelector(what);
+  if (control) control.focus();
+}
+
+function baseName(path) {
+  const parts = display(path).split("/");
+  return parts[parts.length - 1];
+}
+
+function age(mtime) {
+  const days = Math.max(0, Math.floor((Date.now() / 1000 - mtime) / 86400));
+  return days === 0 ? "changed today" : `changed ${plural(days, "day")} ago`;
+}
+
 function renderClean() {
   const tbody = $("items").tBodies[0];
   tbody.replaceChildren();
   const items = scan ? scan.items : [];
   $("empty-clean").hidden = items.length > 0;
   $("empty-clean").textContent = scan ? "Nothing to clean." : "Press Scan to look for reclaimable space.";
-  for (const d of items) {
+  const focusRow = (row, show) => {
+    for (const r of tbody.rows) {
+      if (r === row) r.setAttribute("aria-current", "true"); else r.removeAttribute("aria-current");
+    }
+    show();
+  };
+  // Enter shows the details from the row or its checkbox; Space on the
+  // row does too, while on the checkbox it keeps toggling it.
+  const focusable = (row, focus) => {
+    row.tabIndex = 0;
+    row.addEventListener("click", (event) => { if (event.target === row || event.target.tagName === "TD") focus(); });
+    row.addEventListener("keydown", (event) => {
+      // Buttons inside the row (a group's disclosure) handle their own keys.
+      if (event.target.closest("button")) return;
+      if (event.key === "Enter" || (event.key === " " && event.target === row)) {
+        event.preventDefault();
+        focus();
+      }
+    });
+  };
+  const itemRow = (d, member) => {
     const row = el("tr");
     row.dataset.id = d.item.id;
-    // Rows are reachable with Tab; Enter or Space shows the details.
-    row.tabIndex = 0;
+    if (member) row.className = "member";
     if (d.item.id === focusedId) row.setAttribute("aria-current", "true");
     const box = el("input");
     box.type = "checkbox";
@@ -234,7 +291,7 @@ function renderClean() {
     box.setAttribute("aria-label", `Select ${display(d.item.path)}`);
     box.addEventListener("change", () => {
       if (box.checked) selected.add(d.item.id); else selected.delete(d.item.id);
-      updateTotals();
+      rerenderKeeping(d.item.id, "input");
     });
     const pick = el("td");
     pick.append(box);
@@ -247,26 +304,77 @@ function renderClean() {
       el("td", d.action, `action action-${d.action}`),
       el("td", ai ? (ai.verdict || "no answer") : "", ai && ai.verdict ? `ai ai-${ai.verdict}` : "ai"),
     );
-    const focus = () => {
+    focusable(row, () => {
       focusedId = d.item.id;
-      for (const r of tbody.rows) {
-        if (r === row) r.setAttribute("aria-current", "true"); else r.removeAttribute("aria-current");
-      }
-      renderDetails(d);
-    };
-    row.addEventListener("click", (event) => { if (event.target !== box) focus(); });
-    // Enter shows the details from the row or its checkbox; Space on the
-    // row does too, while on the checkbox it keeps toggling it.
-    row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || (event.key === " " && event.target === row)) {
-        event.preventDefault();
-        focus();
-      }
+      focusRow(row, () => renderDetails(d));
     });
-    tbody.append(row);
+    return row;
+  };
+  const groupRow = (r) => {
+    const { group, members } = r;
+    const row = el("tr");
+    row.dataset.id = group.id;
+    row.className = "group";
+    if (group.id === focusedId) row.setAttribute("aria-current", "true");
+    const open = expanded.has(group.id);
+    const ids = members.filter((d) => d.action !== "never").map((d) => d.item.id);
+    const picked = ids.filter((id) => selected.has(id)).length;
+    const folder = baseName(members[0].item.path);
+    const name = `${folder} \u00d7${members.length} in ${display(group.root)}`;
+    const spoken = `${plural(members.length, `${folder} folder`)} in ${display(group.root)}`;
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = ids.length > 0 && picked === ids.length;
+    box.indeterminate = picked > 0 && picked < ids.length;
+    box.disabled = ids.length === 0;
+    box.setAttribute("aria-label", `Select all ${spoken}`);
+    box.addEventListener("change", () => {
+      // A partly chosen group becomes fully chosen, like the TUI.
+      const all = picked < ids.length;
+      for (const id of ids) if (all) selected.add(id); else selected.delete(id);
+      rerenderKeeping(group.id, "input");
+    });
+    const pick = el("td");
+    pick.append(box);
+    const toggle = el("button", "", "link disclosure");
+    const arrow = el("span", open ? "\u25be " : "\u25b8 ");
+    arrow.setAttribute("aria-hidden", "true");
+    toggle.append(arrow, name);
+    toggle.setAttribute("aria-label", spoken);
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.addEventListener("click", () => {
+      if (open) expanded.delete(group.id); else expanded.add(group.id);
+      focusedId = group.id;
+      rerenderKeeping(group.id, "button");
+    });
+    const path = el("td", "", "path");
+    path.append(toggle);
+    const actions = [...new Set(members.map((d) => d.action))];
+    const action = actions.length === 1 ? actions[0] : "mixed";
+    row.append(
+      pick,
+      path,
+      el("td", bytes(members.reduce((sum, d) => sum + d.item.bytes, 0)), "num"),
+      el("td", members[0].item.risk, `risk risk-${members[0].item.risk}`),
+      el("td", action, `action action-${action}`),
+      el("td", "", "ai"),
+    );
+    focusable(row, () => {
+      focusedId = group.id;
+      focusRow(row, () => renderGroupDetails(r));
+    });
+    return row;
+  };
+  const rows = cleanRows(items);
+  for (const r of rows) {
+    if (r.item) { tbody.append(itemRow(r.item, false)); continue; }
+    tbody.append(groupRow(r));
+    if (expanded.has(r.group.id)) for (const d of r.members) tbody.append(itemRow(d, true));
   }
+  const focusedGroup = rows.find((r) => r.group && r.group.id === focusedId);
   const focused = items.find((d) => d.item.id === focusedId);
-  if (focused) renderDetails(focused);
+  if (focusedGroup) renderGroupDetails(focusedGroup);
+  else if (focused) renderDetails(focused);
   else $("details").replaceChildren(el("p", "Select a row (click, or Tab and Enter) to see why raccoon decided what it did.", "muted"));
   const docker = scan && scan.docker;
   $("docker").hidden = !(docker && docker.status === "ok" && docker.reclaimable_bytes > 0);
@@ -274,6 +382,24 @@ function renderClean() {
     $("docker").textContent = `Docker: up to ${bytes(docker.reclaimable_bytes)} can be freed with \`${docker.command}\` (stopped containers, unused networks, dangling images, build cache; volumes are kept). raccoon only read Docker's usage; running it is up to you.`;
   }
   updateTotals();
+}
+
+function renderGroupDetails({ group, members }) {
+  const counts = {};
+  for (const d of members) counts[d.action] = (counts[d.action] || 0) + 1;
+  const actions = Object.keys(counts).length === 1
+    ? `${members[0].action} \u00b7 all ${members.length}`
+    : ["auto", "ask", "never"].filter((a) => counts[a]).map((a) => `${a} ${counts[a]}`).join(" \u00b7 ");
+  const files = members.reduce((sum, d) => sum + d.item.files, 0);
+  const newest = Math.max(...members.map((d) => d.item.newest_mtime));
+  const size = members.reduce((sum, d) => sum + d.item.bytes, 0);
+  $("details").replaceChildren(
+    el("p", `${display(group.root)}/\u2026/${baseName(members[0].item.path)} (${plural(members.length, "item")})`, "path strong"),
+    el("p", `Action: ${actions}`),
+    el("p", `${bytes(size)} \u00b7 ${plural(files, "file")} \u00b7 newest ${age(newest)}`),
+    el("p", `Risk: ${members[0].item.risk} \u00b7 rule ${members[0].item.rule_id}`),
+    el("p", "Each item is checked and removed on its own. The checkbox selects every item the policy allows; the name lists them.", "muted"),
+  );
 }
 
 function renderDetails(d) {

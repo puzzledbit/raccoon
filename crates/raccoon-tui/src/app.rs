@@ -14,6 +14,7 @@ use raccoon_core::Session;
 use raccoon_core::config::{Action, RemoveMode};
 use raccoon_core::exec::Actor;
 use raccoon_core::explore::Entry;
+use raccoon_core::group;
 use raccoon_core::journal::{Operation, Outcome, OutcomeKind, operations};
 use raccoon_core::pending::PendingEntry;
 use raccoon_core::plan::{Plan, Selection};
@@ -84,6 +85,25 @@ pub struct Row {
     pub item: Item,
     pub action: Action,
     pub reason: String,
+}
+
+/// A group of items shown as one row (see `raccoon_core::group`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub id: String,
+    pub root: PathBuf,
+    /// Indexes into `rows` of the visible members, largest first.
+    pub members: Vec<usize>,
+}
+
+/// One line of the item pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    Item(usize),
+    /// Index into `App::groups`.
+    Group(usize),
+    /// A member of an expanded group: indexes into `rows` and `groups`.
+    Member(usize, usize),
 }
 
 /// A destructive operation waiting for the human to press `y`.
@@ -279,6 +299,8 @@ pub struct App {
     pub category: Option<Category>,
     pub cursor: usize,
     pub selected: BTreeSet<String>,
+    /// Ids of the groups whose members are listed.
+    pub expanded: HashSet<String>,
     pub filter: String,
     pub sort: Sort,
     pub modal: Option<Modal>,
@@ -303,7 +325,8 @@ pub struct App {
     pub advisor_factory: AdvisorFactory,
     // Derived data, recomputed by `refresh` instead of on every frame.
     categories: Vec<CategoryRow>,
-    visible: Vec<usize>,
+    visible: Vec<Line>,
+    groups: Vec<GroupRow>,
     decision: Option<Decision>,
 }
 
@@ -321,6 +344,7 @@ impl App {
             category: None,
             cursor: 0,
             selected: BTreeSet::new(),
+            expanded: HashSet::new(),
             filter: String::new(),
             sort: Sort::Size,
             modal: None,
@@ -341,6 +365,7 @@ impl App {
             advisor_factory: configured_advisor,
             categories: Vec::new(),
             visible: Vec::new(),
+            groups: Vec::new(),
             decision: None,
         };
         app.reload_pending();
@@ -355,9 +380,23 @@ impl App {
         &self.categories
     }
 
-    /// Indexes into `rows` shown in the item pane, in display order.
-    pub fn visible(&self) -> &[usize] {
+    /// The lines of the item pane, in display order.
+    pub fn visible(&self) -> &[Line] {
         &self.visible
+    }
+
+    pub fn groups(&self) -> &[GroupRow] {
+        &self.groups
+    }
+
+    /// Indexes into `rows` of every item that passes the category and
+    /// filter, including members of collapsed groups.
+    pub fn visible_items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.visible.iter().flat_map(move |line| match *line {
+            Line::Item(i) => vec![i],
+            Line::Group(g) => self.groups[g].members.clone(),
+            Line::Member(..) => Vec::new(),
+        })
     }
 
     pub fn category_index(&self) -> usize {
@@ -367,8 +406,31 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// The highlighted item; `None` on a group line.
     pub fn current(&self) -> Option<&Row> {
-        self.visible.get(self.cursor).map(|&i| &self.rows[i])
+        match self.visible.get(self.cursor)? {
+            Line::Item(i) | Line::Member(i, _) => Some(&self.rows[*i]),
+            Line::Group(_) => None,
+        }
+    }
+
+    /// The highlighted group line.
+    pub fn current_group(&self) -> Option<&GroupRow> {
+        match self.visible.get(self.cursor)? {
+            Line::Group(g) => Some(&self.groups[*g]),
+            _ => None,
+        }
+    }
+
+    /// Ids of a group's members that the policy does not refuse.
+    pub fn selectable(&self, group: &GroupRow) -> Vec<String> {
+        group
+            .members
+            .iter()
+            .map(|&i| &self.rows[i])
+            .filter(|r| r.action != Action::Never)
+            .map(|r| r.item.id.clone())
+            .collect()
     }
 
     /// The full decision trace for the highlighted item.
@@ -391,7 +453,7 @@ impl App {
         if !self.categories.iter().any(|c| c.category == self.category) {
             self.category = None;
         }
-        self.visible = self.compute_visible();
+        (self.visible, self.groups) = self.compute_visible();
         self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
         self.refresh_decision();
     }
@@ -430,30 +492,87 @@ impl App {
         std::iter::once(all).chain(by).collect()
     }
 
-    fn compute_visible(&self) -> Vec<usize> {
+    fn compute_visible(&self) -> (Vec<Line>, Vec<GroupRow>) {
         let needle = self.filter.to_lowercase();
-        let mut idx: Vec<usize> = (0..self.rows.len())
+        let hit = |p: &Path| p.to_string_lossy().to_lowercase().contains(&needle);
+        let shown: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
-                let row = &self.rows[i];
-                self.category.is_none_or(|c| row.item.category == c)
+                let item = &self.rows[i].item;
+                self.category.is_none_or(|c| item.category == c)
                     && (needle.is_empty()
-                        || row
-                            .item
-                            .path
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&needle))
+                        || hit(&item.path)
+                        || item.group.as_ref().is_some_and(|g| hit(&g.root)))
             })
             .collect();
-        let key = |i: &usize| &self.rows[*i];
-        match self.sort {
-            Sort::Size => idx.sort_by_key(|i| std::cmp::Reverse(key(i).item.bytes)),
-            Sort::Age => idx.sort_by_key(|i| key(i).item.newest_mtime),
-            Sort::Risk => {
-                idx.sort_by_key(|i| (key(i).item.risk, std::cmp::Reverse(key(i).item.bytes)));
+        // A group shows all its members when any of them matches.
+        let matched: HashSet<&str> = shown
+            .iter()
+            .filter_map(|&i| self.rows[i].item.group.as_ref().map(|g| g.id.as_str()))
+            .collect();
+        let shown: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| {
+                let item = &self.rows[i].item;
+                shown.binary_search(&i).is_ok()
+                    || (self.category.is_none_or(|c| item.category == c)
+                        && item
+                            .group
+                            .as_ref()
+                            .is_some_and(|g| matched.contains(g.id.as_str())))
+            })
+            .collect();
+
+        let mut groups: Vec<GroupRow> = Vec::new();
+        let mut units: Vec<Line> = Vec::new();
+        for row in group::rows(shown.iter().map(|&i| &self.rows[i].item)) {
+            match row {
+                group::Row::Single(k) => units.push(Line::Item(shown[k])),
+                // A group the filter or a removal left with one item is
+                // just that item.
+                group::Row::Group { members, .. } if members.len() == 1 => {
+                    units.push(Line::Item(shown[members[0]]));
+                }
+                group::Row::Group { group, members } => {
+                    let mut members: Vec<usize> = members.into_iter().map(|k| shown[k]).collect();
+                    members.sort_by_key(|&i| std::cmp::Reverse(self.rows[i].item.bytes));
+                    units.push(Line::Group(groups.len()));
+                    groups.push(GroupRow {
+                        id: group.id.clone(),
+                        root: group.root.clone(),
+                        members,
+                    });
+                }
             }
         }
-        idx
+        // Sort keys of a line: a group counts as its total size, its newest
+        // change and its rule's risk.
+        let members = |line: &Line| match *line {
+            Line::Item(i) | Line::Member(i, _) => vec![i],
+            Line::Group(g) => groups[g].members.clone(),
+        };
+        let bytes =
+            |line: &Line| -> u64 { members(line).iter().map(|&i| self.rows[i].item.bytes).sum() };
+        let newest = |line: &Line| {
+            members(line)
+                .iter()
+                .map(|&i| self.rows[i].item.newest_mtime)
+                .max()
+        };
+        let risk = |line: &Line| self.rows[members(line)[0]].item.risk;
+        match self.sort {
+            Sort::Size => units.sort_by_key(|l| std::cmp::Reverse(bytes(l))),
+            Sort::Age => units.sort_by_key(newest),
+            Sort::Risk => units.sort_by_key(|l| (risk(l), std::cmp::Reverse(bytes(l)))),
+        }
+        let mut lines = Vec::with_capacity(units.len());
+        for unit in units {
+            lines.push(unit);
+            if let Line::Group(g) = unit
+                && self.expanded.contains(&groups[g].id)
+            {
+                lines.extend(groups[g].members.iter().map(|&i| Line::Member(i, g)));
+            }
+        }
+        (lines, groups)
     }
 
     // ------------------------------------------------------------ data ----
@@ -668,6 +787,7 @@ impl App {
                 self.refresh();
             }
             KeyCode::Char(' ') => self.toggle_current(),
+            KeyCode::Enter if self.pane == Pane::Items => self.toggle_expanded(),
             KeyCode::Char('a') => self.select_auto(),
             KeyCode::Char('A') => self.selected.clear(),
             KeyCode::Char('d') => self.confirm_remove(),
@@ -690,6 +810,19 @@ impl App {
     }
 
     fn toggle_current(&mut self) {
+        if let Some(group) = self.current_group() {
+            let ids = self.selectable(group);
+            if ids.is_empty() {
+                self.set_status("None of these items will be cleaned; Enter lists them.");
+            } else if ids.iter().all(|id| self.selected.contains(id)) {
+                for id in &ids {
+                    self.selected.remove(id);
+                }
+            } else {
+                self.selected.extend(ids);
+            }
+            return;
+        }
         let Some(row) = self.current() else { return };
         if row.action == Action::Never {
             self.status = format!("This item will not be cleaned: {}", row.reason);
@@ -701,20 +834,57 @@ impl App {
         }
     }
 
+    /// Lists or hides a group's members. On a member line it closes the
+    /// member's group and moves to the group's line.
+    fn toggle_expanded(&mut self) {
+        let Some(&line) = self.visible.get(self.cursor) else {
+            return;
+        };
+        let (g, closing_from_member) = match line {
+            Line::Group(g) => (g, false),
+            Line::Member(_, g) => (g, true),
+            Line::Item(_) => return,
+        };
+        let id = self.groups[g].id.clone();
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id.clone());
+        }
+        self.refresh();
+        if closing_from_member
+            && let Some(at) = self
+                .visible
+                .iter()
+                .position(|l| matches!(l, Line::Group(g) if self.groups[*g].id == id))
+        {
+            self.cursor = at;
+            self.refresh_decision();
+        }
+    }
+
     /// Selects every visible item the policy allows without asking.
     fn select_auto(&mut self) {
-        for &i in &self.visible {
-            let row = &self.rows[i];
-            if row.action == Action::Auto {
-                self.selected.insert(row.item.id.clone());
-            }
-        }
+        let auto: Vec<String> = self
+            .visible_items()
+            .map(|i| &self.rows[i])
+            .filter(|r| r.action == Action::Auto)
+            .map(|r| r.item.id.clone())
+            .collect();
+        self.selected.extend(auto);
     }
 
     /// Opens the confirmation for the selection, or for the highlighted
     /// item when nothing is selected.
     fn confirm_remove(&mut self) {
-        let ids: Vec<String> = if self.selected.is_empty() {
+        let ids: Vec<String> = if self.selected.is_empty()
+            && let Some(group) = self.current_group()
+        {
+            let ids = self.selectable(group);
+            if ids.is_empty() {
+                self.set_status("None of these items will be cleaned.");
+                return;
+            }
+            ids
+        } else if self.selected.is_empty() {
             match self.current() {
                 Some(row) if row.action != Action::Never => vec![row.item.id.clone()],
                 Some(row) => {
@@ -735,9 +905,8 @@ impl App {
             .filter(|r| ids.contains(&r.item.id))
             .collect();
         let visible: HashSet<&String> = self
-            .visible
-            .iter()
-            .map(|&i| &self.rows[i].item.id)
+            .visible_items()
+            .map(|i| &self.rows[i].item.id)
             .collect();
         let hidden = chosen
             .iter()
@@ -961,9 +1130,8 @@ impl App {
 
     /// Items worth asking about: visible and not refused by the policy.
     fn suggestion_candidates(&self) -> Vec<&Item> {
-        self.visible
-            .iter()
-            .map(|&i| &self.rows[i])
+        self.visible_items()
+            .map(|i| &self.rows[i])
             .filter(|r| r.action != Action::Never)
             .map(|r| &r.item)
             .collect()

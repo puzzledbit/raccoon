@@ -87,6 +87,10 @@ pub struct Rule {
     /// still protects the item. Built-in rules only.
     #[serde(skip)]
     pub managed_git: &'static [&'static str],
+    /// Many small items of this rule in one project are shown as one
+    /// group (see `group`). Built-in rules only.
+    #[serde(skip)]
+    pub group: bool,
 }
 
 impl Rule {
@@ -205,6 +209,7 @@ fn known(
             path: path.to_owned(),
         },
         managed_git: &[],
+        group: false,
     }
 }
 
@@ -227,6 +232,7 @@ fn artifact(
             markers: markers.iter().map(|m| (*m).to_owned()).collect(),
         },
         managed_git: &[],
+        group: false,
     }
 }
 
@@ -351,14 +357,18 @@ pub fn builtin() -> Vec<Rule> {
             PY_MARKERS,
             "Python virtualenv; reinstall packages to restore",
         ),
-        artifact(
-            "pycache",
-            C::Python,
-            Regen,
-            "__pycache__",
-            &[],
-            "Python bytecode cache",
-        ),
+        // One per package directory, so a project has dozens.
+        Rule {
+            group: true,
+            ..artifact(
+                "pycache",
+                C::Python,
+                Regen,
+                "__pycache__",
+                &[],
+                "Python bytecode cache",
+            )
+        },
         artifact(
             "pytest-cache",
             C::Python,

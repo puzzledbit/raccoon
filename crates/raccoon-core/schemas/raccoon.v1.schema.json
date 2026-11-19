@@ -196,6 +196,23 @@
         "unreadable": {
           "type": "integer",
           "minimum": 0
+        },
+        "group": {
+          "description": "Present when the item is shown in a group with other items of its rule in one project. Pass the group id wherever item ids are accepted to select every member the policy does not refuse.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^g-[0-9a-f]{12}$"
+            },
+            "root": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "root"
+          ]
         }
       },
       "required": [

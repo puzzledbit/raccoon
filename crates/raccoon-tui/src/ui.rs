@@ -19,7 +19,7 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DialogLine, Modal, Pane, View, outcome_summary};
+use crate::app::{App, DialogLine, GroupRow, Line as ItemLine, Modal, Pane, View, outcome_summary};
 
 /// The smallest terminal the layout is designed for.
 pub const MIN_WIDTH: u16 = 80;
@@ -187,6 +187,16 @@ fn status_line(app: &App) -> String {
 
 fn key_hints(app: &App) -> &'static str {
     match app.view {
+        View::Clean
+            if app
+                .current_group()
+                .is_some_and(|g| app.expanded.contains(&g.id)) =>
+        {
+            " enter hide items  space select all  a auto  d remove  s ask AI  r scan  ? help"
+        }
+        View::Clean if app.current_group().is_some() => {
+            " enter list items  space select all  a auto  d remove  s ask AI  r scan  ? help"
+        }
         View::Clean => {
             " space select  a auto  d remove  s ask AI  r scan  / filter  ? help  q quit"
         }
@@ -346,10 +356,11 @@ fn empty_items_text(app: &App) -> Option<&'static str> {
 fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let focused = app.pane == Pane::Items;
     let visible = app.visible();
+    let shown = app.visible_items().count();
     let title = match (app.advised_by, app.ai_experimental) {
-        (Some(by), true) => format!("Items ({}) · AI: {by}, experimental", visible.len()),
-        (Some(by), false) => format!("Items ({}) · AI: {by}", visible.len()),
-        (None, _) => format!("Items ({})", visible.len()),
+        (Some(by), true) => format!("Items ({shown}) · AI: {by}, experimental"),
+        (Some(by), false) => format!("Items ({shown}) · AI: {by}"),
+        (None, _) => format!("Items ({shown})"),
     };
     if let Some(text) = empty_items_text(app) {
         frame.render_widget(
@@ -376,44 +387,17 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let risk_width = if ai_letter { 6 } else { 14 };
     let path_width =
         usize::from(area.width).saturating_sub(3 + 10 + risk_width + 6 + ai_width + gaps + 2);
+    let cols = Columns {
+        ai,
+        ai_letter,
+        path_width,
+    };
     let rows: Vec<TableRow> = visible
         .iter()
-        .map(|&i| {
-            let row = &app.rows[i];
-            let mark = if row.action == Action::Never {
-                " - "
-            } else if app.selected.contains(&row.item.id) {
-                "[x]"
-            } else {
-                "[ ]"
-            };
-            let mut cells = vec![
-                Cell::from(mark),
-                right(human_bytes(row.item.bytes)),
-                Cell::from(Span::styled(
-                    if ai_letter {
-                        short_risk(row.item.risk)
-                    } else {
-                        row.item.risk.as_str()
-                    },
-                    theme.risk(row.item.risk),
-                )),
-                Cell::from(Span::styled(
-                    serde_name(&row.action),
-                    theme.action(row.action),
-                )),
-            ];
-            if ai {
-                let verdict = match app.suggestions.get(&row.item.id) {
-                    Some(s) if ai_letter => serde_name(&s.verdict)[..1].to_owned(),
-                    Some(s) => serde_name(&s.verdict),
-                    None if app.unanswered.contains(&row.item.id) => "-".to_owned(),
-                    None => String::new(),
-                };
-                cells.push(Cell::from(verdict));
-            }
-            cells.push(Cell::from(tail(&app.show(&row.item.path), path_width)));
-            TableRow::new(cells)
+        .map(|line| match *line {
+            ItemLine::Group(g) => group_row(app, &app.groups()[g], theme, cols),
+            ItemLine::Item(i) => item_row(app, i, false, theme, cols),
+            ItemLine::Member(i, _) => item_row(app, i, true, theme, cols),
         })
         .collect();
     let mut header = vec![
@@ -443,6 +427,191 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     frame.render_stateful_widget(table, area, &mut state);
 }
 
+/// Column layout of the item pane.
+#[derive(Clone, Copy)]
+struct Columns {
+    ai: bool,
+    ai_letter: bool,
+    path_width: usize,
+}
+
+impl Columns {
+    const fn risk(self, risk: Risk) -> &'static str {
+        if self.ai_letter {
+            short_risk(risk)
+        } else {
+            risk.as_str()
+        }
+    }
+}
+
+/// An item's line; a group member is indented under its group.
+fn item_row(app: &App, i: usize, member: bool, theme: Theme, cols: Columns) -> TableRow<'static> {
+    let row = &app.rows[i];
+    let mark = if row.action == Action::Never {
+        " - "
+    } else if app.selected.contains(&row.item.id) {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let mut cells = vec![
+        Cell::from(mark),
+        right(human_bytes(row.item.bytes)),
+        Cell::from(Span::styled(
+            cols.risk(row.item.risk),
+            theme.risk(row.item.risk),
+        )),
+        Cell::from(Span::styled(
+            serde_name(&row.action),
+            theme.action(row.action),
+        )),
+    ];
+    if cols.ai {
+        let verdict = match app.suggestions.get(&row.item.id) {
+            Some(s) if cols.ai_letter => serde_name(&s.verdict)[..1].to_owned(),
+            Some(s) => serde_name(&s.verdict),
+            None if app.unanswered.contains(&row.item.id) => "-".to_owned(),
+            None => String::new(),
+        };
+        cells.push(Cell::from(verdict));
+    }
+    let path = app.show(&row.item.path);
+    cells.push(Cell::from(if member {
+        format!("  {}", tail(&path, cols.path_width.saturating_sub(2)))
+    } else {
+        tail(&path, cols.path_width)
+    }));
+    TableRow::new(cells)
+}
+
+/// A group's line: a summary of its visible members.
+fn group_row(app: &App, group: &GroupRow, theme: Theme, cols: Columns) -> TableRow<'static> {
+    let path_width = cols.path_width;
+    let members: Vec<&crate::app::Row> = group.members.iter().map(|&i| &app.rows[i]).collect();
+    let ids = app.selectable(group);
+    let chosen = ids.iter().filter(|id| app.selected.contains(*id)).count();
+    let mark = if ids.is_empty() {
+        " - "
+    } else if chosen == ids.len() {
+        "[x]"
+    } else if chosen > 0 {
+        "[~]"
+    } else {
+        "[ ]"
+    };
+    let first = members[0];
+    let action = uniform_action(&members).map_or_else(
+        || Span::raw("mixed"),
+        |a| Span::styled(serde_name(&a), theme.action(a)),
+    );
+    let mut cells = vec![
+        Cell::from(mark),
+        right(human_bytes(members.iter().map(|r| r.item.bytes).sum())),
+        Cell::from(Span::styled(
+            cols.risk(first.item.risk),
+            theme.risk(first.item.risk),
+        )),
+        Cell::from(action),
+    ];
+    if cols.ai {
+        cells.push(Cell::from(""));
+    }
+    let arrow = if app.expanded.contains(&group.id) {
+        "▾"
+    } else {
+        "▸"
+    };
+    // The folder name and count say what it is; the project may be cut.
+    // Narrow panes drop the folder name so the project stays readable (the
+    // details pane names both).
+    let label = if path_width < 40 {
+        format!("{arrow} ×{} ", members.len())
+    } else {
+        format!(
+            "{arrow} {} ×{} · ",
+            dir_name(&first.item.path),
+            members.len()
+        )
+    };
+    let root = tail(
+        &app.show(&group.root),
+        path_width.saturating_sub(label.width()),
+    );
+    cells.push(Cell::from(head(&format!("{label}{root}"), path_width)));
+    TableRow::new(cells).style(Style::new().add_modifier(Modifier::BOLD))
+}
+
+/// The members' action when they all agree.
+fn uniform_action(members: &[&crate::app::Row]) -> Option<Action> {
+    let first = members.first()?.action;
+    members.iter().all(|r| r.action == first).then_some(first)
+}
+
+fn dir_name(path: &std::path::Path) -> String {
+    sanitize_display(
+        &path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
+}
+
+fn group_details(app: &App, group: &GroupRow, theme: Theme) -> Vec<Line<'static>> {
+    let members: Vec<&crate::app::Row> = group.members.iter().map(|&i| &app.rows[i]).collect();
+    let first = &members[0].item;
+    let bytes: u64 = members.iter().map(|r| r.item.bytes).sum();
+    let files: u64 = members.iter().map(|r| r.item.files).sum();
+    let newest = members
+        .iter()
+        .map(|r| r.item.newest_mtime)
+        .max()
+        .unwrap_or(0);
+    let mut actions: Vec<Span> = vec![Span::raw("Action: ")];
+    if let Some(a) = uniform_action(&members) {
+        actions.push(Span::styled(serde_name(&a), theme.action(a)));
+        actions.push(Span::raw(format!(" · all {}", members.len())));
+    } else {
+        for a in [Action::Auto, Action::Ask, Action::Never] {
+            let k = members.iter().filter(|r| r.action == a).count();
+            if k > 0 {
+                if actions.len() > 1 {
+                    actions.push(Span::raw(" · "));
+                }
+                actions.push(Span::styled(
+                    format!("{} {k}", serde_name(&a)),
+                    theme.action(a),
+                ));
+            }
+        }
+    }
+    let rule = app.session.catalog.get(&first.rule_id);
+    vec![
+        Line::from(format!(
+            "{}/…/{} ({})",
+            app.show(&group.root),
+            dir_name(&first.path),
+            count(members.len())
+        )),
+        Line::from(actions),
+        Line::from(format!(
+            "{} · {} · newest {}",
+            human_bytes(bytes),
+            count_word(usize::try_from(files).unwrap_or(usize::MAX), "file"),
+            age_text(app.now, newest)
+        )),
+        Line::from(vec![
+            Span::raw("Risk: "),
+            Span::styled(first.risk.as_str(), theme.risk(first.risk)),
+            Span::raw(format!(
+                " · {}",
+                rule.map_or(first.rule_id.clone(), |r| sanitize_display(&r.description))
+            )),
+        ]),
+        Line::from("Each item is checked and removed on its own."),
+    ]
+}
+
 /// Six-column risk labels for narrow terminals.
 const fn short_risk(risk: Risk) -> &'static str {
     match risk {
@@ -462,6 +631,15 @@ fn age_text(now: i64, mtime: i64) -> String {
 }
 
 fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow: bool) {
+    if let Some(group) = app.current_group() {
+        frame.render_widget(
+            Paragraph::new(group_details(app, group, theme))
+                .wrap(Wrap { trim: false })
+                .block(block("Details", false, theme)),
+            area,
+        );
+        return;
+    }
     let Some(row) = app.current() else {
         frame.render_widget(
             Paragraph::new("Select an item to see why raccoon would or would not clean it.")
@@ -800,7 +978,11 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("j/k ↑/↓", "move; g/G top/bottom; PgUp/PgDn page"),
     ("h/l tab", "focus categories / items"),
-    ("space a A", "select an item / every auto item / clear"),
+    (
+        "space a A",
+        "select an item or group / every auto item / clear",
+    ),
+    ("enter", "list or hide the items of a group (▸)"),
     ("d", "remove the selection (or the highlighted item)"),
     ("y", "confirm in a dialog; any other key cancels"),
     (
@@ -817,6 +999,7 @@ const GLOSSARY: &[&str] = &[
     "rebuild; review may hold your data. Action: auto is removed without",
     "asking, ask needs you, never is kept. ≈ sizes are estimates.",
     "Narrow lists: regen/redown/review; AI c/k/r = clean/keep/review.",
+    "Groups (▸): [~] some items selected; mixed = their actions differ.",
 ];
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {

@@ -40,6 +40,8 @@ raccoon restore              # put trashed items back
 - **Re-validated at apply time.** Each plan item is re-matched against its rule, checked against the protections, compared with the directory identity recorded at scan time, and re-decided under the current policy. Plans are hash-sealed.
 - **Reversible by default.** Regenerable items are deleted; everything else goes to the system trash, and `raccoon restore` brings it back. Every operation is journaled (`raccoon history`).
 
+**Groups.** Python's `__pycache__` folders come one per package, so a project or a virtualenv has dozens. raccoon shows those of one project (the nearest folder with `.git`, `pyproject.toml`, `setup.py`, `setup.cfg` or `pyvenv.cfg`) as one row, in `raccoon scan`, the TUI and the web UI. A group's ID (`g-…`) works wherever item IDs do, for example `raccoon plan --id g-…`; it selects every member the policy does not refuse. Each member is still checked, removed and journaled on its own, and `--json` lists every item with its `group`.
+
 Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
 
 **Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI and MCP, not yet the TUI) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
@@ -50,7 +52,7 @@ Scanning never reads file contents and never descends into cloud-only (iCloud "d
 
 Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, switched with `1`–`4`:
 
-- **Clean**: categories, items and a details pane that explains each decision. `space` selects, `a` selects every `auto` item, and `d` removes the selection (or the highlighted item). The confirmation groups items by "delete permanently" and "move to Trash", shows the total, and is accepted only by a plain `y` typed after it appears; keys typed earlier and pasted text are ignored.
+- **Clean**: categories, items and a details pane that explains each decision. `space` selects (on a group row, all of its items), `enter` lists or hides a group's items, `a` selects every `auto` item, and `d` removes the selection (or the highlighted item). The confirmation groups items by "delete permanently" and "move to Trash", shows the total, and is accepted only by a plain `y` typed after it appears; keys typed earlier and pasted text are ignored.
 - **Explore**: browse directories by size, read-only.
 - **Pending**: approve (`d`) or reject (`x`) items that agents queued.
 - **History**: past operations and the items they touched; `u` puts trashed items back.

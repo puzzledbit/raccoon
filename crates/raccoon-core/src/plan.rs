@@ -49,7 +49,7 @@ pub enum Selection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
-    #[error("unknown item id {0}")]
+    #[error("unknown item or group id {0}; ids come from the latest scan with the same options")]
     UnknownId(String),
     #[error("item {0} is refused by policy and cannot be planned")]
     Refused(String),
@@ -66,6 +66,36 @@ pub enum PlanError {
         path: PathBuf,
         source: std::io::Error,
     },
+}
+
+/// The items an id stands for: one item, or the members of a group that
+/// the policy does not refuse. Refused when nothing is left.
+fn resolve<'a>(
+    decided: &[(&'a Item, Action)],
+    id: &str,
+) -> Result<Vec<(&'a Item, Action)>, PlanError> {
+    if let Some((item, action)) = decided.iter().find(|(i, _)| i.id == id) {
+        if *action == Action::Never {
+            return Err(PlanError::Refused(id.to_owned()));
+        }
+        return Ok(vec![(*item, *action)]);
+    }
+    let members: Vec<_> = decided
+        .iter()
+        .filter(|(i, _)| i.group.as_ref().is_some_and(|g| g.id == id))
+        .collect();
+    if members.is_empty() {
+        return Err(PlanError::UnknownId(id.to_owned()));
+    }
+    let allowed: Vec<_> = members
+        .into_iter()
+        .filter(|(_, a)| *a != Action::Never)
+        .map(|(i, a)| (*i, *a))
+        .collect();
+    if allowed.is_empty() {
+        return Err(PlanError::Refused(id.to_owned()));
+    }
+    Ok(allowed)
 }
 
 impl Plan {
@@ -93,19 +123,15 @@ impl Plan {
                 .collect(),
             Selection::Ids(ids) => {
                 let mut seen = HashSet::new();
-                ids.iter()
-                    .filter(|id| seen.insert(id.as_str()))
-                    .map(|id| {
-                        let (item, action) = decided
-                            .iter()
-                            .find(|(i, _)| &i.id == id)
-                            .ok_or_else(|| PlanError::UnknownId(id.clone()))?;
-                        if *action == Action::Never {
-                            return Err(PlanError::Refused(id.clone()));
+                let mut chosen = Vec::new();
+                for id in ids {
+                    for (item, action) in resolve(&decided, id)? {
+                        if seen.insert(item.id.as_str()) {
+                            chosen.push((item, action));
                         }
-                        Ok((*item, *action))
-                    })
-                    .collect::<Result<_, _>>()?
+                    }
+                }
+                chosen
             }
         };
         let items: Vec<PlanItem> = chosen
@@ -224,6 +250,65 @@ mod tests {
             Plan::build(&env, &config, &policy, &items, &unknown, now),
             Err(PlanError::UnknownId(_))
         ));
+    }
+
+    #[test]
+    fn group_ids_stand_for_their_members() {
+        let (_d, env, config, decisions) = setup();
+        let policy = Policy::new(&env, &config, &decisions).unwrap();
+        let group = crate::group::GroupRef {
+            id: "g-000000000001".to_owned(),
+            root: env.home.join("app"),
+        };
+        let member = |name: &str| Item {
+            group: Some(group.clone()),
+            ..item(&env, name, Risk::Regenerable)
+        };
+        let mut items = vec![
+            member("app/a/__pycache__"),
+            member("app/b/__pycache__"),
+            // Refused by protection, so the group skips it.
+            member(".ssh/__pycache__"),
+            item(&env, "c/target", Risk::Regenerable),
+        ];
+        let now = 1_000_000_000;
+        let ids = |ids: &[&str]| Selection::Ids(ids.iter().map(|s| (*s).to_owned()).collect());
+        let build =
+            |items: &[Item], sel: &Selection| Plan::build(&env, &config, &policy, items, sel, now);
+
+        let plan = build(&items, &ids(&[&group.id, &items[0].id.clone()])).unwrap();
+        let got: Vec<&str> = plan.items.iter().map(|p| p.item.id.as_str()).collect();
+        assert_eq!(got, [items[0].id.as_str(), items[1].id.as_str()]);
+
+        items.drain(..2);
+        assert!(matches!(
+            build(&items, &ids(&[&group.id])),
+            Err(PlanError::Refused(_))
+        ));
+        assert!(matches!(
+            build(&items, &ids(&["g-ffffffffffff"])),
+            Err(PlanError::UnknownId(_))
+        ));
+    }
+
+    #[test]
+    fn ungrouped_items_serialize_as_before() {
+        let (_d, env, config, decisions) = setup();
+        let policy = Policy::new(&env, &config, &decisions).unwrap();
+        let items = vec![item(&env, "a/target", Risk::Regenerable)];
+        let plan = Plan::build(&env, &config, &policy, &items, &Selection::All, 1).unwrap();
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(!text.contains("\"group\""), "{text}");
+        // An item without the field (an older file) still reads.
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            value["items"][0]["item"]
+                .as_object_mut()
+                .unwrap()
+                .remove("group")
+                .is_none()
+        );
+        assert_eq!(Plan::from_json(&env, &value.to_string()).unwrap(), plan);
     }
 
     #[test]

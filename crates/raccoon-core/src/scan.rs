@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::env::Env;
 use crate::git::{self, GitStatus};
+use crate::group::{self, GroupRef};
 use crate::protect;
 use crate::rules::{Catalog, Category, Risk, Rule, markers_present};
 use crate::size::{self, Progress};
@@ -97,6 +98,10 @@ pub struct Item {
     pub foreign_mounts: u64,
     /// Entries that could not be read while measuring.
     pub unreadable: u64,
+    /// Set by the scan when this item is shown in a group; never part of
+    /// the checks before removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupRef>,
 }
 
 #[cfg(test)]
@@ -123,6 +128,7 @@ impl Item {
             contains_git: false,
             foreign_mounts: 0,
             unreadable: 0,
+            group: None,
         }
     }
 }
@@ -269,6 +275,7 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
     items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     let mut seen = HashSet::new();
     items.retain(|i| seen.insert(i.id.clone()));
+    group::assign(&mut items, catalog, &roots, &env.home);
     warnings.sort_by(|a, b| a.path.cmp(&b.path));
     ScanReport {
         roots,
@@ -312,6 +319,7 @@ fn measure_item(
         contains_git: usage.contains_git,
         foreign_mounts: usage.foreign_mounts,
         unreadable: usage.unreadable,
+        group: None,
     })
 }
 

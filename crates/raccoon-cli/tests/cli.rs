@@ -709,3 +709,66 @@ fn the_web_ui_does_not_start_for_an_agent() {
     assert_eq!(doc["code"], "not_human");
     assert!(doc["error"].as_str().unwrap().contains("terminal"), "{doc}");
 }
+
+#[test]
+fn pycache_folders_are_grouped_per_project() {
+    let home = Home::new();
+    let small = |rel: &str| {
+        let p = home.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"x").unwrap();
+    };
+    for project in ["a", "b", "c"] {
+        small(&format!("code/{project}/pyproject.toml"));
+        for pkg in 0..10 {
+            small(&format!("code/{project}/pkg{pkg}/__pycache__/m.pyc"));
+        }
+    }
+    small("loose/__pycache__/m.pyc");
+
+    let (scan, code) = home.json(&["scan", "--min-size", "0"]);
+    assert_eq!(code, 0);
+    let items = scan["items"].as_array().unwrap();
+    assert_eq!(items.len(), 31, "--json keeps one entry per item");
+    let mut groups: Vec<&str> = items
+        .iter()
+        .filter_map(|d| d["item"]["group"]["id"].as_str())
+        .collect();
+    groups.dedup();
+    assert_eq!(groups.len(), 3);
+    let lone = items
+        .iter()
+        .find(|d| d["item"]["path"].as_str().unwrap().contains("loose"))
+        .unwrap();
+    assert!(lone["item"].get("group").is_none());
+
+    let out = home
+        .cmd()
+        .args(["scan", "--min-size", "0"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let rows: Vec<&str> = text.lines().filter(|l| l.contains("pycache")).collect();
+    assert_eq!(rows.len(), 4, "{text}");
+    assert!(text.contains("/…/__pycache__ (10 items)"), "{text}");
+    assert!(text.contains("raccoon plan --id <group ID>"), "{text}");
+
+    // A group id selects its members; each is removed and journaled alone.
+    let group = items
+        .iter()
+        .find(|d| d["item"]["path"].as_str().unwrap().contains("code/b/"))
+        .unwrap()["item"]["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (plan, code) = home.json(&["plan", "--min-size", "0", "--id", &group]);
+    assert_eq!(code, 0, "{plan}");
+    assert_eq!(plan["plan"]["items"].as_array().unwrap().len(), 10);
+    let (report, code) = home.json(&["apply", plan["plan_path"].as_str().unwrap()]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["counts"]["deleted"], 10);
+    assert_eq!(report["results"].as_array().unwrap().len(), 10);
+    assert!(!home.path().join("code/b/pkg3/__pycache__").exists());
+    assert!(home.path().join("code/a/pkg3/__pycache__").exists());
+    assert!(home.path().join("loose/__pycache__").exists());
+}
