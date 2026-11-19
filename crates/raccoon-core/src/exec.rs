@@ -59,8 +59,8 @@ impl ApplyReport {
             .collect()
     }
 
-    /// The `apply` document: this report plus, when items were queued, what
-    /// to tell the human.
+    /// The `apply` document includes approval instructions for items that
+    /// were queued or would be queued by a real apply.
     pub fn document(&self) -> ApplyDocument<'_> {
         let queued = self.ids(OutcomeKind::NeedsApproval);
         let next = (!queued.is_empty()).then(|| NextStep {

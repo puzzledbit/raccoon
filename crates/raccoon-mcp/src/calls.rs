@@ -160,7 +160,7 @@ pub struct HistoryInput {
 const DEFAULT_MIN_SIZE: u64 = 1024 * 1024;
 const MAX_LIMIT: usize = 500;
 /// Live plans kept per process; making more evicts the oldest.
-const MAX_PLANS: usize = 64;
+pub(crate) const MAX_PLANS: usize = 64;
 
 // --------------------------------------------------------------- calls ----
 
@@ -185,6 +185,31 @@ pub struct Calls {
     state: Mutex<State>,
     /// The docker program a full scan asks; tests replace it.
     docker: PathBuf,
+}
+
+pub(crate) struct PlanReservation<'a> {
+    calls: &'a Calls,
+    entry: Option<(Plan, Instant)>,
+}
+
+impl PlanReservation<'_> {
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> Instant {
+        self.entry.as_ref().expect("active reservation").1
+    }
+
+    fn consume(mut self) {
+        let (plan, made) = self.entry.take().expect("active reservation");
+        self.calls.finish_plan(plan, made, true);
+    }
+}
+
+impl Drop for PlanReservation<'_> {
+    fn drop(&mut self) {
+        if let Some((plan, made)) = self.entry.take() {
+            self.calls.finish_plan(plan, made, false);
+        }
+    }
 }
 
 impl Calls {
@@ -354,27 +379,50 @@ impl Calls {
         )?;
         self.with_state(|s| {
             s.plans.retain(|_, (p, made)| self.fresh(p, *made));
-            make_room(&mut s.plans, MAX_PLANS);
+            let capacity = MAX_PLANS - s.busy.len();
+            if capacity == 0 {
+                return Err(ToolError::new(
+                    "plan_busy",
+                    "all plan slots are in use; retry after an apply finishes",
+                ));
+            }
+            make_room(&mut s.plans, capacity);
             s.plans.insert(plan.id.clone(), (plan, Instant::now()));
-        });
+            Ok(())
+        })?;
         Ok(doc)
     }
 
     /// Applies a plan this process made, as the agent `client`. A real run
     /// that succeeds uses the plan up, so a second call cannot repeat it; one
     /// that fails (a broken config, a journal write error) leaves it for a
-    /// retry, which is safe because every item is checked again.
+    /// retry with its original expiry. An apply may have already changed
+    /// some items before failing, so the retry checks every item again.
     pub fn apply_plan(&self, input: &ApplyInput, client: &str) -> Result {
-        let (plan, made) = self.take_plan(input)?;
-        let result = self.session().and_then(|session| {
-            session
-                .apply(&plan, &Actor::agent(client), input.dry_run, now())
+        let apply = |plan: &Plan| {
+            self.session()?
+                .apply(plan, &Actor::agent(client), input.dry_run, now())
                 .map_err(ToolError::from)
-        });
-        if let Some(made) = made {
-            self.finish_plan(plan, made, result.is_ok());
-        }
-        document("apply", &result?.document())
+        };
+        let report = if input.dry_run {
+            let (plan, _) = self.take_plan(input)?;
+            apply(&plan)?
+        } else {
+            let reservation = self.reserve_plan(input)?;
+            let (plan, _) = reservation.entry.as_ref().expect("active reservation");
+            let report = apply(plan)?;
+            reservation.consume();
+            report
+        };
+        document("apply", &report.document())
+    }
+
+    fn reserve_plan(&self, input: &ApplyInput) -> Result<PlanReservation<'_>> {
+        let (plan, made) = self.take_plan(input)?;
+        Ok(PlanReservation {
+            calls: self,
+            entry: Some((plan, made.expect("real apply"))),
+        })
     }
 
     /// Looks the plan up for an apply. A real run takes it out and marks it
@@ -438,19 +486,12 @@ impl Calls {
 
     /// Test hook: starts a real apply without finishing it.
     #[cfg(test)]
-    pub fn begin_apply(&self, plan_id: &str) -> (Plan, Instant) {
+    pub fn begin_apply(&self, plan_id: &str) -> PlanReservation<'_> {
         let input = ApplyInput {
             plan_id: plan_id.to_owned(),
             dry_run: false,
         };
-        let (plan, made) = self.take_plan(&input).unwrap();
-        (plan, made.unwrap())
-    }
-
-    /// Test hook: ends an apply started by [`Calls::begin_apply`].
-    #[cfg(test)]
-    pub fn end_apply(&self, plan: Plan, made: Instant, ok: bool) {
-        self.finish_plan(plan, made, ok);
+        self.reserve_plan(&input).unwrap()
     }
 
     pub fn list_pending(&self) -> Result {

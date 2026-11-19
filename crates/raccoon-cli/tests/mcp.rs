@@ -224,6 +224,7 @@ fn invalid_arguments_are_rejected() {
             "unknown field",
         ),
         ("apply_plan", json!({ "plan_id": 5 }), "invalid type"),
+        ("apply_plan", json!({}), "missing field"),
         // Tools without arguments reject them too, so an agent cannot
         // believe it picked a backend.
         ("suggest", json!({ "backend": "claude" }), "unknown field"),

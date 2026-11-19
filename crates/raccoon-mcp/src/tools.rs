@@ -206,34 +206,15 @@ impl Server {
 impl ServerHandler for Server {
     /// Routes calls like the generated handler, except that arguments the
     /// tool cannot parse come back as a `raccoon.v1` `usage` error document,
-    /// like every other failure. rmcp reports them as an error result with
-    /// only a text message; every raccoon tool returns structured content,
-    /// so that shape is recognized and rewritten. An unknown tool stays a
-    /// protocol error.
+    /// like every other failure. The router has already converted the
+    /// decoder's error into a single text block by this point.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let call = ToolCallContext::new(self, request, context);
-        match self.tool_router.call(call).await? {
-            CallToolResponse::Complete(result)
-                if result.is_error == Some(true) && result.structured_content.is_none() =>
-            {
-                let message = result
-                    .content
-                    .first()
-                    .and_then(|c| c.as_text())
-                    .map_or_else(|| "invalid arguments".to_owned(), |t| t.text.clone());
-                Ok(
-                    CallToolResult::structured_error(raccoon_core::schema::error(
-                        "usage", &message,
-                    ))
-                    .into(),
-                )
-            }
-            other => Ok(other),
-        }
+        Ok(argument_usage(self.tool_router.call(call).await?))
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -242,6 +223,25 @@ impl ServerHandler for Server {
         info.instructions = Some(INSTRUCTIONS.to_owned());
         info
     }
+}
+
+fn argument_usage(response: CallToolResponse) -> CallToolResponse {
+    if let CallToolResponse::Complete(result) = &response
+        && result.is_error == Some(true)
+        && result.structured_content.is_none()
+        && let [content] = result.content.as_slice()
+        && let Some(message) = content.as_text()
+        && message
+            .text
+            .starts_with("failed to deserialize parameters:")
+    {
+        return CallToolResult::structured_error(raccoon_core::schema::error(
+            "usage",
+            &message.text,
+        ))
+        .into();
+    }
+    response
 }
 
 pub async fn serve_stdio(server: Server) -> std::io::Result<()> {
@@ -254,4 +254,29 @@ pub async fn serve_stdio(server: Server) -> std::io::Result<()> {
     };
     running.waiting().await.map_err(std::io::Error::other)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::ContentBlock;
+
+    #[test]
+    fn preserves_unrelated_text_and_structured_tool_errors() {
+        for original in [
+            CallToolResult::error(vec![ContentBlock::text("backend unavailable")]),
+            CallToolResult::structured_error(raccoon_core::schema::error(
+                "not_found",
+                "failed to deserialize parameters: unrelated",
+            )),
+        ] {
+            let CallToolResponse::Complete(actual) = argument_usage(original.clone().into()) else {
+                panic!("expected complete response");
+            };
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+        }
+    }
 }

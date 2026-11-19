@@ -739,6 +739,9 @@ fn pycache_folders_are_grouped_per_project() {
         }
     }
     small("loose/__pycache__/m.pyc");
+    for n in 0..2 {
+        small(&format!("loose/__pycache__/{n}.pyc"));
+    }
 
     let (scan, code) = home.json(&["scan", "--min-size", "0"]);
     assert_eq!(code, 0);
@@ -764,6 +767,9 @@ fn pycache_folders_are_grouped_per_project() {
     let text = String::from_utf8(out.stdout).unwrap();
     let rows: Vec<&str> = text.lines().filter(|l| l.contains("pycache")).collect();
     assert_eq!(rows.len(), 4, "{text}");
+    for (row, path) in rows.iter().zip(["code/a/", "code/b/", "code/c/", "loose/"]) {
+        assert!(row.contains(path), "{text}");
+    }
     assert!(text.contains("/…/__pycache__ (10 items)"), "{text}");
     assert!(text.contains("raccoon plan --id <group ID>"), "{text}");
 
@@ -785,4 +791,29 @@ fn pycache_folders_are_grouped_per_project() {
     assert!(!home.path().join("code/b/pkg3/__pycache__").exists());
     assert!(home.path().join("code/a/pkg3/__pycache__").exists());
     assert!(home.path().join("loose/__pycache__").exists());
+}
+
+#[test]
+fn apply_loads_a_sealed_plan_without_a_nonce() {
+    use raccoon_core::plan::Plan;
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    home.projects();
+    let path = home.plan("auto");
+    let mut plan: Plan = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    plan.nonce.clear();
+    plan.id.clear();
+    plan.hash.clear();
+    plan.hash = hex::encode(Sha256::digest(serde_json::to_vec(&plan).unwrap()));
+    plan.id = plan.hash[..12].to_owned();
+    let legacy = serde_json::to_string(&plan).unwrap();
+    assert!(!legacy.contains("\"nonce\""));
+    fs::write(&path, legacy).unwrap();
+
+    let (report, code) = home.json(&["apply", &path, "--dry-run"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["plan_id"], plan.id);
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["results"].as_array().unwrap().len(), 1);
 }

@@ -1793,6 +1793,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "clap_complete",
+ "hex",
  "jsonschema",
  "predicates",
  "raccoon-ai",
@@ -1803,6 +1804,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
 ]
 

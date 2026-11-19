@@ -608,6 +608,13 @@ fn codex_answers_are_kept_only_when_codex_just_answered() {
         // No log, or a log without a finished answer, proves nothing.
         (String::new(), "finished answer"),
         (
+            CLEAN_EVENTS.replace(
+                r#"{"type":"item.completed","item":{"id":"i1""#,
+                r#"{"type":"item.updated","item":{"id":"i1""#,
+            ),
+            "finished answer",
+        ),
+        (
             "{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\n".to_owned(),
             "finished answer",
         ),
@@ -633,6 +640,20 @@ fn codex_answers_are_kept_only_when_codex_just_answered() {
         assert!(err.to_string().contains(expect), "{expect}: {err}");
         assert!(err.to_string().contains("discarded the answer"), "{err}");
         assert!(err.to_string().len() < 400, "untrusted text is capped");
+    }
+}
+
+#[test]
+fn codex_nonzero_exit_discards_complete_or_empty_output() {
+    for events in [CLEAN_EVENTS, ""] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("status"), b"7").unwrap();
+        let (program, _) = codex_emitting(dir.path(), events);
+        let err = CodexCli::with_program(&program, None)
+            .ask("i", "[]", &no_cancel())
+            .unwrap_err();
+        assert_eq!(err.code(), "ai_failed", "{err}");
+        assert!(err.to_string().contains("codex exited with"), "{err}");
     }
 }
 

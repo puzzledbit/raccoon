@@ -139,6 +139,7 @@ fn a_plan_is_used_up_by_a_real_run_but_not_by_a_dry_run() {
     assert_eq!(valid(&dry)["counts"]["dry_run"], 1, "{dry:#}");
     assert!(dry.get("next").is_none());
     assert!(f.env.home.join("code/web/node_modules").exists());
+    assert_ne!(plan(&c, Select::Auto), id, "dry run kept the scan");
 
     apply(&c, &id, false).unwrap();
     let again = apply(&c, &id, false).unwrap_err();
@@ -448,12 +449,22 @@ fn a_failed_apply_can_be_retried_and_a_running_one_is_busy() {
     // the plan back.
     scan_all(&c);
     let id = plan(&c, Select::All);
-    let (held, made) = c.begin_apply(&id);
+    let held = c.begin_apply(&id);
+    let made = held.made();
     let busy = apply(&c, &id, false).unwrap_err();
     assert_eq!(busy.code, "plan_busy");
     assert_eq!(valid(&busy.document())["code"], "plan_busy");
-    c.end_apply(held, made, false);
+    let unwound = std::panic::catch_unwind(|| {
+        let _held = held;
+        panic!("simulated apply unwind");
+    });
+    assert!(unwound.is_err());
     assert!(apply(&c, &id, true).is_ok(), "back after a failure");
+    assert_eq!(
+        c.begin_apply(&id).made(),
+        made,
+        "retry retains original age"
+    );
 }
 
 #[test]
@@ -471,6 +482,29 @@ fn identical_plans_get_different_ids() {
     // reported as changed rather than refused as used.
     let doc = apply(&c, &second, false).unwrap();
     assert_eq!(valid(&doc)["counts"]["changed_since_plan"], 1, "{doc:#}");
+}
+
+#[test]
+fn running_applies_count_toward_plan_capacity() {
+    let f = fixture();
+    let c = calls(&f, PLAN_TTL);
+    scan_all(&c);
+    let ids: Vec<_> = (0..crate::calls::MAX_PLANS)
+        .map(|_| plan(&c, Select::Auto))
+        .collect();
+    let mut reservations: Vec<_> = ids.iter().map(|id| c.begin_apply(id)).collect();
+    scan_all(&c);
+    let err = c.create_plan(PlanInput::default()).unwrap_err();
+    assert_eq!(err.code, "plan_busy");
+
+    drop(reservations.pop());
+    let replacement = plan(&c, Select::Auto);
+    assert_eq!(
+        apply(&c, ids.last().unwrap(), true).unwrap_err().code,
+        "not_found"
+    );
+    assert!(apply(&c, &replacement, true).is_ok());
+    assert_eq!(apply(&c, &ids[0], true).unwrap_err().code, "plan_busy");
 }
 
 #[test]
