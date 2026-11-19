@@ -280,11 +280,26 @@ impl Session {
             // The checks above read the path as text; a symlinked ancestor
             // would send the item somewhere else.
             let parent = entry.path.parent().ok_or("destination has no parent")?;
-            if parent.canonicalize().ok().as_deref() != Some(parent) {
-                return Err(format!(
-                    "{} goes through a symlink",
-                    self.env.display(parent)
-                ));
+            match parent.canonicalize() {
+                Ok(resolved) if resolved == parent => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "{} goes through a symlink",
+                        self.env.display(parent)
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "destination parent {} is missing",
+                        self.env.display(parent)
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot resolve destination parent {}: {e}",
+                        self.env.display(parent)
+                    ));
+                }
             }
             if rule.matches_path(&self.env, &entry.path) {
                 Ok(())
@@ -525,26 +540,77 @@ mod tests {
     }
 
     #[test]
-    fn restore_refuses_destinations_behind_a_symlinked_folder() {
-        let (_d, s) = session();
-        let home = &s.env.home;
-        let trash = s.env.private_trash_dir();
-        fs::create_dir_all(&trash).unwrap();
-        let payload = trash.join("payload");
-        fs::create_dir(&payload).unwrap();
-        // ~/proj/link -> ~/.ssh, with a planted marker so the path matches
-        // the node-modules rule textually.
-        fs::create_dir_all(home.join(".ssh")).unwrap();
-        fs::write(home.join(".ssh/package.json"), b"{}").unwrap();
-        fs::create_dir_all(home.join("proj")).unwrap();
-        std::os::unix::fs::symlink(home.join(".ssh"), home.join("proj/link")).unwrap();
+    fn restore_reports_a_missing_parent_and_can_retry() {
+        for parent in ["proj", "proj/nested"] {
+            let (_dir, s) = session();
+            let target = s.env.home.join(parent).join("node_modules");
+            let payload = record_trashed_node_modules(&s, &target);
+
+            let report = s.restore(Some("op"), &Actor::Human, 2).unwrap();
+            assert_eq!(
+                report.results[0].outcome,
+                crate::restore::RestoreOutcome::NotRestorable {
+                    reason: format!("destination parent ~/{parent} is missing"),
+                }
+            );
+            assert!(payload.exists());
+            assert!(!s.env.home.join("proj").exists());
+            assert_eq!(s.journal().read().unwrap().entries.len(), 1);
+
+            let parent = target.parent().unwrap();
+            fs::create_dir_all(parent).unwrap();
+            fs::write(parent.join("package.json"), b"{}").unwrap();
+            let report = s.restore(Some("op"), &Actor::Human, 3).unwrap();
+            assert_eq!(
+                report.results[0].outcome,
+                crate::restore::RestoreOutcome::Restored
+            );
+            assert!(target.is_dir() && !payload.exists());
+            assert_eq!(s.journal().read().unwrap().entries.len(), 2);
+        }
+    }
+
+    #[test]
+    fn restore_refuses_unresolvable_destination_parents() {
+        let (_dir, s) = session();
+        let component = s.env.home.join("proj");
+        let target = component.join("nested/node_modules");
+        let payload = record_trashed_node_modules(&s, &target);
+        std::os::unix::fs::symlink(s.env.home.join("missing"), &component).unwrap();
+        let report = s.restore(Some("op"), &Actor::Human, 2).unwrap();
+        assert_eq!(
+            report.results[0].outcome,
+            crate::restore::RestoreOutcome::NotRestorable {
+                reason: "destination parent ~/proj/nested is missing".to_owned(),
+            }
+        );
+        assert!(payload.exists());
+
+        fs::remove_file(&component).unwrap();
+        fs::write(&component, b"x").unwrap();
+        let report = s.restore(Some("op"), &Actor::Human, 3).unwrap();
+        assert!(
+            matches!(
+                &report.results[0].outcome,
+                crate::restore::RestoreOutcome::NotRestorable { reason }
+                    if reason.starts_with("cannot resolve destination parent ~/proj/nested:")
+            ),
+            "{report:?}"
+        );
+        assert!(payload.exists());
+        assert_eq!(s.journal().read().unwrap().entries.len(), 1);
+    }
+
+    fn record_trashed_node_modules(s: &Session, target: &std::path::Path) -> std::path::PathBuf {
+        let payload = s.env.private_trash_dir().join("payload");
+        fs::create_dir_all(&payload).unwrap();
         s.journal()
             .append(&crate::journal::Entry {
                 op_id: "op".to_owned(),
                 at: 1,
                 actor: Actor::Human,
                 item_id: "i".to_owned(),
-                path: home.join("proj/link/node_modules"),
+                path: target.to_path_buf(),
                 rule_id: "node-modules".to_owned(),
                 risk: crate::rules::Risk::Regenerable,
                 bytes: 1,
@@ -553,6 +619,20 @@ mod tests {
                 },
             })
             .unwrap();
+        payload
+    }
+
+    #[test]
+    fn restore_refuses_destinations_behind_a_symlinked_folder() {
+        let (_d, s) = session();
+        let home = &s.env.home;
+        let payload = record_trashed_node_modules(&s, &home.join("proj/link/node_modules"));
+        // ~/proj/link -> ~/.ssh, with a planted marker so the path matches
+        // the node-modules rule textually.
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/package.json"), b"{}").unwrap();
+        fs::create_dir_all(home.join("proj")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("proj/link")).unwrap();
         let report = s.restore(Some("op"), &Actor::Human, 2).unwrap();
         assert!(
             matches!(
