@@ -456,6 +456,176 @@ fn only_a_plain_y_confirms() {
 }
 
 #[test]
+fn terminal_confirmation_drains_input_and_enforces_the_grace_period() {
+    use ratatui::crossterm::event::{Event, KeyEventKind};
+    use std::time::{Duration, Instant};
+
+    let mut f = fixture();
+    f.app.cursor = row_of(&f.app, "node-modules");
+    let target = f.app.session.env.home.join("code/web/node_modules");
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let mut input = ScriptedInput::new(&clock);
+    let mut opened = None;
+    let press = |ch| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    let mut step = |app: &mut App, input: &mut ScriptedInput<'_>| {
+        crate::next_effect(app, input, &mut opened, || clock.get(), || NOW).unwrap()
+    };
+    input.events.extend([press('d'), press('y')]);
+    assert!(target.is_dir());
+    assert_eq!(step(&mut f.app, &mut input), Effect::None);
+    assert!(input.events.is_empty());
+    assert!(matches!(f.app.modal, Some(Modal::Confirm(_))));
+    clock.set(start + crate::CONFIRM_GRACE);
+    input.events.push_back(press('y'));
+    assert_eq!(step(&mut f.app, &mut input), Effect::None);
+    assert!(matches!(f.app.modal, Some(Modal::Confirm(_))));
+    assert!(exists(&f.app, "code/web/node_modules"));
+
+    clock.set(start + crate::CONFIRM_GRACE + Duration::from_millis(1));
+    for event in [
+        Event::Paste("y".to_owned()),
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )),
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        )),
+    ] {
+        input.events.push_back(event);
+        assert_eq!(step(&mut f.app, &mut input), Effect::None);
+        assert!(matches!(f.app.modal, Some(Modal::Confirm(_))));
+    }
+    input.events.push_back(press('y'));
+    let Effect::Run(op @ crate::app::Op::Remove(_)) = step(&mut f.app, &mut input) else {
+        panic!("expected a removal effect at the grace boundary");
+    };
+    input.events.extend([press('d'), press('y')]);
+    input.removed_before_drain = Some(target);
+    assert_eq!(
+        crate::run_and_drain(&mut f.app, op, &mut input).unwrap(),
+        Effect::None
+    );
+    assert!(input.removed_before_drain.is_none());
+    assert!(
+        input.events.is_empty(),
+        "busy input drained before the next dispatch"
+    );
+    assert_eq!(step(&mut f.app, &mut input), Effect::None);
+    assert!(matches!(f.app.modal, Some(Modal::Notice { .. })));
+}
+
+struct ScriptedInput<'a> {
+    events: std::collections::VecDeque<ratatui::crossterm::event::Event>,
+    clock: &'a std::cell::Cell<std::time::Instant>,
+    poll_error: bool,
+    read_error: bool,
+    removed_before_drain: Option<std::path::PathBuf>,
+}
+
+impl<'a> ScriptedInput<'a> {
+    fn new(clock: &'a std::cell::Cell<std::time::Instant>) -> Self {
+        Self {
+            events: std::collections::VecDeque::new(),
+            clock,
+            poll_error: false,
+            read_error: false,
+            removed_before_drain: None,
+        }
+    }
+}
+
+impl crate::Input for ScriptedInput<'_> {
+    fn poll(&mut self, timeout: std::time::Duration) -> std::io::Result<bool> {
+        if self.poll_error {
+            return Err(std::io::Error::other("poll failed"));
+        }
+        if timeout.is_zero() {
+            if let Some(path) = self.removed_before_drain.take() {
+                assert!(!path.exists(), "the operation must run before its drain");
+            }
+            if !self.events.is_empty() {
+                self.clock
+                    .set(self.clock.get() + std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(!self.events.is_empty())
+    }
+
+    fn read(&mut self) -> std::io::Result<ratatui::crossterm::event::Event> {
+        if self.read_error {
+            return Err(std::io::Error::other("read failed"));
+        }
+        Ok(self.events.pop_front().expect("polled an event"))
+    }
+}
+
+#[test]
+fn restore_confirmation_restarts_grace_after_cancellation() {
+    use ratatui::crossterm::event::Event;
+    let mut f = fixture();
+    f.app.cursor = row_of(&f.app, "python-venv");
+    keys(&mut f.app, " dy");
+    key(&mut f.app, KeyCode::Esc);
+    keys(&mut f.app, "4");
+
+    let start = std::time::Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let mut input = ScriptedInput::new(&clock);
+    let mut opened = None;
+    let mut send = |code, modifiers| {
+        input
+            .events
+            .push_back(Event::Key(KeyEvent::new(code, modifiers)));
+        crate::next_effect(&mut f.app, &mut input, &mut opened, || clock.get(), || NOW).unwrap()
+    };
+    for (round, cancel) in [
+        (0, (KeyCode::Char('y'), KeyModifiers::CONTROL)),
+        (1, (KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+        (2, (KeyCode::Esc, KeyModifiers::NONE)),
+    ] {
+        clock.set(start + crate::CONFIRM_GRACE * round);
+        assert_eq!(send(KeyCode::Char('u'), KeyModifiers::NONE), Effect::None);
+        assert_eq!(send(KeyCode::Char('y'), KeyModifiers::NONE), Effect::None);
+        clock.set(clock.get() + crate::CONFIRM_GRACE);
+        assert_eq!(send(cancel.0, cancel.1), Effect::None);
+    }
+    assert_eq!(send(KeyCode::Char('u'), KeyModifiers::NONE), Effect::None);
+    assert_eq!(send(KeyCode::Char('y'), KeyModifiers::NONE), Effect::None);
+    clock.set(clock.get() + crate::CONFIRM_GRACE);
+    assert!(matches!(
+        send(KeyCode::Char('y'), KeyModifiers::NONE),
+        Effect::Run(crate::app::Op::Restore(_))
+    ));
+    assert!(!exists(&f.app, "code/api/.venv"));
+    assert!(opened.is_none());
+}
+
+#[test]
+fn confirmation_drain_propagates_terminal_errors() {
+    let clock = std::cell::Cell::new(std::time::Instant::now());
+    let mut input = ScriptedInput::new(&clock);
+    input.poll_error = true;
+    assert_eq!(
+        crate::drain_input(&mut input).unwrap_err().to_string(),
+        "poll failed"
+    );
+    input.poll_error = false;
+    input.read_error = true;
+    input
+        .events
+        .push_back(ratatui::crossterm::event::Event::FocusGained);
+    assert_eq!(
+        crate::drain_input(&mut input).unwrap_err().to_string(),
+        "read failed"
+    );
+}
+
+#[test]
 fn status_messages_clear_on_the_next_key() {
     let mut f = fixture();
     keys(&mut f.app, "dn");

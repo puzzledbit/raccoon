@@ -111,13 +111,68 @@ impl Jobs {
     }
 }
 
+trait Input {
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
+    fn read(&mut self) -> io::Result<Event>;
+}
+
+struct TerminalInput;
+
+impl Input for TerminalInput {
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        event::poll(timeout)
+    }
+
+    fn read(&mut self) -> io::Result<Event> {
+        event::read()
+    }
+}
+
 /// Discards input that arrived while the UI was busy or before a dialog
 /// opened, so it cannot answer the dialog.
-fn drain_input() -> io::Result<()> {
-    while event::poll(Duration::ZERO)? {
-        event::read()?;
+fn drain_input(input: &mut impl Input) -> io::Result<()> {
+    while input.poll(Duration::ZERO)? {
+        input.read()?;
     }
     Ok(())
+}
+
+fn next_effect(
+    app: &mut App,
+    input: &mut impl Input,
+    confirm_opened: &mut Option<Instant>,
+    clock: impl Fn() -> Instant,
+    wall_clock: impl FnOnce() -> i64,
+) -> io::Result<Effect> {
+    if !input.poll(Duration::from_millis(100))? {
+        return Ok(Effect::None);
+    }
+    let Event::Key(key) = input.read()? else {
+        return Ok(Effect::None);
+    };
+    if key.kind != KeyEventKind::Press
+        || confirm_opened.is_some_and(|opened| clock().duration_since(opened) < CONFIRM_GRACE)
+    {
+        return Ok(Effect::None);
+    }
+
+    app.now = wall_clock();
+    let effect = app.on_key(key);
+    match (&app.modal, *confirm_opened) {
+        (Some(Modal::Confirm(_)), None) => {
+            drain_input(input)?;
+            *confirm_opened = Some(clock());
+        }
+        (Some(Modal::Confirm(_)), Some(_)) => {}
+        _ => *confirm_opened = None,
+    }
+    Ok(effect)
+}
+
+fn run_and_drain(app: &mut App, op: app::Op, input: &mut impl Input) -> io::Result<Effect> {
+    let next = app.run(op);
+    drain_input(input)?;
+    Ok(next)
 }
 
 fn event_loop(
@@ -128,32 +183,13 @@ fn event_loop(
 ) -> Result<(), TuiError> {
     let mut jobs = Jobs::default();
     let mut confirm_opened: Option<Instant> = None;
+    let mut input = TerminalInput;
     start_scan(&mut app, &mut jobs, options);
     loop {
         poll_jobs(&mut app, &mut jobs);
         terminal.draw(|frame| ui::render(frame, &app, theme))?;
 
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue; // resize, focus, mouse and paste events are ignored
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        if confirm_opened.is_some_and(|t| t.elapsed() < CONFIRM_GRACE) {
-            continue;
-        }
-        app.now = now();
-        let effect = app.on_key(key);
-        let confirm_now = matches!(app.modal, Some(Modal::Confirm(_)));
-        if confirm_now && confirm_opened.is_none() {
-            drain_input()?;
-            confirm_opened = Some(Instant::now());
-        } else if !confirm_now {
-            confirm_opened = None;
-        }
+        let effect = next_effect(&mut app, &mut input, &mut confirm_opened, Instant::now, now)?;
         match effect {
             Effect::None => {}
             Effect::Quit => {
@@ -198,8 +234,7 @@ fn event_loop(
                     lines: vec![DialogLine::Text("This can take a moment.".to_owned())],
                 });
                 terminal.draw(|frame| ui::render(frame, &app, theme))?;
-                let next = app.run(op);
-                drain_input()?;
+                let next = run_and_drain(&mut app, op, &mut input)?;
                 if next == Effect::Scan {
                     start_scan(&mut app, &mut jobs, options);
                 }
