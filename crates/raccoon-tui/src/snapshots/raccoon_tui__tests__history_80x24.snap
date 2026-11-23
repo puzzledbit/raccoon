@@ -1,0 +1,28 @@
+---
+source: crates/raccoon-tui/src/tests.rs
+expression: screen
+---
+" raccoon  1 Clean  2 Explore  3 Pending  4 History                              "
+"┌ ▶ History ───────────────────────────────────────────────────────────────────┐"
+"│OPERATION     WHEN (UTC)           ACTOR           FREED OUTCOMES             │"
+"│0123456789ab… 2027-01-15T08:00:00Z agent:cle…  512.0 KiB deleted 1, trashed 1 │"
+"│restore-0000… 2027-01-15T08:00:00Z agent:cle…        0 B restored 1           │"
+"│000000000002  2027-01-15T08:00:00Z agent:cle…  256.0 KiB trashed 1            │"
+"│000000000001  2027-01-15T08:00:00Z agent:cle…  256.0 KiB deleted 1            │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"┌ Items ───────────────────────────────────────────────────────────────────────┐"
+"│1 item can be put back with u.                                                │"
+"│trashed         ~/code/node_modules                                           │"
+"│deleted         ~/code/unused-build                                           │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                "
+" u put back from Trash  ? help  q quit                                          "

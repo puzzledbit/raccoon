@@ -317,6 +317,71 @@ fn pending_and_history_snapshots() {
 }
 
 #[test]
+fn history_narrow_layout_and_restore_hint_follow_the_selection() {
+    use raccoon_core::journal::{Entry, Outcome};
+    use raccoon_core::rules::Risk;
+
+    let f = fixture();
+    let env = f.app.session.env.clone();
+    let journal = f.app.session.journal();
+    let record = |op: &str, item: &str, outcome| {
+        journal
+            .append(&Entry {
+                op_id: op.to_owned(),
+                at: NOW,
+                actor: Actor::agent("cleanup-assistant"),
+                item_id: item.to_owned(),
+                path: env.home.join("code").join(item),
+                rule_id: "node-modules".to_owned(),
+                risk: Risk::Regenerable,
+                bytes: 256 * 1024,
+                outcome,
+            })
+            .unwrap();
+    };
+    let trashed = || Outcome::Trashed {
+        trash_path: Some(env.private_trash_dir().join("payload")),
+    };
+    let deleted = "000000000001";
+    let restored = "000000000002";
+    let available = "0123456789abcdef1234";
+    record(deleted, "build-cache", Outcome::Deleted);
+    record(restored, "original-cache", trashed());
+    record(
+        "restore-000000000002",
+        "original-cache",
+        Outcome::Restored {
+            from_op: restored.to_owned(),
+        },
+    );
+    record(available, "unused-build", Outcome::Deleted);
+    record(available, "node_modules", trashed());
+
+    let mut app = App::new(Session::load(env).unwrap(), NOW);
+    keys(&mut app, "4");
+    let screen = render(&app, 80, 24);
+    assert!(screen.contains("2027-01-15T08:00:00Z"));
+    assert!(screen.contains("0123456789ab…"));
+    assert!(screen.contains("restore-0000…"));
+    assert!(screen.contains("deleted 1, trashed 1"));
+    assert!(screen.contains("u put back from Trash"));
+    insta::assert_snapshot!("history_80x24", screen);
+
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Char('j'));
+        assert!(!render(&app, 80, 24).contains("u put back from Trash"));
+    }
+    key(&mut app, KeyCode::Char('g'));
+    assert!(render(&app, 80, 24).contains("u put back from Trash"));
+    key(&mut app, KeyCode::Char('u'));
+    assert!(matches!(
+        app.modal.as_ref(),
+        Some(Modal::Confirm(confirm))
+            if matches!(&confirm.on_yes, crate::app::OnYes::Run(crate::app::Op::Restore(id)) if id == available)
+    ));
+}
+
+#[test]
 fn too_small_terminal_shows_a_message() {
     let f = fixture();
     let screen = render(&f.app, 60, 15);

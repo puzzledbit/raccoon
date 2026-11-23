@@ -202,7 +202,16 @@ fn key_hints(app: &App) -> &'static str {
         }
         View::Explore => " enter open  backspace up  read-only view  ? help  q quit",
         View::Pending => " space select  d approve  x reject  ? help  q quit",
-        View::History => " u put back from Trash  ? help  q quit",
+        View::History
+            if app
+                .history
+                .ops
+                .get(app.history.cursor)
+                .is_some_and(|op| !app.history.restorable(op).is_empty()) =>
+        {
+            " u put back from Trash  ? help  q quit"
+        }
+        View::History => " ? help  q quit",
     }
 }
 
@@ -890,31 +899,44 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         return;
     }
     let (list, details) = split_list_details(area);
+    let table_block = block("History", true, theme);
+    let spacing = 1;
+    let inner_width = table_block.inner(list).width;
+    let (when, freed) = (20, 10);
+    let (wide_id, wide_actor) = (20, 16);
+    let min_wide_outcomes = 24;
+    let (id, actor) =
+        if inner_width < wide_id + when + wide_actor + freed + 4 * spacing + min_wide_outcomes {
+            (13, 10)
+        } else {
+            (wide_id, wide_actor)
+        };
+    let outcomes = inner_width.saturating_sub(id + when + actor + freed + 4 * spacing);
     let rows: Vec<TableRow> = h
         .ops
         .iter()
         .map(|op| {
-            let when = raccoon_core::time::format_utc(op.at);
+            let timestamp = raccoon_core::time::format_utc(op.at);
             TableRow::new(vec![
-                Cell::from(head(&sanitize_display(&op.op_id), 20)),
-                Cell::from(when),
-                Cell::from(head(&sanitize_display(&op.actor.to_string()), 16)),
-                right(human_bytes(op.freed_bytes)),
+                Cell::from(head(&sanitize_display(&op.op_id), usize::from(id))),
+                Cell::from(head(&timestamp, usize::from(when))),
                 Cell::from(head(
-                    &outcome_summary(&op.counts),
-                    usize::from(list.width).saturating_sub(70),
+                    &sanitize_display(&op.actor.to_string()),
+                    usize::from(actor),
                 )),
+                right(head(&human_bytes(op.freed_bytes), usize::from(freed))),
+                Cell::from(head(&outcome_summary(&op.counts), usize::from(outcomes))),
             ])
         })
         .collect();
     let table = Table::new(
         rows,
         [
-            Constraint::Length(20),
-            Constraint::Length(20),
-            Constraint::Length(16),
-            Constraint::Length(10),
-            Constraint::Min(10),
+            Constraint::Length(id),
+            Constraint::Length(when),
+            Constraint::Length(actor),
+            Constraint::Length(freed),
+            Constraint::Length(outcomes),
         ],
     )
     .header(bold_header(vec![
@@ -924,7 +946,8 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         right("FREED".to_owned()),
         Cell::from("OUTCOMES"),
     ]))
-    .block(block("History", true, theme))
+    .column_spacing(spacing)
+    .block(table_block)
     .row_highlight_style(theme.highlight());
     let mut state = TableState::default().with_selected(Some(h.cursor));
     frame.render_stateful_widget(table, list, &mut state);
