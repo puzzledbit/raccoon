@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
 #[derive(Debug)]
 pub struct Output {
     pub status: ExitStatus,
@@ -59,9 +61,9 @@ pub fn run(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Outp
 /// Runs `cmd` in its own process group within `limits`.
 ///
 /// Output is captured on helper threads so a chatty child cannot deadlock on
-/// a full pipe. When the program exits, times out or is cancelled, its
-/// whole process group is killed, so helpers it started cannot keep the
-/// pipes (and this call) open.
+/// a full pipe. Stdin is written without blocking the process wait loop.
+/// On exit, timeout or cancellation, the runner closes stdin and kills the
+/// process group. Output still held open elsewhere gets a bounded wait.
 pub fn run_with(
     mut cmd: Command,
     stdin: Option<&[u8]>,
@@ -86,47 +88,42 @@ pub fn run_with(
         program: program.clone(),
         source,
     };
-    let writer = match (stdin, child.stdin.take()) {
-        (Some(data), Some(mut pipe)) => {
-            let data = data.to_vec();
-            Some(thread::spawn(move || pipe.write_all(&data)))
-        }
-        _ => None,
-    };
+    let mut input = stdin.unwrap_or_default();
+    let mut writer = child.stdin.take().filter(|_| !input.is_empty());
     let stdout = child.stdout.take().map(|r| drain(r, limits.max_output));
     let stderr = child.stderr.take().map(|r| drain(r, limits.max_output));
 
     let deadline = Instant::now() + limits.timeout;
-    let stopped = loop {
-        if let Some(status) = child.try_wait().map_err(io_err)? {
-            break Ok(status);
+    let stopped = (|| {
+        if let Some(pipe) = &writer {
+            nonblocking(pipe).map_err(io_err)?;
         }
-        if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break Err(RunError::Cancelled {
-                program: program.clone(),
-            });
+        loop {
+            if let Some(status) = child.try_wait().map_err(io_err)? {
+                return Ok(status);
+            }
+            if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(RunError::Cancelled {
+                    program: program.clone(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RunError::Timeout {
+                    program: program.clone(),
+                    timeout: limits.timeout,
+                });
+            }
+            if !feed_stdin(&mut writer, &mut input).map_err(io_err)? {
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
         }
-        if Instant::now() >= deadline {
-            break Err(RunError::Timeout {
-                program: program.clone(),
-                timeout: limits.timeout,
-            });
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    })();
+    drop(writer);
     kill_group(group);
     let _ = child.wait();
     let status = stopped?;
 
-    if let Some(writer) = writer {
-        // A child that exits without reading stdin closes the pipe; that is
-        // its choice, not our error.
-        match writer.join() {
-            Ok(Ok(())) | Err(_) => {}
-            Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
-            Ok(Err(e)) => return Err(io_err(e)),
-        }
-    }
     // The group is dead, so the pipes close at once unless a helper escaped
     // the group (setsid) and still holds them; do not wait for that.
     let collect = |rx: Option<Receiver<io::Result<Drained>>>| -> Result<Vec<u8>, RunError> {
@@ -151,6 +148,37 @@ pub fn run_with(
         stdout: collect(stdout)?,
         stderr: collect(stderr)?,
     })
+}
+
+fn nonblocking(fd: impl std::os::fd::AsFd) -> io::Result<()> {
+    fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+/// Makes one bounded write, returning whether the runner should immediately
+/// check the child and deadline again. Completion closes stdin to send EOF.
+fn feed_stdin(writer: &mut Option<impl Write>, input: &mut &[u8]) -> io::Result<bool> {
+    let Some(pipe) = writer else {
+        return Ok(false);
+    };
+    match pipe.write(&input[..input.len().min(64 * 1024)]) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Ok(written) => {
+            *input = &input[written..];
+            if input.is_empty() {
+                *writer = None;
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
+        // A child may close stdin without consuming the whole payload.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            *writer = None;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Starts `cmd`, retrying briefly while the executable is busy: on Linux a
@@ -233,11 +261,49 @@ mod tests {
     }
 
     #[test]
+    fn full_stdin_pipe_does_not_block_and_can_be_closed() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        nonblocking(&writer).unwrap();
+        let mut writer = Some(writer);
+        let data = vec![42; 8 * 1024 * 1024];
+        let mut remaining = data.as_slice();
+        while feed_stdin(&mut writer, &mut remaining).unwrap() {}
+        assert_ne!(remaining.len(), 0);
+        assert!(remaining.len() < data.len());
+        assert!(writer.is_some(), "backpressure does not close stdin");
+        drop(writer);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received.as_slice(), &data[..data.len() - remaining.len()]);
+    }
+
+    #[test]
+    fn feeds_large_and_empty_input_then_sends_eof() {
+        let data: Vec<u8> = (0..=255).cycle().take(1024 * 1024).collect();
+        for input in [Some(data.as_slice()), Some(&[][..]), None] {
+            let out = run(Command::new("cat"), input, Duration::from_secs(5)).unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, input.unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn early_exit_with_large_unread_input_is_successful() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; printf done"]);
+        let data = vec![42; 8 * 1024 * 1024];
+        let out = run(cmd, Some(&data), Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"done");
+    }
+
+    #[test]
     fn times_out_and_kills() {
         let mut cmd = Command::new("sleep");
         cmd.arg("5");
         let started = Instant::now();
-        let err = run(cmd, None, Duration::from_millis(100)).unwrap_err();
+        let data = vec![42; 8 * 1024 * 1024];
+        let err = run(cmd, Some(&data), Duration::from_millis(200)).unwrap_err();
         assert!(matches!(err, RunError::Timeout { .. }));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -284,19 +350,39 @@ mod tests {
 
     #[test]
     fn cancel_stops_the_program() {
-        let cancel = AtomicBool::new(true);
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("read");
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "IFS= read -r line && : > \"$1\" && exec sleep 10",
+            "sh",
+        ])
+        .arg(&marker);
         let limits = Limits {
             cancel: Some(&cancel),
-            ..Limits::timeout(Duration::from_secs(20))
+            ..Limits::timeout(Duration::from_secs(7))
         };
-        let started = Instant::now();
-        assert!(matches!(
-            run_with(cmd, None, limits),
-            Err(RunError::Cancelled { .. })
-        ));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut data = vec![42; 8 * 1024 * 1024];
+        data[0] = b'\n';
+        thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let read_input = marker.exists();
+                cancel.store(true, Ordering::Relaxed);
+                read_input
+            });
+            let result = run_with(cmd, Some(&data), limits);
+            assert!(watcher.join().unwrap(), "child did not read stdin");
+            assert!(
+                matches!(result, Err(RunError::Cancelled { .. })),
+                "{result:?}"
+            );
+        });
     }
 
     #[test]
