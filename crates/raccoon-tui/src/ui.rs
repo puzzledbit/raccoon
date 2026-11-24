@@ -639,6 +639,37 @@ fn age_text(now: i64, mtime: i64) -> String {
     }
 }
 
+fn action_summary(
+    row: &crate::app::Row,
+    source: Option<raccoon_core::policy::Source>,
+    theme: Theme,
+    width: usize,
+    narrow: bool,
+) -> Vec<Line<'static>> {
+    let reason = sanitize_display(&row.reason);
+    let mut summary = vec![
+        Span::raw("Action: "),
+        Span::styled(serde_name(&row.action), theme.action(row.action)),
+    ];
+    if let Some(source) = source {
+        summary.push(Span::raw(format!(
+            " · {}",
+            source.as_str().replace('_', " ")
+        )));
+    }
+    let used: usize = summary.iter().map(Span::width).sum();
+    let inline = format!(" · {reason}");
+    if !narrow && source.is_some() && used + inline.width() > width {
+        return vec![Line::from(summary), Line::from(head(&reason, width))];
+    }
+    summary.push(Span::raw(if narrow {
+        head(&inline, width.saturating_sub(used))
+    } else {
+        inline
+    }));
+    vec![Line::from(summary)]
+}
+
 fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow: bool) {
     if let Some(group) = app.current_group() {
         frame.render_widget(
@@ -664,15 +695,15 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
         RemoveMode::Delete => "deleted permanently",
         RemoveMode::Trash => "moved to Trash",
     };
-    // Most important first: the narrow layout only shows the top lines.
-    let mut lines = vec![
-        Line::from(app.show(&item.path)),
-        Line::from(vec![
-            Span::raw("Action: "),
-            Span::styled(serde_name(&row.action), theme.action(row.action)),
-            Span::raw(format!(" · {}", sanitize_display(&row.reason))),
-        ]),
-    ];
+    let details_block = block("Details", false, theme);
+    let width = usize::from(details_block.inner(area).width);
+    // The selected trace can be newer than the action cached in the list.
+    let trace = app
+        .current_decision()
+        .filter(|d| d.trace.len() > 1 && d.action == row.action && d.reason() == row.reason);
+    let source = trace.and_then(|d| d.trace.last()).map(|step| step.source);
+    let mut lines = vec![Line::from(tail(&app.show(&item.path), width))];
+    lines.extend(action_summary(row, source, theme, width, narrow));
     // Right under the decision it advises on, one line on narrow layouts so
     // it never pushes the facts out of view.
     if let Some(by) = app.advised_by {
@@ -727,7 +758,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
         }));
     }
     // A one-step trace only repeats the Action line.
-    if let Some(decision) = app.current_decision().filter(|d| d.trace.len() > 1) {
+    if let Some(decision) = trace {
         lines.push(Line::from("Why:").style(Style::new().add_modifier(Modifier::BOLD)));
         for step in &decision.trace {
             lines.push(Line::from(format!(
@@ -741,7 +772,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(block("Details", false, theme)),
+            .block(details_block),
         area,
     );
 }

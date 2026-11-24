@@ -1100,6 +1100,102 @@ fn help_fits_80x24_with_the_legend() {
 }
 
 #[test]
+fn deciding_policy_step_stays_visible_in_short_details() {
+    let project = "long-project-directory-".repeat(5);
+    let marker = format!("code/{project}/package.json");
+    let data = format!("code/{project}/node_modules/large");
+    let mut f = fixture_with(&[(&marker, 4), (&data, 400_000)]);
+    f.app
+        .session
+        .config
+        .policy
+        .paths
+        .push(raccoon_core::config::PathOverride {
+            glob: "~/code/**".to_owned(),
+            action: raccoon_core::config::Action::Ask,
+        });
+    rescan(&mut f.app);
+    f.app.advised_by = Some("local");
+    let id = f.app.current().unwrap().item.id.clone();
+    f.app.suggestions.insert(
+        id.clone(),
+        raccoon_ai::Suggestion {
+            item_id: id,
+            verdict: raccoon_ai::Verdict::Keep,
+            confidence: None,
+            reason: "Keep it".to_owned(),
+        },
+    );
+    for width in [80, 120, 160] {
+        let screen = render(&f.app, width, if width == 160 { 48 } else { 24 });
+        assert!(screen.contains("Action: ask · path override"), "{screen}");
+        assert!(
+            screen.contains("policy.paths \"~/code/**\" = ask"),
+            "{screen}"
+        );
+        assert!(screen.contains("Risk: regenerable"), "{screen}");
+        assert!(screen.contains("Keep it"), "{screen}");
+        assert!(screen.contains("…"), "{screen}");
+    }
+
+    write(
+        &f.app.session.env.home,
+        &format!("code/{project}/node_modules/vendor/.git/HEAD"),
+        10,
+    );
+    rescan(&mut f.app);
+    for width in [80, 120, 160] {
+        let screen = render(&f.app, width, if width == 160 { 48 } else { 24 });
+        assert!(screen.contains("Action: never · contents"), "{screen}");
+        assert!(screen.contains("contains a git repository"), "{screen}");
+        if width == 160 {
+            let trace = screen.split_once("Why:").unwrap().1;
+            assert!(
+                trace.find("path_override → ask").unwrap()
+                    < trace.find("contents → never").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn details_do_not_attribute_a_cached_action_to_a_newer_trace() {
+    let mut f = fixture();
+    f.app.session.config.policy.recent_window = std::time::Duration::from_secs(10);
+    f.app
+        .session
+        .config
+        .policy
+        .paths
+        .push(raccoon_core::config::PathOverride {
+            glob: "~/code/**".to_owned(),
+            action: raccoon_core::config::Action::Auto,
+        });
+    let modified = f.app.current().unwrap().item.newest_mtime;
+    f.app.now = modified + 1;
+    rescan(&mut f.app);
+    assert!(
+        render(&f.app, 80, 24).contains("Action: ask · recently modified"),
+        "the selected regenerable item should initially be recent"
+    );
+    let reason = f.app.current().unwrap().reason.clone();
+
+    f.app.now = modified + 20;
+    keys(&mut f.app, "jk");
+    assert_eq!(
+        f.app.current_decision().unwrap().action,
+        raccoon_core::config::Action::Auto
+    );
+    let screen = render(&f.app, 80, 24);
+    assert!(
+        screen.contains(&format!("Action: ask · {reason}")),
+        "{screen}"
+    );
+    let wide = render(&f.app, 160, 48);
+    assert!(!wide.contains("Why:"), "{wide}");
+}
+
+#[test]
 fn long_reasons_wrap_in_the_wide_layout() {
     let mut f = fixture();
     let venv = f.app.rows[item_at(&f.app, row_of(&f.app, "python-venv"))]
