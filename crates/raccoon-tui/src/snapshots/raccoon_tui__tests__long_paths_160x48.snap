@@ -3,12 +3,12 @@ source: crates/raccoon-tui/src/tests.rs
 expression: "render(app, w, h)"
 ---
 " raccoon  1 Clean  2 Explore  3 Pending  4 History                                                                                                              "
-"┌ Categories ────────────┐┌ ▶ Items (4) ───────────────────────────────────────────────────────────────────────────┐┌ Details ─────────────────────────────────┐"
-"│All            976.6 KiB││          SIZE RISK           ACTION PATH                                               ││…irectory-name/ウェブアプリ🦝/node_modules│" Hidden by multi-width symbols: [(133, " "), (135, " "), (137, " "), (139, " "), (141, " "), (143, " "), (145, " ")]
-"│javascript     683.6 KiB││[ ]  390.6 KiB regenerable    auto   …ry-long-directory-name/ウェブアプリ🦝/node_modules││Action: auto · the auto profile cleans    │" Hidden by multi-width symbols: [(89, " "), (91, " "), (93, " "), (95, " "), (97, " "), (99, " "), (101, " ")]
-"│python         195.3 KiB││[ ]  293.0 KiB regenerable    auto   ~/code/web/node_modules                            ││regenerable items without asking          │"
-"│rust            97.7 KiB││[ ]  195.3 KiB redownloadable ask    ~/code/api/.venv                                   ││390.6 KiB · 1 file · changed 30 days ago ·│"
-"│                        ││[ ]   97.7 KiB regenerable    auto   ~/code/app/target                                  ││would be deleted permanently              │"
+"╭ Categories ────────────╮╭ ▶ Items (4) ───────────────────────────────────────────────────────────────────────────╮╭ Details ─────────────────────────────────╮"
+"│  All          976.6 KiB││            SIZE RISK           ACTION PATH                                             ││…irectory-name/ウェブアプリ🦝/node_modules│" Hidden by multi-width symbols: [(133, " "), (135, " "), (137, " "), (139, " "), (141, " "), (143, " "), (145, " ")]
+"│  javascript   683.6 KiB││› [ ]  390.6 KiB regenerable    auto   …-long-directory-name/ウェブアプリ🦝/node_modules││Action: auto · the auto profile cleans    │" Hidden by multi-width symbols: [(89, " "), (91, " "), (93, " "), (95, " "), (97, " "), (99, " "), (101, " ")]
+"│  python       195.3 KiB││  [ ]  293.0 KiB regenerable    auto   ~/code/web/node_modules                          ││regenerable items without asking          │"
+"│  rust          97.7 KiB││  [ ]  195.3 KiB redownloadable ask    ~/code/api/.venv                                 ││390.6 KiB · 1 file · changed 30 days ago ·│"
+"│                        ││  [ ]   97.7 KiB regenerable    auto   ~/code/app/target                                ││would be deleted permanently              │"
 "│                        ││                                                                                        ││Risk: regenerable · npm/yarn/pnpm         │"
 "│                        ││                                                                                        ││dependencies; `npm install` restores them │"
 "│                        ││                                                                                        ││Git: nothing tracked                      │"
@@ -47,6 +47,6 @@ expression: "render(app, w, h)"
 "│                        ││                                                                                        ││                                          │"
 "│                        ││                                                                                        ││                                          │"
 "│                        ││                                                                                        ││                                          │"
-"└────────────────────────┘└────────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────┘"
+"╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────╯"
 " ≈976.6 KiB in 4 items · selected 0 B (0) · sort size                                                                                                           "
-" space select  a auto  d remove  s ask AI  r scan  / filter  ? help  q quit                                                                                     "
+" Scan ⟨r⟩ │ Select ⟨Space⟩ │ Remove ⟨d⟩ │ Select auto ⟨a⟩ │ Ask AI ⟨s⟩ │ Filter ⟨/⟩ │ Sort ⟨o⟩ │ Help ⟨?⟩ │ Quit ⟨q⟩                                            "

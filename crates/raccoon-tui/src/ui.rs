@@ -15,7 +15,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row as TableRow, Table, TableState, Wrap,
+    Block, BorderType, Borders, Cell, Clear, HighlightSpacing, Paragraph, Row as TableRow, Table,
+    TableState, Wrap,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -24,6 +25,8 @@ use crate::app::{App, DialogLine, GroupRow, Line as ItemLine, Modal, Pane, View,
 /// The smallest terminal the layout is designed for.
 pub const MIN_WIDTH: u16 = 80;
 pub const MIN_HEIGHT: u16 = 20;
+
+const CURSOR_BACKGROUND: Color = Color::Indexed(237);
 
 /// Colors are decoration only: every risk and action is also written out.
 #[derive(Debug, Clone, Copy)]
@@ -60,8 +63,7 @@ impl Theme {
     fn highlight(self) -> Style {
         if self.color {
             Style::new()
-                .bg(Color::Blue)
-                .fg(Color::White)
+                .bg(CURSOR_BACKGROUND)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::new().add_modifier(Modifier::REVERSED)
@@ -77,7 +79,8 @@ impl Theme {
         match (focused, self.color) {
             (true, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             (true, false) => Style::new().add_modifier(Modifier::BOLD),
-            (false, _) => Style::new(),
+            (false, true) => self.fg(Color::DarkGray),
+            (false, false) => Style::new(),
         }
     }
 }
@@ -107,8 +110,17 @@ pub fn render(frame: &mut Frame, app: &App, theme: Theme) {
         View::Pending => render_pending(frame, body, app, theme),
         View::History => render_history(frame, body, app, theme),
     }
+    if theme.color {
+        // Keep default-colored text readable on the fixed cursor background
+        // even when the terminal's default foreground is dark.
+        for cell in &mut frame.buffer_mut().content {
+            if cell.bg == CURSOR_BACKGROUND && cell.fg == Color::Reset {
+                cell.fg = Color::White;
+            }
+        }
+    }
     frame.render_widget(Paragraph::new(status_line(app)), status);
-    frame.render_widget(Paragraph::new(key_hints(app)), keys);
+    frame.render_widget(Paragraph::new(key_hints(app, keys.width, theme)), keys);
     if let Some(modal) = &app.modal {
         render_modal(frame, modal, theme);
     }
@@ -128,7 +140,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             format!(" {} {} ", n + 1, view.title())
         };
         let style = if *view == app.view {
-            theme.highlight()
+            theme
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::new()
         };
@@ -185,34 +199,130 @@ fn status_line(app: &App) -> String {
     }
 }
 
-fn key_hints(app: &App) -> &'static str {
-    match app.view {
-        View::Clean
+fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
+    let mut pairs = Vec::new();
+    match (&app.modal, app.view) {
+        (Some(Modal::Confirm(_)), _) => pairs.extend([("Confirm", "y"), ("Cancel", "Esc")]),
+        (Some(Modal::Filter(_)), _) => pairs.extend([("Apply filter", "Enter"), ("Cancel", "Esc")]),
+        (Some(_), _) => pairs.push(("Close", "Esc")),
+        (None, View::Clean) => {
+            pairs.push(if app.scanning {
+                ("Cancel scan", "Esc")
+            } else if app.asking.is_some() {
+                ("Cancel AI", "Esc")
+            } else {
+                ("Scan", "r")
+            });
+            let group = app.current_group();
+            let selectable = group.map_or_else(
+                || app.current().is_some_and(|row| row.action != Action::Never),
+                |group| {
+                    group
+                        .members
+                        .iter()
+                        .any(|&i| app.rows[i].action != Action::Never)
+                },
+            );
+            if app.pane == Pane::Categories {
+                pairs.push(("Items", "Tab"));
+            } else if let Some(group) = group {
+                let action = if app.expanded.contains(&group.id) {
+                    "Hide items"
+                } else {
+                    "List items"
+                };
+                pairs.push((action, "Enter"));
+                if selectable {
+                    pairs.push(("Select all", "Space"));
+                }
+            } else {
+                if matches!(app.visible().get(app.cursor), Some(ItemLine::Member(..))) {
+                    pairs.push(("Hide items", "Enter"));
+                }
+                if selectable {
+                    pairs.push(("Select", "Space"));
+                }
+            }
+            if selectable || !app.selected.is_empty() {
+                pairs.push(("Remove", "d"));
+            }
             if app
-                .current_group()
-                .is_some_and(|g| app.expanded.contains(&g.id)) =>
-        {
-            " enter hide items  space select all  a auto  d remove  s ask AI  r scan  ? help"
+                .visible_items()
+                .any(|i| app.rows[i].action == Action::Auto)
+            {
+                pairs.push(("Select auto", "a"));
+            }
+            if !app.scanning
+                && app.asking.is_none()
+                && app
+                    .visible_items()
+                    .any(|i| app.rows[i].action != Action::Never)
+            {
+                pairs.push(("Ask AI", "s"));
+            }
+            pairs.extend([("Filter", "/"), ("Sort", "o")]);
         }
-        View::Clean if app.current_group().is_some() => {
-            " enter list items  space select all  a auto  d remove  s ask AI  r scan  ? help"
+        (None, View::Explore) => {
+            if app
+                .explore
+                .entries
+                .get(app.explore.cursor)
+                .is_some_and(|entry| entry.is_dir)
+            {
+                pairs.push(("Open", "Enter"));
+            }
+            if app.explore.path.parent().is_some() {
+                pairs.push(("Up", "Backspace"));
+            }
         }
-        View::Clean => {
-            " space select  a auto  d remove  s ask AI  r scan  / filter  ? help  q quit"
+        (None, View::Pending) if !app.pending.entries.is_empty() => {
+            pairs.extend([("Select", "Space"), ("Approve", "d"), ("Reject", "x")]);
         }
-        View::Explore => " enter open  backspace up  read-only view  ? help  q quit",
-        View::Pending => " space select  d approve  x reject  ? help  q quit",
-        View::History
+        (None, View::History)
             if app
                 .history
                 .ops
                 .get(app.history.cursor)
                 .is_some_and(|op| !app.history.restorable(op).is_empty()) =>
         {
-            " u put back from Trash  ? help  q quit"
+            pairs.push(("Restore", "u"));
         }
-        View::History => " ? help  q quit",
+        _ => {}
     }
+    if app.modal.is_none() {
+        pairs.extend([("Help", "?"), ("Quit", "q")]);
+    }
+    pairs
+}
+
+fn key_hints(app: &App, width: u16, theme: Theme) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1;
+    let divider = " │ ";
+    let help_width = "Help ⟨?⟩".width();
+    for (action, key) in available_shortcuts(app) {
+        let token = format!("⟨{key}⟩");
+        let separator = if spans.len() == 1 { 0 } else { divider.width() };
+        let required = separator + action.width() + 1 + token.width();
+        let reserve = if matches!(action, "Help" | "Quit") {
+            0
+        } else {
+            divider.width() + help_width
+        };
+        if used + required + reserve > usize::from(width) {
+            continue;
+        }
+        if separator > 0 {
+            spans.push(Span::styled(divider, theme.fg(Color::DarkGray)));
+        }
+        spans.push(Span::raw(format!("{action} ")));
+        spans.push(Span::styled(
+            token,
+            theme.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        used += required;
+    }
+    Line::from(spans)
 }
 
 fn count(n: usize) -> String {
@@ -235,7 +345,15 @@ fn block(title: &str, focused: bool, theme: Theme) -> Block<'static> {
     };
     Block::new()
         .borders(Borders::ALL)
-        .title(title)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            title,
+            if focused {
+                theme.border(true)
+            } else {
+                Style::new()
+            },
+        ))
         .border_style(theme.border(focused))
 }
 
@@ -292,11 +410,21 @@ fn bold_header(cells: Vec<Cell<'static>>) -> TableRow<'static> {
     TableRow::new(cells).style(Style::new().add_modifier(Modifier::BOLD))
 }
 
+const CURSOR_WIDTH: u16 = 2;
+
 fn row_style(theme: Theme, focused: bool) -> Style {
     if focused {
         theme.highlight()
     } else {
         Theme::dim_highlight()
+    }
+}
+
+fn cursor_symbol(theme: Theme, focused: bool) -> Span<'static> {
+    if focused {
+        Span::styled("› ", theme.border(true))
+    } else {
+        Span::raw("  ")
     }
 }
 
@@ -324,7 +452,8 @@ fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 
 fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let focused = app.pane == Pane::Categories;
-    let name_width = usize::from(area.width).saturating_sub(2 + 10 + 1);
+    let name_width =
+        usize::from(area.width.saturating_sub(CURSOR_WIDTH)).saturating_sub(2 + 10 + 1);
     let rows: Vec<TableRow> = app
         .categories()
         .iter()
@@ -340,7 +469,9 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .collect();
     let table = Table::new(rows, [Constraint::Min(8), Constraint::Length(10)])
         .block(block("Categories", focused, theme))
-        .row_highlight_style(row_style(theme, focused));
+        .row_highlight_style(row_style(theme, focused))
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_symbol(cursor_symbol(theme, focused));
     let mut state = TableState::default().with_selected(Some(app.category_index()));
     frame.render_stateful_widget(table, area, &mut state);
 }
@@ -394,8 +525,8 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     // Narrow terminals get short risk labels (the details pane spells them
     // out) so paths stay readable.
     let risk_width = if ai_letter { 6 } else { 14 };
-    let path_width =
-        usize::from(area.width).saturating_sub(3 + 10 + risk_width + 6 + ai_width + gaps + 2);
+    let path_width = usize::from(area.width.saturating_sub(CURSOR_WIDTH))
+        .saturating_sub(3 + 10 + risk_width + 6 + ai_width + gaps + 2);
     let cols = Columns {
         ai,
         ai_letter,
@@ -431,7 +562,9 @@ fn render_items(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let table = Table::new(rows, widths)
         .header(header)
         .block(block(&title, focused, theme))
-        .row_highlight_style(row_style(theme, focused));
+        .row_highlight_style(row_style(theme, focused))
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_symbol(cursor_symbol(theme, focused));
     let mut state = TableState::default().with_selected(Some(app.cursor));
     frame.render_stateful_widget(table, area, &mut state);
 }
@@ -794,7 +927,8 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         frame.render_widget(Paragraph::new(text).block(block(&title, true, theme)), area);
         return;
     }
-    let name_width = usize::from(area.width).saturating_sub(10 + 9 + 2 + 2);
+    let name_width =
+        usize::from(area.width.saturating_sub(CURSOR_WIDTH)).saturating_sub(10 + 9 + 2 + 2);
     let rows: Vec<TableRow> = ex
         .entries
         .iter()
@@ -825,7 +959,9 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         Cell::from("NAME"),
     ]))
     .block(block(&title, true, theme))
-    .row_highlight_style(theme.highlight());
+    .row_highlight_style(theme.highlight())
+    .highlight_spacing(HighlightSpacing::Always)
+    .highlight_symbol(cursor_symbol(theme, true));
     let mut state = TableState::default().with_selected(Some(ex.cursor));
     frame.render_stateful_widget(table, area, &mut state);
 }
@@ -850,7 +986,8 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         return;
     }
     let (list, details) = split_list_details(area);
-    let path_width = usize::from(list.width).saturating_sub(3 + 10 + 14 + 16 + 5 + 2);
+    let path_width = usize::from(list.width.saturating_sub(CURSOR_WIDTH))
+        .saturating_sub(3 + 10 + 14 + 16 + 4 + 2);
     let rows: Vec<TableRow> = p
         .entries
         .iter()
@@ -892,7 +1029,9 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         Cell::from("PATH"),
     ]))
     .block(block(&title, true, theme))
-    .row_highlight_style(theme.highlight());
+    .row_highlight_style(theme.highlight())
+    .highlight_spacing(HighlightSpacing::Always)
+    .highlight_symbol(cursor_symbol(theme, true));
     let mut state = TableState::default().with_selected(Some(p.cursor));
     frame.render_stateful_widget(table, list, &mut state);
 
@@ -920,6 +1059,20 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     );
 }
 
+fn history_column_widths(inner_width: u16, spacing: u16) -> (u16, u16, u16, u16, u16) {
+    let (when, freed) = (20, 10);
+    let (wide_id, wide_actor) = (20, 16);
+    let min_wide_outcomes = 24;
+    let (id, actor) =
+        if inner_width < wide_id + when + wide_actor + freed + 4 * spacing + min_wide_outcomes {
+            (12, 10)
+        } else {
+            (wide_id, wide_actor)
+        };
+    let outcomes = inner_width.saturating_sub(id + when + actor + freed + 4 * spacing);
+    (id, when, actor, freed, outcomes)
+}
+
 fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let h = &app.history;
     if h.ops.is_empty() {
@@ -932,17 +1085,10 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let (list, details) = split_list_details(area);
     let table_block = block("History", true, theme);
     let spacing = 1;
-    let inner_width = table_block.inner(list).width;
-    let (when, freed) = (20, 10);
-    let (wide_id, wide_actor) = (20, 16);
-    let min_wide_outcomes = 24;
-    let (id, actor) =
-        if inner_width < wide_id + when + wide_actor + freed + 4 * spacing + min_wide_outcomes {
-            (13, 10)
-        } else {
-            (wide_id, wide_actor)
-        };
-    let outcomes = inner_width.saturating_sub(id + when + actor + freed + 4 * spacing);
+    let (id, when, actor, freed, outcomes) = history_column_widths(
+        table_block.inner(list).width.saturating_sub(CURSOR_WIDTH),
+        spacing,
+    );
     let rows: Vec<TableRow> = h
         .ops
         .iter()
@@ -979,7 +1125,9 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     ]))
     .column_spacing(spacing)
     .block(table_block)
-    .row_highlight_style(theme.highlight());
+    .row_highlight_style(theme.highlight())
+    .highlight_spacing(HighlightSpacing::Always)
+    .highlight_symbol(cursor_symbol(theme, true));
     let mut state = TableState::default().with_selected(Some(h.cursor));
     frame.render_stateful_widget(table, list, &mut state);
 
@@ -1209,7 +1357,11 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
     };
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(format!(" {} ", head(&title, inner.saturating_sub(2))))
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            format!(" {} ", head(&title, inner.saturating_sub(2))),
+            border,
+        ))
         .border_style(border);
     let body = block.inner(rect);
     frame.render_widget(Clear, rect);

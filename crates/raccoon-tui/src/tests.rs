@@ -361,18 +361,20 @@ fn history_narrow_layout_and_restore_hint_follow_the_selection() {
     keys(&mut app, "4");
     let screen = render(&app, 80, 24);
     assert!(screen.contains("2027-01-15T08:00:00Z"));
-    assert!(screen.contains("0123456789ab…"));
-    assert!(screen.contains("restore-0000…"));
+    assert!(screen.contains("0123456789a…"));
+    assert!(screen.contains(deleted));
+    assert!(screen.contains(restored));
+    assert!(screen.contains("restore-000…"));
     assert!(screen.contains("deleted 1, trashed 1"));
-    assert!(screen.contains("u put back from Trash"));
+    assert!(screen.contains("Restore ⟨u⟩"));
     insta::assert_snapshot!("history_80x24", screen);
 
     for _ in 0..3 {
         key(&mut app, KeyCode::Char('j'));
-        assert!(!render(&app, 80, 24).contains("u put back from Trash"));
+        assert!(!render(&app, 80, 24).contains("Restore ⟨u⟩"));
     }
     key(&mut app, KeyCode::Char('g'));
-    assert!(render(&app, 80, 24).contains("u put back from Trash"));
+    assert!(render(&app, 80, 24).contains("Restore ⟨u⟩"));
     key(&mut app, KeyCode::Char('u'));
     assert!(matches!(
         app.modal.as_ref(),
@@ -431,6 +433,60 @@ fn only_the_focused_pane_has_the_strong_highlight() {
             .contains(Modifier::REVERSED)
     );
     assert!(row_text(buffer, 1).contains("▶ Categories"));
+}
+
+#[test]
+fn selected_row_keeps_policy_colors() {
+    let f = fixture();
+    let terminal = draw(&f.app, 160, 48, true);
+    let buffer = terminal.backend().buffer();
+    let y = find_row(buffer, "293.0 KiB regenerable");
+    let row = row_text(buffer, y);
+    assert!(row.contains('›'));
+    let size = u16::try_from(row[..row.rfind("293.0 KiB").unwrap()].chars().count()).unwrap();
+    assert_eq!(buffer[(size, y)].fg, ratatui::style::Color::White);
+    for label in ["regenerable", "auto"] {
+        let x = u16::try_from(row[..row.find(label).unwrap()].chars().count()).unwrap();
+        assert_eq!(buffer[(x, y)].fg, ratatui::style::Color::Green);
+        assert_eq!(buffer[(x, y)].bg, ratatui::style::Color::Indexed(237));
+    }
+}
+
+#[test]
+fn shortcut_footer_fits_and_tracks_focus() {
+    let mut f = fixture();
+    let narrow = draw(&f.app, 80, 24, false);
+    let wide = draw(&f.app, 160, 48, false);
+    let narrow_keys = row_text(narrow.backend().buffer(), 23);
+    let wide_keys = row_text(wide.backend().buffer(), 47);
+    assert!(narrow_keys.contains("Help ⟨?⟩"));
+    assert!(wide_keys.contains("Sort ⟨o⟩"));
+    for pair in narrow_keys.trim().split(" │ ") {
+        assert!(pair.ends_with('⟩') && wide_keys.contains(pair), "{pair}");
+    }
+    key(&mut f.app, KeyCode::Tab);
+    let categories = draw(&f.app, 80, 24, false);
+    assert!(row_text(categories.backend().buffer(), 23).contains("Items ⟨Tab⟩"));
+}
+
+#[test]
+fn shortcut_footer_hides_unavailable_actions() {
+    let mut f = fixture();
+    for row in &mut f.app.rows {
+        row.action = raccoon_core::config::Action::Never;
+    }
+    let screen = draw(&f.app, 160, 48, false);
+    let keys = row_text(screen.backend().buffer(), 47);
+    for hint in ["Select ⟨Space⟩", "Remove ⟨d⟩", "Ask AI ⟨s⟩"] {
+        assert!(!keys.contains(hint), "{keys}");
+    }
+
+    let mut f = fixture();
+    f.app.scanning = true;
+    let screen = draw(&f.app, 160, 48, false);
+    let keys = row_text(screen.backend().buffer(), 47);
+    assert!(keys.contains("Cancel scan ⟨Esc⟩"));
+    assert!(!keys.contains("Ask AI ⟨s⟩"));
 }
 
 #[test]
