@@ -152,6 +152,21 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 fn status_line(app: &App) -> String {
+    if app.view == View::Explore {
+        let explore = &app.explore;
+        if explore.refreshing() {
+            return " Refreshing…".to_owned();
+        }
+        let stale = if explore.stale {
+            " Stale listing · r to refresh"
+        } else {
+            ""
+        };
+        return match (&explore.error, explore.entries.is_empty() && !explore.stale) {
+            (Some(error), false) => format!("{stale} · {}", sanitize_display(error)),
+            _ => stale.to_owned(),
+        };
+    }
     if let Some(asking) = &app.asking {
         return format!(
             " Asking {} about {}… {} s · Esc cancels",
@@ -263,11 +278,12 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             pairs.extend([("Filter", "/"), ("Sort", "o")]);
         }
         (None, View::Explore) => {
+            pairs.push(("Refresh", "r"));
             if app
                 .explore
                 .entries
                 .get(app.explore.cursor)
-                .is_some_and(|entry| entry.is_dir)
+                .is_some_and(|entry| entry.is_dir && !app.explore.blocked)
             {
                 pairs.push(("Open", "Enter"));
             }
@@ -916,9 +932,14 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let suffix = format!(" · {} · read-only", human_bytes(total));
     let room = usize::from(area.width).saturating_sub(suffix.width() + 8);
     let title = format!("{}{suffix}", tail(&app.show(&ex.path), room));
-    if ex.loading || ex.entries.is_empty() {
-        let text = if ex.loading {
-            "Measuring…".to_owned()
+    if ex.loading() || ex.entries.is_empty() {
+        let text = if ex.loading() {
+            if ex.refreshing() {
+                "Refreshing…"
+            } else {
+                "Measuring…"
+            }
+            .to_owned()
         } else if let Some(e) = &ex.error {
             format!("Cannot read this directory: {}", sanitize_display(e))
         } else {
@@ -1191,7 +1212,10 @@ const HELP: &[(&str, &str)] = &[
         "/  Esc",
         "filter by path / clear the filter (Esc also cancels)",
     ),
-    ("o  r", "cycle sort (size, age, risk) / scan again"),
+    (
+        "o  r",
+        "cycle sort / scan again (Explore: refresh current folder)",
+    ),
     ("s", "ask the AI for advice (never removes anything)"),
     ("x  u", "Pending: reject · History: put trashed items back"),
 ];

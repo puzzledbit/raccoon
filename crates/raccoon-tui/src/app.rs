@@ -10,10 +10,10 @@ use std::time::Instant;
 use raccoon_ai::{Advisor, AiError, SuggestReport};
 use raccoon_core::config::AiConfig;
 
+use crate::explore_view::ExploreState;
 use raccoon_core::Session;
 use raccoon_core::config::{Action, RemoveMode};
 use raccoon_core::exec::Actor;
-use raccoon_core::explore::Entry;
 use raccoon_core::group;
 use raccoon_core::journal::{Operation, Outcome, OutcomeKind, operations};
 use raccoon_core::pending::PendingEntry;
@@ -228,17 +228,6 @@ impl AiJob {
 }
 
 #[derive(Debug, Default)]
-pub struct ExploreState {
-    pub path: PathBuf,
-    pub entries: Vec<Entry>,
-    pub cursor: usize,
-    pub loading: bool,
-    pub error: Option<String>,
-    /// Entry to highlight once the listing arrives (after going up).
-    reselect: Option<PathBuf>,
-}
-
-#[derive(Debug, Default)]
 pub struct PendingState {
     pub entries: Vec<PendingEntry>,
     /// Whether each entry's path still exists, checked on reload.
@@ -351,10 +340,7 @@ impl App {
             sort: Sort::Size,
             modal: None,
             status: String::new(),
-            explore: ExploreState {
-                path: home,
-                ..ExploreState::default()
-            },
+            explore: ExploreState::new(home),
             pending: PendingState::default(),
             history: HistoryState::default(),
             now,
@@ -609,32 +595,6 @@ impl App {
         self.refresh();
     }
 
-    pub fn on_explore_done(&mut self, path: &Path, result: std::io::Result<Vec<Entry>>) {
-        if path != self.explore.path.as_path() {
-            return; // a stale result for a directory the user already left
-        }
-        self.explore.loading = false;
-        self.explore.cursor = 0;
-        match result {
-            Ok(entries) => {
-                self.explore.entries = entries;
-                self.explore.error = None;
-                if let Some(child) = self.explore.reselect.take() {
-                    self.explore.cursor = self
-                        .explore
-                        .entries
-                        .iter()
-                        .position(|e| e.path == child)
-                        .unwrap_or(0);
-                }
-            }
-            Err(e) => {
-                self.explore.entries.clear();
-                self.explore.error = Some(e.to_string());
-            }
-        }
-    }
-
     fn reload_pending(&mut self) {
         match self.session.pending().load() {
             Ok(queue) => self.pending.entries = queue.entries,
@@ -710,11 +670,14 @@ impl App {
     }
 
     fn switch(&mut self, view: View) -> Effect {
+        if self.view == View::Explore && view != View::Explore {
+            self.explore.stop_preload();
+        }
         self.view = view;
         match view {
             View::Pending => self.reload_pending(),
             View::History => self.reload_history(),
-            View::Explore if self.explore.entries.is_empty() && !self.explore.loading => {
+            View::Explore if !self.explore.initialized() => {
                 return self.explore_to(self.explore.path.clone(), None);
             }
             _ => {}
@@ -1010,8 +973,11 @@ impl App {
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(entry) = self.explore.entries.get(self.explore.cursor)
                     && entry.is_dir
+                    && !self.explore.blocked
                 {
-                    return self.explore_to(entry.path.clone(), None);
+                    let path = entry.path.clone();
+                    self.explore.open(path.clone());
+                    return Effect::Explore(path);
                 }
             }
             KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => {
@@ -1020,6 +986,7 @@ impl App {
                     return self.explore_to(parent.to_path_buf(), Some(child));
                 }
             }
+            KeyCode::Char('r') => self.explore.refresh(),
             code => {
                 Self::move_cursor(&mut self.explore.cursor, self.explore.entries.len(), code);
             }
@@ -1028,12 +995,11 @@ impl App {
     }
 
     fn explore_to(&mut self, path: PathBuf, reselect: Option<PathBuf>) -> Effect {
-        self.explore.path.clone_from(&path);
-        self.explore.entries.clear();
-        self.explore.cursor = 0;
-        self.explore.loading = true;
-        self.explore.reselect = reselect;
-        Effect::Explore(path)
+        self.explore.navigate(path.clone(), reselect);
+        self.explore
+            .request
+            .as_ref()
+            .map_or(Effect::None, |_| Effect::Explore(path))
     }
 
     fn on_pending_key(&mut self, key: KeyEvent) -> Effect {
@@ -1289,7 +1255,14 @@ impl App {
                 true,
                 self.session
                     .approve_pending(&ids, false, &Actor::Human, self.now)
-                    .map(|r| self.outcome_lines(&r.apply.results, r.apply.freed_bytes))
+                    .map(|r| {
+                        for result in &r.apply.results {
+                            if result.outcome.removed() {
+                                self.explore.invalidate(&result.path);
+                            }
+                        }
+                        self.outcome_lines(&r.apply.results, r.apply.freed_bytes)
+                    })
                     .map_err(|e| e.to_string()),
             ),
             Op::Reject(ids) => (
@@ -1312,6 +1285,11 @@ impl App {
                 self.session
                     .restore(Some(&op_id), &Actor::Human, self.now)
                     .map(|r| {
+                        for result in &r.results {
+                            if result.outcome == RestoreOutcome::Restored {
+                                self.explore.invalidate(&result.path);
+                            }
+                        }
                         let restored = r
                             .results
                             .iter()
@@ -1382,6 +1360,11 @@ impl App {
             .session
             .apply(&plan, &Actor::Human, false, self.now)
             .map_err(|e| e.to_string())?;
+        for result in &report.results {
+            if result.outcome.removed() {
+                self.explore.invalidate(&result.path);
+            }
+        }
         let removed: HashSet<&String> = report
             .results
             .iter()

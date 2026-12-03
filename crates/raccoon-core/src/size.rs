@@ -105,8 +105,32 @@ pub(crate) fn measure_open(
     }
     let mut usage = ctx.account(meta.into());
     let entries = Dir::new(fsat::open_child(root, ".")?)?;
-    ctx.walk_open(entries, Path::new(""), 0, &mut usage)?;
+    ctx.walk_open(entries, Path::new(""), 0, &mut usage, true)?;
     Ok(usage)
+}
+
+/// TUI accounting starts at an already inspected child and never re-resolves
+/// its absolute path. Unreadable branches contribute the usage seen so far.
+pub(crate) fn measure_explore_child(
+    parent: impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    stat: &Stat,
+    cancel: &AtomicBool,
+) -> Usage {
+    let ctx = Ctx {
+        root: Path::new(""),
+        managed_git: &[],
+        dev: fsat::key(stat).0,
+        seen: &Mutex::new(HashSet::new()),
+        progress: &Progress::default(),
+        cancel,
+    };
+    let meta = Entry::from(stat);
+    let mut usage = ctx.account(meta);
+    if meta.directory && !stat_is_dataless(stat) && !cancel.load(Ordering::Relaxed) {
+        let _ = ctx.open_and_walk(parent, name, stat, Path::new(""), 0, &mut usage, false);
+    }
+    usage
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +225,7 @@ impl Ctx<'_> {
         relative: &Path,
         depth: usize,
         usage: &mut Usage,
+        strict: bool,
     ) -> io::Result<()> {
         if depth >= fsat::MAX_DEPTH {
             return Err(io::Error::other(
@@ -208,13 +233,20 @@ impl Ctx<'_> {
             ));
         }
         while let Some(entry) = entries.read() {
+            if self.cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let entry = entry?;
             let name = entry.file_name();
             if name == c"." || name == c".." {
                 continue;
             }
             let dir = entries.fd()?;
-            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(_) if !strict => continue,
+                Err(error) => return Err(error.into()),
+            };
             if fsat::key(&stat).0 != self.dev {
                 usage.foreign_mounts += 1;
                 continue;
@@ -226,22 +258,39 @@ impl Ctx<'_> {
             }
             *usage = usage.merge(self.account(meta));
             if directory {
-                if stat_is_dataless(&stat) {
-                    return Err(io::Error::other("directory contents are cloud-only"));
-                }
-                let child = fsat::open_child(dir, name)?;
-                let opened = fstat(&child)?;
-                if fsat::key(&opened) != fsat::key(&stat) {
-                    return Err(fsat::replaced());
-                }
-                if stat_is_dataless(&opened) {
-                    return Err(io::Error::other("directory contents are cloud-only"));
-                }
                 let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-                self.walk_open(Dir::new(child)?, &path, depth + 1, usage)?;
+                let result = self.open_and_walk(dir, name, &stat, &path, depth + 1, usage, strict);
+                if strict {
+                    result?;
+                }
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_and_walk(
+        &self,
+        dir: impl std::os::fd::AsFd,
+        name: &std::ffi::CStr,
+        stat: &Stat,
+        relative: &Path,
+        depth: usize,
+        usage: &mut Usage,
+        strict: bool,
+    ) -> io::Result<()> {
+        if stat_is_dataless(stat) {
+            return Err(io::Error::other("directory contents are cloud-only"));
+        }
+        let child = fsat::open_child(dir, name)?;
+        let opened = fstat(&child)?;
+        if fsat::key(&opened) != fsat::key(stat) {
+            return Err(fsat::replaced());
+        }
+        if stat_is_dataless(&opened) {
+            return Err(io::Error::other("directory contents are cloud-only"));
+        }
+        self.walk_open(Dir::new(child)?, relative, depth, usage, strict)
     }
 
     /// Publishes progress once per directory: shared counters updated per
@@ -328,12 +377,12 @@ impl Ctx<'_> {
 }
 
 #[cfg(target_os = "macos")]
-fn stat_is_dataless(stat: &Stat) -> bool {
+pub(crate) fn stat_is_dataless(stat: &Stat) -> bool {
     util::is_dataless_flag(stat.st_flags)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stat_is_dataless(_stat: &Stat) -> bool {
+pub(crate) fn stat_is_dataless(_stat: &Stat) -> bool {
     false
 }
 

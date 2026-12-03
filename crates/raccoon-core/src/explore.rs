@@ -1,10 +1,17 @@
 //! Read-only "where did my disk go" listing of a directory's children.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
+use rustix::fs::{AtFlags, CWD, Dir, FileType, fstat, statat};
+use std::os::unix::ffi::OsStrExt;
+
+use crate::fsat;
 use serde::{Deserialize, Serialize};
 
 use crate::size::{self, Progress};
@@ -43,9 +50,241 @@ pub fn children(
     Ok(entries)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryId {
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub identity: Option<DirectoryId>,
+    device: Option<u64>,
+    pub entries: Arc<[Entry]>,
+    pub directories: HashMap<PathBuf, DirectoryId>,
+}
+
+impl Listing {
+    pub fn preload_identity(&self, path: &Path) -> Option<DirectoryId> {
+        self.directories
+            .get(path)
+            .copied()
+            .filter(|id| Some(id.device) == self.device)
+    }
+}
+
+/// Checks that a cached directory still names the same readable directory.
+pub fn validate_directory(path: &Path, expected: Option<DirectoryId>) -> io::Result<()> {
+    open_directory(path, expected).map(|_| ())
+}
+
+fn open_directory(
+    path: &Path,
+    expected: Option<DirectoryId>,
+) -> io::Result<(rustix::fd::OwnedFd, DirectoryId)> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute directory",
+        ));
+    }
+    let mut fd = fsat::open_child(CWD, "/")?;
+    let mut stat = fstat(&fd)?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory path",
+            ));
+        };
+        let observed = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(observed.st_mode) != FileType::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory was replaced",
+            ));
+        }
+        if size::stat_is_dataless(&observed) {
+            return Err(io::Error::other("directory contents are cloud-only"));
+        }
+        let next = fsat::open_child(&fd, name).map_err(|error| match error {
+            rustix::io::Errno::LOOP | rustix::io::Errno::MLINK | rustix::io::Errno::NOTDIR => {
+                io::Error::new(io::ErrorKind::InvalidInput, "directory was replaced")
+            }
+            other => other.into(),
+        })?;
+        stat = fstat(&next)?;
+        if fsat::key(&stat) != fsat::key(&observed) || size::stat_is_dataless(&stat) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory was replaced",
+            ));
+        }
+        fd = next;
+    }
+    let (device, inode) = fsat::key(&stat);
+    let id = DirectoryId { device, inode };
+    if expected.is_some_and(|expected| expected != id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory was replaced",
+        ));
+    }
+    Ok((fd, id))
+}
+
+/// Measures through directory descriptors and records identities for cached navigation.
+pub fn listing(
+    dir: &Path,
+    expected: Option<DirectoryId>,
+    cancel: &AtomicBool,
+    max_rows: Option<(&AtomicBool, usize)>,
+) -> io::Result<Listing> {
+    let (fd, id) = open_directory(dir, expected)?;
+    let mut reader = Dir::read_from(&fd)?;
+    let mut children = Vec::new();
+    while let Some(entry) = reader.read() {
+        check_cancelled(cancel)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        if max_rows.is_some_and(|(speculative, limit)| {
+            speculative.load(Ordering::Relaxed) && children.len() >= limit
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "directory exceeds the preload row limit",
+            ));
+        }
+        if let Ok(stat) = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            children.push((name.to_owned(), stat));
+        }
+    }
+    if max_rows.is_some_and(|(speculative, _)| speculative.load(Ordering::Relaxed))
+        && children
+            .iter()
+            .any(|(_, stat)| fsat::key(stat).0 != id.device)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "directory contains a foreign mount",
+        ));
+    }
+    let entries: Vec<_> = children
+        .into_par_iter()
+        .map(|(name, stat)| {
+            let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            let (device, inode) = fsat::key(&stat);
+            let is_dir = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+            let usage = size::measure_explore_child(&fd, &name, &stat, cancel);
+            let identity =
+                (is_dir && !size::stat_is_dataless(&stat)).then_some(DirectoryId { device, inode });
+            (
+                Entry {
+                    path,
+                    is_dir,
+                    bytes: usage.bytes,
+                    files: usage.files,
+                    newest_mtime: usage.newest_mtime,
+                },
+                identity,
+            )
+        })
+        .collect();
+    check_cancelled(cancel)?;
+    validate_directory(dir, Some(id))?;
+    let mut result = Listing {
+        identity: Some(id),
+        device: Some(id.device),
+        ..Listing::default()
+    };
+    let mut rows = Vec::with_capacity(entries.len());
+    for (entry, identity) in entries {
+        if let Some(identity) = identity {
+            result.directories.insert(entry.path.clone(), identity);
+        }
+        rows.push(entry);
+    }
+    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    result.entries = rows.into();
+    Ok(result)
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "measurement cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_listing_matches_accounting_and_rejects_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), vec![1; 1_000]).unwrap();
+        fs::hard_link(child.join("file"), child.join("link")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let measured = listing(&dir.path().canonicalize().unwrap(), None, &cancel, None).unwrap();
+        let ordinary = children(&root, &Progress::default(), &cancel).unwrap();
+        assert_eq!(&*measured.entries, &ordinary);
+        let expected = measured.preload_identity(&child).unwrap();
+        fs::rename(&child, dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("moved"), &child).unwrap();
+        assert!(validate_directory(&child, Some(expected)).is_err());
+        assert!(listing(&child, Some(expected), &cancel, None).is_err());
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(validate_directory(&alias.join("moved"), Some(expected)).is_err());
+    }
+
+    #[test]
+    fn tui_listing_rejects_oversized_and_cancelled_preloads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"bytes").unwrap();
+        let cancel = AtomicBool::new(false);
+        let speculative = AtomicBool::new(true);
+        assert_eq!(
+            listing(
+                &dir.path().canonicalize().unwrap(),
+                None,
+                &cancel,
+                Some((&speculative, 0))
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        speculative.store(false, Ordering::Relaxed);
+        assert!(
+            listing(
+                &dir.path().canonicalize().unwrap(),
+                None,
+                &cancel,
+                Some((&speculative, 0))
+            )
+            .is_ok()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            listing(&dir.path().canonicalize().unwrap(), None, &cancel, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 
     #[test]
     fn lists_children_largest_first() {

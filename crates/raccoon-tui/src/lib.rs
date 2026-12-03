@@ -4,6 +4,7 @@
 //! stdin and stdout are terminals.
 
 mod app;
+mod explore_view;
 mod ui;
 
 use std::collections::HashSet;
@@ -16,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use raccoon_core::Session;
-use raccoon_core::explore::{self, Entry};
+use raccoon_core::explore::{self, Listing};
 use raccoon_core::scan::{self, ScanOptions, ScanReport};
 use raccoon_core::size::Progress;
 use raccoon_core::util::now;
@@ -25,7 +26,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use crate::app::{App, DialogLine, Effect, Modal};
+use crate::app::{App, DialogLine, Effect, Modal, View};
+use crate::explore_view::{MAX_ROWS, Mode, Request};
 use crate::ui::Theme;
 
 /// Keys arriving this soon after a confirmation opens are ignored, so a
@@ -73,9 +75,11 @@ struct ScanJob {
 }
 
 struct ExploreJob {
-    path: PathBuf,
-    rx: Receiver<io::Result<Vec<Entry>>>,
+    request: Request,
+    rx: Receiver<io::Result<Listing>>,
     cancel: Arc<AtomicBool>,
+    speculative: Arc<AtomicBool>,
+    started_speculative: bool,
 }
 
 struct AiRun {
@@ -191,7 +195,7 @@ fn event_loop(
 
         let effect = next_effect(&mut app, &mut input, &mut confirm_opened, Instant::now, now)?;
         match effect {
-            Effect::None => {}
+            Effect::None | Effect::Explore(_) => {}
             Effect::Quit => {
                 jobs.cancel_all();
                 return Ok(());
@@ -204,7 +208,6 @@ fn event_loop(
                 app.scanning = false;
                 app.set_status("Scan cancelled; results may be incomplete. Press r to scan again.");
             }
-            Effect::Explore(path) => start_explore(&mut jobs, path),
             Effect::AskAi => {
                 if let Some(job) = app.start_ai() {
                     let cancel = Arc::new(AtomicBool::new(false));
@@ -273,18 +276,57 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
             Err(TryRecvError::Empty) => {}
         }
     }
-    if let Some(job) = &jobs.explore {
-        let result = match job.rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Disconnected) => {
-                Some(Err(io::Error::other("measuring stopped unexpectedly")))
+    poll_explore(app, &mut jobs.explore, Instant::now());
+}
+
+fn poll_explore(app: &mut App, active: &mut Option<ExploreJob>, now: Instant) {
+    let state = &mut app.explore;
+    let desired = state.request.clone();
+    let visible = app.view == View::Explore;
+    if let Some(job) = active {
+        if job.speculative.load(Ordering::Relaxed) {
+            if let Some(request) = desired.as_ref().filter(|request| {
+                request.mode == Mode::Measure
+                    && request.path == job.request.path
+                    && request.expected == job.request.expected
+                    && !job.cancel.load(Ordering::Relaxed)
+            }) {
+                job.request = request.clone();
+                job.speculative.store(false, Ordering::Relaxed);
+            } else if desired.is_some()
+                || !visible
+                || state
+                    .preload_deadline()
+                    .is_none_or(|deadline| deadline <= now)
+            {
+                job.cancel.store(true, Ordering::Relaxed);
             }
-            Err(TryRecvError::Empty) => None,
-        };
-        if let Some(result) = result {
-            app.on_explore_done(&job.path, result);
-            jobs.explore = None;
+        } else if desired.as_ref() != Some(&job.request) {
+            job.cancel.store(true, Ordering::Relaxed);
         }
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("measuring stopped unexpectedly"))
+            }
+        };
+        if !job.cancel.load(Ordering::Relaxed) {
+            if job.speculative.load(Ordering::Relaxed) {
+                if let Ok(listing) = result {
+                    state.complete_preload(&job.request, listing);
+                }
+            } else if !(job.started_speculative
+                && matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock))
+            {
+                state.complete(&job.request, result, now);
+            }
+        }
+        *active = None;
+    }
+
+    if visible && let Some(request) = state.request.clone().or_else(|| state.next_preload(now)) {
+        *active = Some(start_explore(request));
     }
 }
 
@@ -314,20 +356,34 @@ fn start_scan(app: &mut App, jobs: &mut Jobs, options: &Options) {
     jobs.scan = Some(ScanJob { rx, cancel });
 }
 
-/// Measures `path` in the background, cancelling any earlier measurement.
-fn start_explore(jobs: &mut Jobs, path: PathBuf) {
-    if let Some(job) = jobs.explore.take() {
-        job.cancel.store(true, Ordering::Relaxed);
-    }
+fn start_explore(request: Request) -> ExploreJob {
     let cancel = Arc::new(AtomicBool::new(false));
+    let started_speculative = matches!(request.mode, Mode::Preload(_));
+    let speculative = Arc::new(AtomicBool::new(started_speculative));
     let (tx, rx) = mpsc::channel();
-    let target = path.clone();
+    let target = request.clone();
     let flag = Arc::clone(&cancel);
+    let background = Arc::clone(&speculative);
     thread::spawn(move || {
-        // The receiver is gone if the user moved on; that is fine.
-        let _ = tx.send(explore::children(&target, &Progress::default(), &flag));
+        let result = if target.mode == Mode::Check {
+            explore::validate_directory(&target.path, target.expected).map(|()| Listing::default())
+        } else {
+            explore::listing(
+                &target.path,
+                target.expected,
+                &flag,
+                Some((&background, MAX_ROWS)),
+            )
+        };
+        let _ = tx.send(result);
     });
-    jobs.explore = Some(ExploreJob { path, rx, cancel });
+    ExploreJob {
+        request,
+        rx,
+        cancel,
+        speculative,
+        started_speculative,
+    }
 }
 
 #[cfg(test)]

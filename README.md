@@ -53,7 +53,7 @@ Scanning never reads file contents and never descends into cloud-only (iCloud "d
 Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, switched with `1`–`4`:
 
 - **Clean**: categories, items and a details pane that explains each decision. `space` selects (on a group row, all of its items), `enter` lists or hides a group's items, `a` selects every `auto` item, and `d` removes the selection (or the highlighted item). The confirmation groups items by "delete permanently" and "move to Trash", shows the total, and is accepted only by a plain `y` typed after it appears; keys typed earlier and pasted text are ignored.
-- **Explore**: browse directories by size, read-only.
+- **Explore**: browse directories by size, read-only. Enter opens a directory, Backspace returns to its parent, and `r` remeasures the current folder. Listings are cached for the session, and Explore preloads some nearby folders in the background. Cached sizes reflect the last measurement.
 - **Pending**: approve (`d`) or reject (`x`) items that agents queued.
 - **History**: past operations and the items they touched; `u` puts trashed items back.
 

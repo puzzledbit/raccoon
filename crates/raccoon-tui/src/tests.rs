@@ -245,7 +245,7 @@ fn help_explore_and_empty_views_snapshots() {
     let effect = key(&mut f.app, KeyCode::Char('2'));
     assert!(matches!(effect, Effect::Explore(_)));
     let home = f.app.session.env.home.clone();
-    f.app.on_explore_done(&home, explore(&home));
+    explore_done(&mut f.app, &home, explore(&home));
     f.app.explore.cursor = f
         .app
         .explore
@@ -257,8 +257,31 @@ fn help_explore_and_empty_views_snapshots() {
         key(&mut f.app, KeyCode::Enter),
         Effect::Explore(code.clone())
     );
-    f.app.on_explore_done(&code, explore(&code));
+    explore_done(&mut f.app, &code, explore(&code));
     snapshot("explore", &f.app);
+}
+
+fn explore_done(
+    app: &mut App,
+    path: &Path,
+    result: std::io::Result<Vec<raccoon_core::explore::Entry>>,
+) {
+    if let Some(request) = app
+        .explore
+        .request
+        .clone()
+        .filter(|request| request.path == path)
+    {
+        app.explore.complete(
+            &request,
+            result.map(|entries| {
+                let mut listing = raccoon_core::explore::Listing::default();
+                listing.entries = entries.into();
+                listing
+            }),
+            std::time::Instant::now(),
+        );
+    }
 }
 
 /// Like the app's measurement, with file-system independent sizes.
@@ -837,7 +860,7 @@ fn explore_goes_up_to_the_previous_directory_and_ignores_stale_results() {
     let home = f.app.session.env.home.clone();
     let code = home.join("code");
     key(&mut f.app, KeyCode::Char('2'));
-    f.app.on_explore_done(&home, explore(&home));
+    explore_done(&mut f.app, &home, explore(&home));
     f.app.explore.cursor = f
         .app
         .explore
@@ -847,14 +870,11 @@ fn explore_goes_up_to_the_previous_directory_and_ignores_stale_results() {
         .unwrap();
     key(&mut f.app, KeyCode::Enter);
     // A late result for the previous directory is ignored.
-    f.app.on_explore_done(&home, Ok(Vec::new()));
-    assert!(f.app.explore.loading);
-    f.app.on_explore_done(&code, explore(&code));
-    assert_eq!(
-        key(&mut f.app, KeyCode::Backspace),
-        Effect::Explore(home.clone())
-    );
-    f.app.on_explore_done(&home, explore(&home));
+    explore_done(&mut f.app, &home, Ok(Vec::new()));
+    assert!(f.app.explore.loading());
+    explore_done(&mut f.app, &code, explore(&code));
+    assert_eq!(key(&mut f.app, KeyCode::Backspace), Effect::None);
+    assert!(!f.app.explore.loading());
     assert_eq!(
         f.app.explore.entries[f.app.explore.cursor].path, code,
         "cursor returns to code/"
@@ -1490,4 +1510,71 @@ fn the_slow_ai_check_runs_on_the_worker_not_on_key_press() {
     };
     assert!(title.contains("slow"), "{title}");
     assert!(format!("{lines:?}").contains("command execution stays on"));
+}
+
+#[test]
+fn explore_adopts_a_running_preload_and_cancels_it_on_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use crate::explore_view::Mode;
+
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    let code = home.join("code");
+    key(&mut f.app, KeyCode::Char('2'));
+    let request = f.app.explore.request.clone().unwrap();
+    let listing = raccoon_core::explore::listing(&home, None, &AtomicBool::new(false), None);
+    let now = Instant::now();
+    f.app.explore.complete(&request, listing, now);
+    let preload = f.app.explore.next_preload(now).unwrap();
+    assert_eq!(preload.path, code);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut active = Some(crate::ExploreJob {
+        request: preload,
+        rx,
+        cancel: Arc::clone(&cancel),
+        speculative: Arc::new(AtomicBool::new(true)),
+        started_speculative: true,
+    });
+
+    f.app.explore.open(code);
+    crate::poll_explore(&mut f.app, &mut active, now);
+    let job = active.as_ref().unwrap();
+    assert_eq!(job.request.mode, Mode::Measure);
+    assert!(!job.speculative.load(Ordering::Relaxed));
+    assert!(!cancel.load(Ordering::Relaxed));
+
+    key(&mut f.app, KeyCode::Backspace);
+    assert_eq!(f.app.explore.path, home);
+    assert!(!f.app.explore.loading());
+    crate::poll_explore(&mut f.app, &mut active, now);
+    assert!(cancel.load(Ordering::Relaxed));
+    tx.send(Ok(raccoon_core::explore::Listing::default()))
+        .unwrap();
+    crate::poll_explore(&mut f.app, &mut active, now);
+    assert!(active.is_none());
+    assert!(!f.app.explore.entries.is_empty());
+}
+
+#[test]
+fn explore_refresh_status_and_old_rows_remain_visible_during_a_scan() {
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    f.app.scanning = true;
+    key(&mut f.app, KeyCode::Char('r'));
+    let refreshing = render(&f.app, 80, 24);
+    assert!(refreshing.contains("Refreshing…") && refreshing.contains("code/"));
+    explore_done(
+        &mut f.app,
+        &home,
+        Err(std::io::Error::other("fixture failure")),
+    );
+    let stale = render(&f.app, 80, 24);
+    assert!(stale.contains("Stale listing") && stale.contains("fixture failure"));
+    assert!(stale.contains("code/"));
 }

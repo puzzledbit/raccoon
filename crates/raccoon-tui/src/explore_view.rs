@@ -1,0 +1,540 @@
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use raccoon_core::explore::{DirectoryId, Entry, Listing};
+
+const MAX_LISTINGS: usize = 24;
+pub const MAX_ROWS: usize = 20_000;
+const PRELOAD_COUNT: usize = 8;
+const PRELOAD_TIME: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: u64,
+    pub path: PathBuf,
+    pub expected: Option<DirectoryId>,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Measure,
+    Check,
+    Refresh,
+    Preload(u8),
+}
+
+#[derive(Debug)]
+struct Cached {
+    listing: Arc<Listing>,
+    used: u64,
+    stale: bool,
+}
+
+#[derive(Debug)]
+struct Batch {
+    candidates: VecDeque<(PathBuf, DirectoryId, u8)>,
+    deadline: Instant,
+    remaining: usize,
+}
+
+#[derive(Debug)]
+pub struct ExploreState {
+    pub path: PathBuf,
+    pub entries: Arc<[Entry]>,
+    pub cursor: usize,
+    pub stale: bool,
+    pub blocked: bool,
+    pub error: Option<String>,
+    root: PathBuf,
+    current: Option<Arc<Listing>>,
+    cache: HashMap<PathBuf, Cached>,
+    reselect: Option<PathBuf>,
+    pub request: Option<Request>,
+    sequence: u64,
+    clock: u64,
+    batch: Option<Batch>,
+}
+
+impl ExploreState {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            path: root.clone(),
+            entries: Arc::default(),
+            cursor: 0,
+            stale: false,
+            blocked: false,
+            error: None,
+            root,
+            current: None,
+            cache: HashMap::new(),
+            reselect: None,
+            request: None,
+            sequence: 0,
+            clock: 0,
+            batch: None,
+        }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.current.is_none() && self.request.is_some()
+    }
+
+    pub fn refreshing(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.mode == Mode::Refresh)
+    }
+
+    pub fn initialized(&self) -> bool {
+        self.current.is_some() || self.request.is_some() || self.error.is_some()
+    }
+
+    pub fn open(&mut self, path: PathBuf) {
+        let expected = self
+            .current
+            .as_ref()
+            .and_then(|listing| listing.directories.get(&path))
+            .copied();
+        let cached = self
+            .cache
+            .get(&path)
+            .and_then(|entry| entry.listing.identity);
+        let mode = if cached.is_some() && cached == expected {
+            Mode::Check
+        } else {
+            if self.cache.contains_key(&path) {
+                self.invalidate(&path);
+            }
+            self.reset(path.clone(), None);
+            Mode::Measure
+        };
+        self.request = Some(self.make_request(path, expected, mode));
+    }
+
+    pub fn navigate(&mut self, path: PathBuf, reselect: Option<PathBuf>) {
+        self.batch = None;
+        self.request = None;
+        self.reset(path.clone(), reselect);
+        if !self.show_cached(&path) {
+            self.request = Some(self.make_request(path, None, Mode::Measure));
+        }
+        self.trim();
+    }
+
+    pub fn refresh(&mut self) {
+        if self.refreshing() {
+            return;
+        }
+        self.batch = None;
+        self.error = None;
+        self.request = Some(
+            self.make_request(
+                self.path.clone(),
+                self.current
+                    .as_ref()
+                    .and_then(|listing| listing.identity)
+                    .filter(|_| !self.blocked),
+                Mode::Refresh,
+            ),
+        );
+    }
+
+    fn reset(&mut self, path: PathBuf, reselect: Option<PathBuf>) {
+        self.path = path;
+        self.current = None;
+        self.entries = Arc::default();
+        self.cursor = 0;
+        self.stale = false;
+        self.blocked = false;
+        self.error = None;
+        self.reselect = reselect;
+    }
+
+    fn make_request(
+        &mut self,
+        path: PathBuf,
+        expected: Option<DirectoryId>,
+        mode: Mode,
+    ) -> Request {
+        self.sequence += 1;
+        Request {
+            id: self.sequence,
+            path,
+            expected,
+            mode,
+        }
+    }
+
+    fn store(&mut self, path: PathBuf, listing: Listing) {
+        self.clock += 1;
+        self.cache.insert(
+            path,
+            Cached {
+                listing: Arc::new(listing),
+                used: self.clock,
+                stale: false,
+            },
+        );
+    }
+
+    fn show_cached(&mut self, path: &Path) -> bool {
+        let Some(cached) = self.cache.get_mut(path) else {
+            return false;
+        };
+        self.clock += 1;
+        cached.used = self.clock;
+        self.entries = Arc::clone(&cached.listing.entries);
+        self.current = Some(Arc::clone(&cached.listing));
+        self.stale = cached.stale;
+        self.cursor = self
+            .reselect
+            .take()
+            .and_then(|old| self.entries.iter().position(|e| e.path == old))
+            .unwrap_or_else(|| self.cursor.min(self.entries.len().saturating_sub(1)));
+        true
+    }
+
+    fn trim(&mut self) {
+        let mut evictable: Vec<_> = self
+            .cache
+            .iter()
+            .filter(|(path, _)| **path != self.root && !self.path.starts_with(path))
+            .map(|(path, cached)| (cached.used, path.clone(), cached.listing.entries.len()))
+            .collect();
+        evictable.sort_unstable_by_key(|entry| entry.0);
+        let mut rows: usize = evictable.iter().map(|entry| entry.2).sum();
+        let mut count = evictable.len();
+        for (_, path, size) in evictable {
+            if count <= MAX_LISTINGS && rows <= MAX_ROWS {
+                break;
+            }
+            self.cache.remove(&path);
+            rows -= size;
+            count -= 1;
+        }
+    }
+
+    pub fn invalidate(&mut self, changed: &Path) {
+        self.batch = None;
+        if self.request.as_ref().is_some_and(|request| {
+            request.path.starts_with(changed) || changed.starts_with(&request.path)
+        }) {
+            self.request = None;
+            self.error = Some("Directory changed. Press r to refresh.".to_owned());
+        }
+        self.cache.retain(|path, cached| {
+            cached.stale |= changed.starts_with(path);
+            !path.starts_with(changed)
+        });
+        self.stale |= changed.starts_with(&self.path) || self.path.starts_with(changed);
+        self.blocked |= self.path.starts_with(changed);
+    }
+
+    pub fn stop_preload(&mut self) {
+        self.batch = None;
+    }
+
+    pub fn preload_deadline(&self) -> Option<Instant> {
+        self.batch.as_ref().map(|batch| batch.deadline)
+    }
+
+    pub fn next_preload(&mut self, now: Instant) -> Option<Request> {
+        let batch = self.batch.as_mut()?;
+        if batch.deadline <= now || batch.remaining == 0 {
+            self.batch = None;
+            return None;
+        }
+        while let Some((path, identity, depth)) = batch.candidates.pop_front() {
+            if !self.cache.contains_key(&path) {
+                batch.remaining -= 1;
+                return Some(self.make_request(path, Some(identity), Mode::Preload(depth)));
+            }
+        }
+        self.batch = None;
+        None
+    }
+
+    pub fn complete_preload(&mut self, request: &Request, listing: Listing) {
+        if let Mode::Preload(1) = request.mode
+            && let Some(batch) = &mut self.batch
+        {
+            let slots = batch.remaining.saturating_sub(batch.candidates.len());
+            batch.candidates.extend(
+                candidates(&listing, None, 2)
+                    .filter(|(path, _, _)| !self.cache.contains_key(path))
+                    .take(slots),
+            );
+        }
+        self.store(request.path.clone(), listing);
+        self.trim();
+    }
+
+    pub fn complete(&mut self, request: &Request, result: io::Result<Listing>, now: Instant) {
+        if self.request.as_ref() != Some(request) {
+            return;
+        }
+        self.request = None;
+        match result {
+            Ok(_) if request.mode == Mode::Check => {
+                self.batch = None;
+                self.reset(request.path.clone(), None);
+                self.show_cached(&request.path);
+                self.trim();
+            }
+            Ok(listing) => {
+                if request.mode == Mode::Refresh {
+                    self.reselect = self
+                        .entries
+                        .get(self.cursor)
+                        .map(|entry| entry.path.clone());
+                    let path = self.path.clone();
+                    self.invalidate(&path);
+                }
+                self.blocked = false;
+                self.error = None;
+                self.store(request.path.clone(), listing);
+                self.show_cached(&request.path);
+                let listing = self.current.as_ref().expect("just stored listing");
+                self.batch = Some(Batch {
+                    candidates: candidates(listing, self.entries.get(self.cursor), 1)
+                        .filter(|(path, _, _)| !self.cache.contains_key(path))
+                        .take(PRELOAD_COUNT)
+                        .collect(),
+                    deadline: now + PRELOAD_TIME,
+                    remaining: PRELOAD_COUNT,
+                });
+                self.trim();
+            }
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                ) {
+                    self.invalidate(&request.path);
+                }
+                if request.mode == Mode::Refresh && self.current.is_some() {
+                    self.stale = true;
+                    if let Some(cached) = self.cache.get_mut(&self.path) {
+                        cached.stale = true;
+                    }
+                }
+                self.error = Some(if request.mode == Mode::Check {
+                    format!("Cannot open directory: {error}")
+                } else {
+                    error.to_string()
+                });
+            }
+        }
+    }
+}
+
+fn candidates<'a>(
+    listing: &'a Listing,
+    highlighted: Option<&'a Entry>,
+    depth: u8,
+) -> impl Iterator<Item = (PathBuf, DirectoryId, u8)> + 'a {
+    highlighted
+        .into_iter()
+        .chain(
+            listing
+                .entries
+                .iter()
+                .filter(move |entry| Some(*entry) != highlighted),
+        )
+        .filter_map(move |entry| {
+            listing
+                .preload_identity(&entry.path)
+                .map(|id| (entry.path.clone(), id, depth))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    fn measure(path: &Path) -> io::Result<Listing> {
+        raccoon_core::explore::listing(path, None, &AtomicBool::new(false), None)
+    }
+
+    fn setup() -> (tempfile::TempDir, ExploreState, Instant) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("library/caches/nested")).unwrap();
+        fs::create_dir(root.join("archive")).unwrap();
+        let mut state = ExploreState::new(root.clone());
+        let now = Instant::now();
+        state.navigate(root.clone(), None);
+        let request = state.request.clone().unwrap();
+        state.complete(&request, measure(&root), now);
+        (fixture, state, now)
+    }
+
+    #[test]
+    fn back_ignores_an_in_flight_measurement_and_restores_the_parent() {
+        let (fixture, mut state, now) = setup();
+        let root = &fixture.path().canonicalize().unwrap();
+        let library = root.join("library");
+        let original = Arc::clone(&state.entries);
+        state.open(library.clone());
+        let superseded = state.request.clone().unwrap();
+        state.navigate(root.clone(), Some(library.clone()));
+        assert!(state.request.is_none());
+        assert!(!state.loading());
+        assert!(Arc::ptr_eq(&state.entries, &original));
+        assert_eq!(state.entries[state.cursor].path, library);
+        state.complete(&superseded, measure(&library), now);
+        assert_eq!(state.path.as_path(), root.as_path());
+    }
+
+    #[test]
+    fn preload_prefers_the_highlight_and_queues_grandchildren_last() {
+        let (fixture, mut state, now) = setup();
+        let root = &fixture.path().canonicalize().unwrap();
+        let library = root.join("library");
+        state.cursor = state
+            .entries
+            .iter()
+            .position(|entry| entry.path == library)
+            .unwrap();
+        state.refresh();
+        let request = state.request.clone().unwrap();
+        state.complete(&request, measure(root), now);
+        let first = state.next_preload(now).unwrap();
+        assert_eq!(first.path, library);
+        state.complete_preload(&first, measure(&library).unwrap());
+        let second = state.next_preload(now).unwrap();
+        assert_eq!(second.path, root.join("archive"));
+        let third = state.next_preload(now).unwrap();
+        assert_eq!(third.path, library.join("caches"));
+        assert_eq!(third.mode, Mode::Preload(2));
+        state.complete_preload(&third, measure(&third.path).unwrap());
+        assert!(state.next_preload(now).is_none());
+        state.open(library.clone());
+        let check = state.request.clone().unwrap();
+        assert_eq!(check.mode, Mode::Check);
+        assert_eq!(state.path.as_path(), root.as_path());
+        state.complete(&check, Ok(Listing::default()), now);
+        assert_eq!(state.path, library);
+    }
+
+    #[test]
+    fn refresh_keeps_selection_and_invalidates_descendants() {
+        let (fixture, mut state, now) = setup();
+        let root = &fixture.path().canonicalize().unwrap();
+        let selected = root.join("library");
+        state.cursor = state
+            .entries
+            .iter()
+            .position(|entry| entry.path == selected)
+            .unwrap();
+        state.store(selected.clone(), measure(&selected).unwrap());
+        state.refresh();
+        let request = state.request.clone().unwrap();
+        assert!(state.refreshing());
+        assert!(!state.entries.is_empty());
+        state.refresh();
+        assert_eq!(state.request.as_ref(), Some(&request));
+        fs::write(root.join("new"), vec![1; 65536]).unwrap();
+        state.complete(&request, measure(root), now);
+        assert_eq!(state.entries[state.cursor].path, selected);
+        assert!(!state.cache.contains_key(&selected));
+        assert!(
+            state
+                .entries
+                .iter()
+                .any(|entry| entry.path == root.join("new"))
+        );
+
+        state.refresh();
+        let failed = state.request.clone().unwrap();
+        state.complete(&request, Ok(Listing::default()), now);
+        assert_eq!(state.request.as_ref(), Some(&failed));
+        state.complete(&failed, Err(io::Error::from(io::ErrorKind::NotFound)), now);
+        assert!(state.stale && state.blocked);
+        assert!(!state.entries.is_empty());
+    }
+
+    #[test]
+    fn remeasured_parent_does_not_validate_a_cache_entry_for_an_old_child() {
+        let (fixture, mut state, _) = setup();
+        let root = fixture.path().canonicalize().unwrap();
+        let child = root.join("archive");
+        state.store(child.clone(), measure(&child).unwrap());
+        fs::rename(&child, root.join("old-archive")).unwrap();
+        fs::create_dir(&child).unwrap();
+        state.store(root.clone(), measure(&root).unwrap());
+        state.show_cached(&root);
+        state.open(child.clone());
+        assert_eq!(state.request.as_ref().unwrap().mode, Mode::Measure);
+        assert!(!state.cache.contains_key(&child));
+    }
+
+    #[test]
+    fn invalidation_retires_an_overlapping_in_flight_request() {
+        let (fixture, mut state, now) = setup();
+        let root = fixture.path().canonicalize().unwrap();
+        state.refresh();
+        let request = state.request.clone().unwrap();
+        state.invalidate(&root.join("library"));
+        state.complete(&request, Ok(Listing::default()), now);
+        assert!(state.request.is_none());
+        assert!(state.stale);
+        assert!(!state.entries.is_empty());
+    }
+
+    #[test]
+    fn wide_and_deep_batch_has_bounded_work_and_rows() {
+        let (fixture, mut state, now) = setup();
+        let root = fixture.path().canonicalize().unwrap();
+        for index in 0..20 {
+            let directory = root.join(format!("wide-{index:02}"));
+            fs::create_dir_all(directory.join("a/b/c")).unwrap();
+            for file in 0..16 {
+                fs::write(directory.join(format!("file-{file:02}")), b"fixture").unwrap();
+            }
+        }
+        state.refresh();
+        let request = state.request.clone().unwrap();
+        state.complete(&request, measure(&root), now);
+        let mut started = 0;
+        let mut peak_rows = 0;
+        while let Some(request) = state.next_preload(now) {
+            started += 1;
+            state.complete_preload(&request, measure(&request.path).unwrap());
+            peak_rows = peak_rows.max(
+                state
+                    .cache
+                    .values()
+                    .filter(|cached| {
+                        cached.listing.identity
+                            != state.current.as_ref().and_then(|listing| listing.identity)
+                    })
+                    .map(|cached| cached.listing.entries.len())
+                    .sum::<usize>(),
+            );
+        }
+        eprintln!("wide/deep fixture: {started} work items, {peak_rows} peak speculative rows");
+        assert_eq!(started, PRELOAD_COUNT);
+        assert!((1..=MAX_ROWS).contains(&peak_rows));
+    }
+
+    #[test]
+    fn deadline_and_cache_limits_preserve_the_root() {
+        let (fixture, mut state, now) = setup();
+        let root = &fixture.path().canonicalize().unwrap();
+        assert!(state.next_preload(now + PRELOAD_TIME).is_none());
+        for i in 0..MAX_LISTINGS * 2 {
+            state.store(root.join(i.to_string()), Listing::default());
+        }
+        state.trim();
+        assert_eq!(state.cache.len(), MAX_LISTINGS + 1);
+        assert!(state.cache.contains_key(root));
+        assert!(!state.cache.contains_key(&root.join("0")));
+    }
+}
