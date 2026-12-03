@@ -62,7 +62,7 @@ impl Table {
         self
     }
 
-    pub fn row<const N: usize>(&mut self, cells: [String; N]) {
+    pub fn row(&mut self, cells: impl IntoIterator<Item = String>) {
         self.rows
             .push(cells.into_iter().map(|c| sanitize_display(&c)).collect());
     }

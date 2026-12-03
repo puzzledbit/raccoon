@@ -12,10 +12,11 @@ Risk (how much you could lose):
 
 Action (what the policy allows):
   auto   may be removed without asking
-  ask    needs a human: agents queue it in `raccoon pending`
+  ask    requires your approval: requests from agents go to `raccoon pending`
   never  will not be removed
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 partial (some items need approval, changed or failed),
+Exit codes: 0 ok, 1 error, 2 usage,
+3 partial (some entries could not be measured or some items were skipped),
 4 refused (by policy, or the operation needs a human at a terminal).";
 
 #[derive(Debug, Parser)]
@@ -45,14 +46,17 @@ pub enum Command {
     Tui(ScanArgs),
     /// Scan for cleanup candidates and show what the policy would do.
     #[command(after_help = GLOSSARY)]
-    Scan(ScanArgs),
+    Scan(ScanCommandArgs),
     /// Show the largest entries in a directory (read-only).
     Explore {
         /// Directory to inspect (default: home).
         path: Option<PathBuf>,
-        /// Show at most this many entries.
+        /// Show at most this many entries per directory.
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Directory levels to show (2–5 require text output).
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=5))]
+        depth: u8,
     },
     /// Ask an AI model which items look safe to clean (advice only).
     ///
@@ -106,6 +110,15 @@ pub enum Command {
     },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Args)]
+pub struct ScanCommandArgs {
+    #[command(flatten)]
+    pub scan: ScanArgs,
+    /// Show item and group IDs in the text table.
+    #[arg(long)]
+    pub show_ids: bool,
 }
 
 #[derive(Debug, Args)]

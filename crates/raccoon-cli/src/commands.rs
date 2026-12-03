@@ -84,6 +84,10 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
             return Ok(Exit::Usage);
         }
     };
+    if cli.json && matches!(&command, Command::Explore { depth: 2.., .. }) {
+        output::error("usage", "explore --json supports only --depth 1")?;
+        return Ok(Exit::Usage);
+    }
     let session = Session::load(Env::from_process()?)?;
     let mut ctx = Ctx {
         session,
@@ -91,8 +95,8 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
     };
     match command {
         Command::Tui(args) => tui_cmd(ctx, &args),
-        Command::Scan(args) => scan_cmd(&ctx, &args),
-        Command::Explore { path, limit } => explore_cmd(&ctx, path.as_deref(), limit),
+        Command::Scan(args) => scan_cmd(&ctx, &args.scan, args.show_ids),
+        Command::Explore { path, limit, depth } => explore_cmd(&ctx, path.as_deref(), limit, depth),
         Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),
@@ -205,7 +209,7 @@ fn print_warnings(ctx: &Ctx, report: &ScanReport) {
     }
 }
 
-fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
+fn scan_cmd(ctx: &Ctx, args: &ScanArgs, show_ids: bool) -> anyhow::Result<Exit> {
     // Docker is not a path, so only a full scan reports it.
     let full = args.roots.is_empty() && args.rules.is_empty();
     let cancel = AtomicBool::new(false);
@@ -227,7 +231,9 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
         print_docker(doc.docker.as_ref());
         return Ok(Exit::Ok);
     }
-    let mut table = Table::new(&["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"]).right_align(&[1]);
+    let headers = ["ID", "SIZE", "RISK", "ACTION", "RULE", "PATH"];
+    let skip = usize::from(!show_ids);
+    let mut table = Table::new(&headers[skip..]).right_align(&[1 - skip]);
     let mut rows = group::rows(items.iter().map(|d| d.item));
     // A group counts with its total size, so the list stays largest first.
     rows.sort_by_cached_key(|row| {
@@ -238,17 +244,17 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
     });
     let grouped = rows.iter().any(|r| matches!(r, group::Row::Group { .. }));
     for row in rows {
-        match row {
+        let cells = match row {
             group::Row::Single(i) => {
                 let d = &items[i];
-                table.row([
+                [
                     d.item.id.clone(),
                     human_bytes(d.item.bytes),
                     name(&d.item.risk),
                     name(&d.action),
                     d.item.rule_id.clone(),
                     ctx.show(&d.item.path),
-                ]);
+                ]
             }
             group::Row::Group { group, members } => {
                 let first = &items[members[0]];
@@ -259,7 +265,7 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                table.row([
+                [
                     group.id.clone(),
                     human_bytes(members.iter().map(|&i| items[i].item.bytes).sum()),
                     name(&first.item.risk),
@@ -275,30 +281,32 @@ fn scan_cmd(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
                         sanitize_display(&dir_name),
                         members.len()
                     ),
-                ]);
+                ]
             }
-        }
+        };
+        table.row(cells.into_iter().skip(skip));
     }
     table.print();
     println!();
     print_totals(totals);
-    if grouped {
-        println!(
-            "Grouped rows stand for several items: `raccoon plan --id <group ID>` plans the ones the policy allows; --json lists each item."
-        );
-    }
     println!(
         "Scanned in {:.1}s. Sizes are estimates; clones and hard links may free less.",
         Duration::from_millis(report.elapsed_ms).as_secs_f64()
     );
-    println!(
-        "auto = removed without asking, ask = needs a human, never = kept. `raccoon policy explain PATH` shows why."
-    );
-    println!(
-        "Next: `raccoon plan` (auto items) or `raccoon plan --select all`, then `raccoon apply PLAN`."
-    );
+    print_scan_help(grouped);
     print_docker(doc.docker.as_ref());
     Ok(Exit::Ok)
+}
+
+fn print_scan_help(grouped: bool) {
+    if grouped {
+        println!("Add `--show-ids` to this scan to see group IDs.");
+        println!("Use `raccoon plan --id <group ID>` to plan eligible group members.");
+    }
+    println!("auto = removed without asking, ask = requires your approval, never = kept.");
+    println!("`raccoon policy explain PATH` shows why.");
+    println!("Plan with `raccoon plan` (auto items) or `raccoon plan --select all`.");
+    println!("Then run `raccoon apply PLAN`.");
 }
 
 /// Docker's space is the user's to reclaim; raccoon only points at it.
@@ -335,11 +343,14 @@ fn print_totals(totals: &Totals) {
 
 // ------------------------------------------------------------- explore ----
 
-fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize) -> anyhow::Result<Exit> {
+fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize, depth: u8) -> anyhow::Result<Exit> {
     let dir = match path {
         Some(p) => ctx.resolve(p).context("explore")?,
         None => ctx.env().home.clone(),
     };
+    if depth > 1 {
+        return crate::explore_tree::print(&dir, depth, limit, |path| ctx.show(path));
+    }
     let doc = ExploreDocument::measure(&dir, limit, &AtomicBool::new(false))
         .with_context(|| format!("cannot read {}", dir.display()))?;
     if ctx.json {

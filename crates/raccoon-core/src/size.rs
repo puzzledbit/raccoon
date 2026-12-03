@@ -127,8 +127,14 @@ pub(crate) fn measure_explore_child(
     };
     let meta = Entry::from(stat);
     let mut usage = ctx.account(meta);
-    if meta.directory && !stat_is_dataless(stat) && !cancel.load(Ordering::Relaxed) {
-        let _ = ctx.open_and_walk(parent, name, stat, Path::new(""), 0, &mut usage, false);
+    if meta.directory
+        && !stat_is_dataless(stat)
+        && !cancel.load(Ordering::Relaxed)
+        && ctx
+            .open_and_walk(parent, name, stat, Path::new(""), 0, &mut usage, false)
+            .is_err()
+    {
+        usage.unreadable += 1;
     }
     usage
 }
@@ -244,7 +250,10 @@ impl Ctx<'_> {
             let dir = entries.fd()?;
             let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => stat,
-                Err(_) if !strict => continue,
+                Err(_) if !strict => {
+                    usage.unreadable += 1;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             if fsat::key(&stat).0 != self.dev {
@@ -257,11 +266,13 @@ impl Ctx<'_> {
                 usage.contains_git = true;
             }
             *usage = usage.merge(self.account(meta));
-            if directory {
+            if directory && (strict || !stat_is_dataless(&stat)) {
                 let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
                 let result = self.open_and_walk(dir, name, &stat, &path, depth + 1, usage, strict);
                 if strict {
                     result?;
+                } else if result.is_err() {
+                    usage.unreadable += 1;
                 }
             }
         }

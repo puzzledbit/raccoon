@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod explore_tree;
 mod output;
 
 use std::process::ExitCode;

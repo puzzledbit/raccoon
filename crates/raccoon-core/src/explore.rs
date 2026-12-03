@@ -1,6 +1,6 @@
 //! Read-only "where did my disk go" listing of a directory's children.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -62,6 +62,9 @@ pub struct Listing {
     device: Option<u64>,
     pub entries: Arc<[Entry]>,
     pub directories: HashMap<PathBuf, DirectoryId>,
+    pub unavailable: HashSet<PathBuf>,
+    pub boundary_skips: HashSet<PathBuf>,
+    pub incomplete: bool,
 }
 
 impl Listing {
@@ -141,9 +144,30 @@ pub fn listing(
     cancel: &AtomicBool,
     max_rows: Option<(&AtomicBool, usize)>,
 ) -> io::Result<Listing> {
+    measure_listing(dir, expected, cancel, max_rows, false)
+}
+
+/// Read-only tree measurement. Keep boundary entries visible without
+/// walking into a mounted filesystem or opening cloud-only directories.
+pub fn tree_listing(
+    dir: &Path,
+    expected: Option<DirectoryId>,
+    cancel: &AtomicBool,
+) -> io::Result<Listing> {
+    measure_listing(dir, expected, cancel, None, true)
+}
+
+fn measure_listing(
+    dir: &Path,
+    expected: Option<DirectoryId>,
+    cancel: &AtomicBool,
+    max_rows: Option<(&AtomicBool, usize)>,
+    tree: bool,
+) -> io::Result<Listing> {
     let (fd, id) = open_directory(dir, expected)?;
     let mut reader = Dir::read_from(&fd)?;
     let mut children = Vec::new();
+    let mut unavailable = HashSet::new();
     while let Some(entry) = reader.read() {
         check_cancelled(cancel)?;
         let entry = entry?;
@@ -161,6 +185,8 @@ pub fn listing(
         }
         if let Ok(stat) = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             children.push((name.to_owned(), stat));
+        } else if tree {
+            unavailable.insert(dir.join(std::ffi::OsStr::from_bytes(name.to_bytes())));
         }
     }
     if max_rows.is_some_and(|(speculative, _)| speculative.load(Ordering::Relaxed))
@@ -179,7 +205,13 @@ pub fn listing(
             let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
             let (device, inode) = fsat::key(&stat);
             let is_dir = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
-            let usage = size::measure_explore_child(&fd, &name, &stat, cancel);
+            let boundary_skip =
+                tree && (device != id.device || is_dir && size::stat_is_dataless(&stat));
+            let usage = if tree && device != id.device {
+                size::Usage::default()
+            } else {
+                size::measure_explore_child(&fd, &name, &stat, cancel)
+            };
             let identity =
                 (is_dir && !size::stat_is_dataless(&stat)).then_some(DirectoryId { device, inode });
             (
@@ -191,6 +223,8 @@ pub fn listing(
                     newest_mtime: usage.newest_mtime,
                 },
                 identity,
+                boundary_skip,
+                tree && usage.unreadable != 0,
             )
         })
         .collect();
@@ -201,8 +235,21 @@ pub fn listing(
         device: Some(id.device),
         ..Listing::default()
     };
-    let mut rows = Vec::with_capacity(entries.len());
-    for (entry, identity) in entries {
+    let mut rows = Vec::with_capacity(entries.len() + unavailable.len());
+    rows.extend(unavailable.iter().map(|path| Entry {
+        path: path.clone(),
+        is_dir: false,
+        bytes: 0,
+        files: 0,
+        newest_mtime: 0,
+    }));
+    for (entry, identity, boundary_skip, incomplete) in entries {
+        if boundary_skip {
+            result.boundary_skips.insert(entry.path.clone());
+        }
+        if incomplete {
+            unavailable.insert(entry.path.clone());
+        }
         if let Some(identity) = identity {
             result.directories.insert(entry.path.clone(), identity);
         }
@@ -210,6 +257,8 @@ pub fn listing(
     }
     rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     result.entries = rows.into();
+    result.incomplete = !unavailable.is_empty();
+    result.unavailable = unavailable;
     Ok(result)
 }
 

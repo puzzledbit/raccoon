@@ -773,6 +773,28 @@ fn pycache_folders_are_grouped_per_project() {
     assert!(text.contains("/…/__pycache__ (10 items)"), "{text}");
     assert!(text.contains("raccoon plan --id <group ID>"), "{text}");
 
+    assert!(text.trim_start().starts_with("SIZE"), "{text}");
+    assert!(text.contains("Add `--show-ids` to this scan"), "{text}");
+    assert!(text.contains("ask = requires your approval"), "{text}");
+    let with_ids = home
+        .cmd()
+        .args(["scan", "--min-size", "0", "--show-ids"])
+        .output()
+        .unwrap();
+    let with_ids = String::from_utf8(with_ids.stdout).unwrap();
+    assert!(with_ids.starts_with("ID "), "{with_ids}");
+    for id in groups.into_iter().chain(lone["item"]["id"].as_str()) {
+        assert!(!text.lines().any(|line| line.starts_with(id)), "{text}");
+        assert!(
+            with_ids.lines().any(|line| line.starts_with(id)),
+            "{with_ids}"
+        );
+    }
+    let (shown_json, code) = home.json(&["scan", "--min-size", "0", "--show-ids"]);
+    assert_eq!(code, 0);
+    assert_eq!(shown_json["items"], scan["items"]);
+    assert_eq!(shown_json["totals"], scan["totals"]);
+
     // A group id selects its members; each is removed and journaled alone.
     let group = items
         .iter()
@@ -816,4 +838,180 @@ fn apply_loads_a_sealed_plan_without_a_nonce() {
     assert_eq!(report["plan_id"], plan.id);
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn scan_help_explains_approval_and_id_opt_in() {
+    let home = Home::new();
+    for args in [&["--help"][..], &["scan", "--help"][..]] {
+        let out = home.cmd().args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("requires your approval") && text.contains("raccoon pending"),
+            "{text}"
+        );
+    }
+    let scan_help = home.cmd().args(["scan", "--help"]).output().unwrap();
+    assert!(
+        String::from_utf8(scan_help.stdout)
+            .unwrap()
+            .contains("--show-ids")
+    );
+    let empty = home.cmd().args(["scan", "--show-ids"]).output().unwrap();
+    assert!(
+        String::from_utf8(empty.stdout)
+            .unwrap()
+            .starts_with("Nothing to clean.")
+    );
+    let tui = home.cmd().args(["tui", "--show-ids"]).output().unwrap();
+    assert_eq!(tui.status.code(), Some(2));
+}
+
+#[test]
+fn explore_depth_is_compatible_and_does_not_follow_symlinks() {
+    let home = Home::new();
+    home.file("tree/a/nested/deep-file");
+    home.file("tree/b/sibling-file");
+    home.file("outside/secret");
+    let root = home.path();
+    for name in ["tie-a", "tie-b"] {
+        fs::create_dir(root.join("tree").join(name)).unwrap();
+    }
+    fs::hard_link(
+        root.join("tree/a/nested/deep-file"),
+        root.join("tree/a/nested/linked"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), root.join("tree/alias")).unwrap();
+
+    let default = home.cmd().args(["explore", "~/tree"]).output().unwrap();
+    let explicit = home
+        .cmd()
+        .args(["explore", "~/tree", "--depth", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(default.stdout, explicit.stdout);
+    assert_eq!(
+        home.json(&["explore", "~/tree"]),
+        home.json(&["explore", "~/tree", "--depth", "1"])
+    );
+    let out = home
+        .cmd()
+        .args(["explore", "~/tree", "--depth", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let tree = String::from_utf8(out.stdout).unwrap();
+    for label in ["  nested/", "  sibling-file", "~/tree/alias"] {
+        assert!(tree.contains(label), "{tree}");
+    }
+    assert!(
+        !tree.contains("secret") && !tree.contains("deep-file"),
+        "{tree}"
+    );
+    assert_eq!(
+        tree.lines().last(),
+        String::from_utf8(default.stdout).unwrap().lines().last()
+    );
+
+    let flat = home.json(&["explore", "~/tree"]).0;
+    let sizes: Vec<_> = flat["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["path"].as_str().unwrap().contains("/tie-"))
+        .map(|entry| entry["bytes"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes[0], sizes[1]);
+    assert!(tree.find("tie-a/").unwrap() < tree.find("tie-b/").unwrap());
+    let nested = tree.lines().find(|line| line.ends_with("nested/")).unwrap();
+    assert_eq!(nested.split_whitespace().nth(2), Some("1"), "{nested}");
+
+    let limited = home
+        .cmd()
+        .args(["explore", "~/tree", "--depth", "2", "--limit", "1"])
+        .output()
+        .unwrap();
+    let limited = String::from_utf8(limited.stdout).unwrap();
+    let rows: Vec<_> = limited
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .collect();
+    assert_eq!(rows.len(), 2, "{limited}");
+    assert!(rows[0].contains("~/tree/"));
+    assert!(!rows[1].contains("~/tree/"));
+
+    let (error, code) = home.json(&["explore", "/missing", "--depth", "2"]);
+    assert_eq!(code, 2);
+    assert_eq!(error["code"], "usage");
+    for depth in ["0", "6", "bad"] {
+        let (_, code) = home.json(&["explore", "~/tree", "--depth", depth]);
+        assert_eq!(code, 2);
+    }
+}
+
+#[test]
+fn explore_depth_reports_partial_output_for_unreadable_branches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    home.file("tree/locked/hidden-file");
+    home.file("tree/open/visible-file");
+    let locked = home.path().join("tree/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let partial = home
+        .cmd()
+        .args(["explore", "~/tree", "--depth", "2"])
+        .output()
+        .unwrap();
+    let bad_root = home
+        .cmd()
+        .args(["explore", "~/tree/locked", "--depth", "2"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(partial.status.code(), Some(3));
+    let text = String::from_utf8(partial.stdout).unwrap();
+    assert!(
+        text.contains("locked/ (unavailable:") && text.contains("visible-file"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden-file"), "{text}");
+    assert_eq!(bad_root.status.code(), Some(1));
+}
+
+#[test]
+fn explore_tree_caps_output_and_respects_zero_limit() {
+    let home = Home::new();
+    let dir = home.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    for n in 0..65 {
+        fs::create_dir(dir.join(format!("dir-{n:02}"))).unwrap();
+    }
+    for n in 0..1_001 {
+        fs::write(dir.join(format!("file-{n:04}")), b"").unwrap();
+    }
+    let run = |limit| {
+        let out = home
+            .cmd()
+            .args(["explore", "~/tree", "--depth", "2", "--limit", limit])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let zero = run("0");
+    assert!(
+        zero.contains("(1066 entries)") && !zero.contains("dir-"),
+        "{zero}"
+    );
+    let tree = run("2000");
+    assert!(tree.contains("truncated at 64 descendant directory listings"));
+    assert!(tree.contains("truncated at 1000 displayed rows"));
+    assert_eq!(
+        tree.lines().filter(|line| line.contains("~/tree/")).count(),
+        1_000
+    );
 }

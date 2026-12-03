@@ -40,11 +40,13 @@ raccoon restore              # put trashed items back
 - **Re-validated at apply time.** Each plan item is re-matched against its rule, checked against the protections, compared with the directory identity recorded at scan time, and re-decided under the current policy. Plans are hash-sealed.
 - **Reversible by default.** Regenerable items are deleted; everything else goes to the system trash, and `raccoon restore` brings it back. Every operation is journaled (`raccoon history`).
 
-**Groups.** Python's `__pycache__` folders come one per package, so a project or a virtualenv has dozens. raccoon shows those of one project (the nearest folder with `.git`, `pyproject.toml`, `setup.py`, `setup.cfg` or `pyvenv.cfg`) as one row, in `raccoon scan`, the TUI and the web UI. A group's ID (`g-…`) works wherever item IDs do, for example `raccoon plan --id g-…`; it selects every member the policy does not refuse. Each member is still checked, removed and journaled on its own, and `--json` lists every item with its `group`.
+**Groups.** Python's `__pycache__` folders come one per package, so a project or a virtualenv has dozens. raccoon shows those of one project (the nearest folder with `.git`, `pyproject.toml`, `setup.py`, `setup.cfg` or `pyvenv.cfg`) as one row, in `raccoon scan`, the TUI and the web UI. Use `raccoon scan --show-ids` to display item and group IDs in the text table. A group's ID (`g-…`) works wherever item IDs do, for example `raccoon plan --id g-…`; it selects every member the policy does not refuse. Each member is still checked, removed and journaled on its own, and `--json` lists every item with its `group`.
 
 Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
 
 **Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI and MCP, not yet the TUI) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
+
+**Explore from the CLI.** `raccoon explore ~/Library` lists that folder's largest entries. Add `--depth 2` to see one level inside the displayed directories. Depth defaults to 1 and accepts values through 5. With deeper text output, `--limit` applies per directory, and expansion stops at 64 descendant listings or 1,000 rows. Deeper walks can take longer. JSON output supports depth 1.
 
 **Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
