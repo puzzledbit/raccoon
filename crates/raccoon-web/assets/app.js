@@ -506,14 +506,20 @@ async function askAi(consent) {
 // ------------------------------------------------------------- explore ---
 
 let explorePath = null;
+let exploreRequest = 0;
 
 async function loadExplore(path) {
-  status("Measuring\u2026");
-  const url = path ? `/api/explore?path=${encodeURIComponent(path)}` : "/api/explore";
-  const { status: code, data } = await api("GET", url);
-  if (code !== 200) { status(""); return showError(data, "could not measure"); }
+  const request = ++exploreRequest;
+  const filesOnly = $("explore-files-only").checked;
+  status(filesOnly ? "Searching files\u2026" : "Measuring\u2026");
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  if (filesOnly) params.set("files_only", "true");
+  const { status: code, data } = await api("GET", `/api/explore?${params}`);
+  if (request !== exploreRequest || $("view-explore").hidden) return;
+  if (code !== 200 && code !== 206) { status(""); return showError(data, "could not measure"); }
   explorePath = data.path;
-  $("explore-path").textContent = `${display(data.path)} \u00b7 ${bytes(data.total_bytes)} \u00b7 read-only`;
+  $("explore-path").textContent = `${display(data.path)} \u00b7 ${bytes(data.total_bytes)} \u00b7 ${filesOnly ? "files only \u00b7 " : ""}read-only`;
   const tbody = $("explore").tBodies[0];
   tbody.replaceChildren();
   for (const e of data.entries) {
@@ -531,7 +537,7 @@ async function loadExplore(path) {
     row.append(cell, el("td", bytes(e.bytes), "num"), el("td", e.files, "num"));
     tbody.append(row);
   }
-  status(`${plural(data.total_entries, "entry", "entries")}${data.total_entries > data.entries.length ? `, largest ${data.entries.length} shown` : ""}.`);
+  status(`${filesOnly ? plural(data.total_entries, "file") : plural(data.total_entries, "entry", "entries")}${data.total_entries > data.entries.length ? `, largest ${data.entries.length} shown` : ""}.${code === 206 ? " Some files could not be measured." : ""}`);
 }
 
 // ------------------------------------------------------------- pending ---
@@ -699,6 +705,7 @@ async function init() {
   $("clear-selection").addEventListener("click", () => { selected.clear(); renderClean(); });
   $("remove").addEventListener("click", removeSelected);
   $("ask-ai").addEventListener("click", () => askAi(false));
+  $("explore-files-only").addEventListener("change", () => loadExplore(explorePath));
   $("explore-up").addEventListener("click", () => {
     if (!explorePath) return;
     loadExplore(explorePath.replace(/\/[^/]+\/?$/, "") || "/");

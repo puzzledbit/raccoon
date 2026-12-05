@@ -1,6 +1,7 @@
 //! Read-only "where did my disk go" listing of a directory's children.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -260,6 +261,135 @@ fn measure_listing(
     result.incomplete = !unavailable.is_empty();
     result.unavailable = unavailable;
     Ok(result)
+}
+
+/// A globally ranked listing of regular file paths, with totals before limiting.
+#[derive(Debug)]
+
+pub struct FileReport {
+    pub entries: Vec<Entry>,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub incomplete: bool,
+}
+
+struct FileWalk<'a> {
+    largest: BinaryHeap<(Reverse<u64>, PathBuf, i64)>,
+    total_bytes: u64,
+    total_files: usize,
+    incomplete: bool,
+    device: u64,
+    limit: usize,
+    cancel: &'a AtomicBool,
+}
+
+/// Search below a canonical root. An absent depth searches recursively,
+/// subject to the filesystem walker's nesting guard.
+pub fn largest_files(
+    root: &Path,
+    max_depth: Option<u8>,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> io::Result<FileReport> {
+    let (fd, identity) = open_directory(root, None)?;
+    let mut walk = FileWalk {
+        largest: BinaryHeap::new(),
+        total_bytes: 0,
+        total_files: 0,
+        incomplete: false,
+        device: identity.device,
+        limit,
+        cancel,
+    };
+    walk.visit(Dir::new(fd)?, root, 1, max_depth.map(usize::from))?;
+    check_cancelled(cancel)?;
+    validate_directory(root, Some(identity))?;
+    Ok(FileReport {
+        entries: walk
+            .largest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(Reverse(bytes), path, newest_mtime)| Entry {
+                path,
+                is_dir: false,
+                bytes,
+                files: 1,
+                newest_mtime,
+            })
+            .collect(),
+        total_bytes: walk.total_bytes,
+        total_files: walk.total_files,
+        incomplete: walk.incomplete,
+    })
+}
+
+impl FileWalk<'_> {
+    fn visit(
+        &mut self,
+        mut dir: Dir,
+        path: &Path,
+        depth: usize,
+        max_depth: Option<usize>,
+    ) -> io::Result<()> {
+        while let Some(entry) = dir.read() {
+            check_cancelled(self.cancel)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let fd = dir.fd()?;
+            let Ok(stat) = statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                self.incomplete = true;
+                continue;
+            };
+            if fsat::key(&stat).0 != self.device {
+                continue;
+            }
+            let child_path = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => self.record(child_path, &stat),
+                FileType::Directory
+                    if !size::stat_is_dataless(&stat)
+                        && max_depth.is_none_or(|max| depth < max) =>
+                {
+                    if depth >= fsat::MAX_DEPTH {
+                        self.incomplete = true;
+                        continue;
+                    }
+                    let result = (|| {
+                        let child = fsat::open_child(fd, name)?;
+                        let opened = fstat(&child)?;
+                        if fsat::key(&opened) != fsat::key(&stat) || size::stat_is_dataless(&opened)
+                        {
+                            return Err(io::Error::other("directory changed during measurement"));
+                        }
+                        self.visit(Dir::new(child)?, &child_path, depth + 1, max_depth)
+                    })();
+                    if result.is_err() {
+                        check_cancelled(self.cancel)?;
+                        self.incomplete = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, path: PathBuf, stat: &rustix::fs::Stat) {
+        let (bytes, mtime) = size::file_stat(stat);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.total_files += 1;
+        let candidate = (Reverse(bytes), path, mtime);
+        if self.largest.len() < self.limit {
+            self.largest.push(candidate);
+        } else if let Some(mut worst) = self.largest.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
+    }
 }
 
 fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {

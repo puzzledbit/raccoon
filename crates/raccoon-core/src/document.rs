@@ -60,6 +60,24 @@ pub struct ExploreDocument {
 }
 
 impl ExploreDocument {
+    pub fn measure_files(
+        dir: &Path,
+        depth: Option<u8>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<(Self, bool)> {
+        let report = explore::largest_files(dir, depth, limit, cancel)?;
+        Ok((
+            Self {
+                path: dir.to_path_buf(),
+                entries: report.entries,
+                total_bytes: report.total_bytes,
+                total_entries: report.total_files,
+            },
+            report.incomplete,
+        ))
+    }
+
     pub fn measure(dir: &Path, limit: usize, cancel: &AtomicBool) -> io::Result<Self> {
         let mut entries = explore::children(dir, &Progress::default(), cancel)?;
         let total_bytes = entries.iter().map(|e| e.bytes).sum();

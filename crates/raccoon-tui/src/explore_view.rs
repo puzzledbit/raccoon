@@ -24,6 +24,7 @@ pub enum Mode {
     Measure,
     Check,
     Refresh,
+    Files,
     Preload(u8),
 }
 
@@ -48,6 +49,8 @@ pub struct ExploreState {
     pub cursor: usize,
     pub stale: bool,
     pub blocked: bool,
+    pub files_only: bool,
+    browse_selection: Option<PathBuf>,
     pub error: Option<String>,
     root: PathBuf,
     current: Option<Arc<Listing>>,
@@ -67,6 +70,8 @@ impl ExploreState {
             cursor: 0,
             stale: false,
             blocked: false,
+            files_only: false,
+            browse_selection: None,
             error: None,
             root,
             current: None,
@@ -83,10 +88,27 @@ impl ExploreState {
         self.current.is_none() && self.request.is_some()
     }
 
+    pub fn toggle_files(&mut self) {
+        let path = self.path.clone();
+        if self.files_only {
+            let reselect = self.browse_selection.take();
+            self.navigate(path, reselect);
+        } else {
+            self.browse_selection = self
+                .entries
+                .get(self.cursor)
+                .map(|entry| entry.path.clone());
+            self.stop_preload();
+            self.reset(path.clone(), None);
+            self.files_only = true;
+            self.request = Some(self.make_request(path, None, Mode::Files));
+        }
+    }
+
     pub fn refreshing(&self) -> bool {
-        self.request
-            .as_ref()
-            .is_some_and(|request| request.mode == Mode::Refresh)
+        self.request.as_ref().is_some_and(|request| {
+            request.mode == Mode::Refresh || request.mode == Mode::Files && self.current.is_some()
+        })
     }
 
     pub fn initialized(&self) -> bool {
@@ -118,6 +140,7 @@ impl ExploreState {
     pub fn navigate(&mut self, path: PathBuf, reselect: Option<PathBuf>) {
         self.batch = None;
         self.request = None;
+        self.files_only = false;
         self.reset(path.clone(), reselect);
         if !self.show_cached(&path) {
             self.request = Some(self.make_request(path, None, Mode::Measure));
@@ -126,7 +149,12 @@ impl ExploreState {
     }
 
     pub fn refresh(&mut self) {
-        if self.refreshing() {
+        if self.refreshing()
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.mode == Mode::Files)
+        {
             return;
         }
         self.batch = None;
@@ -138,7 +166,11 @@ impl ExploreState {
                     .as_ref()
                     .and_then(|listing| listing.identity)
                     .filter(|_| !self.blocked),
-                Mode::Refresh,
+                if self.files_only {
+                    Mode::Files
+                } else {
+                    Mode::Refresh
+                },
             ),
         );
     }
@@ -278,6 +310,31 @@ impl ExploreState {
             return;
         }
         self.request = None;
+        if request.mode == Mode::Files {
+            match result {
+                Ok(listing) => {
+                    let previous = self.entries.get(self.cursor).map(|entry| &entry.path);
+                    self.cursor = previous
+                        .and_then(|path| {
+                            listing.entries.iter().position(|entry| &entry.path == path)
+                        })
+                        .unwrap_or_else(|| {
+                            self.cursor.min(listing.entries.len().saturating_sub(1))
+                        });
+                    self.entries = Arc::clone(&listing.entries);
+                    self.error = listing
+                        .incomplete
+                        .then(|| "Some files could not be measured.".to_owned());
+                    self.current = Some(Arc::new(listing));
+                    self.stale = false;
+                }
+                Err(error) => {
+                    self.stale = self.current.is_some();
+                    self.error = Some(error.to_string());
+                }
+            }
+            return;
+        }
         match result {
             Ok(_) if request.mode == Mode::Check => {
                 self.batch = None;

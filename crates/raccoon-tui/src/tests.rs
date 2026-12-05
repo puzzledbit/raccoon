@@ -1578,3 +1578,35 @@ fn explore_refresh_status_and_old_rows_remain_visible_during_a_scan() {
     assert!(stale.contains("Stale listing") && stale.contains("fixture failure"));
     assert!(stale.contains("code/"));
 }
+
+#[test]
+fn explore_files_toggle_restores_cached_folder_and_discards_late_file_results() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    let directories = f.app.explore.entries.clone();
+    key(&mut f.app, KeyCode::Char('f'));
+    assert!(render(&f.app, 80, 24).contains("Searching files…"));
+    let request = f.app.explore.request.clone().unwrap();
+    let files =
+        raccoon_core::explore::largest_files(&home, None, 500, &AtomicBool::new(false)).unwrap();
+    explore_done(&mut f.app, &home, Ok(files.entries));
+    assert!(render(&f.app, 80, 24).contains("code/web/node_modules/dep/index.js"));
+
+    key(&mut f.app, KeyCode::Char('r'));
+    let refresh = f.app.explore.request.clone().unwrap();
+    assert_ne!(request.id, refresh.id);
+    key(&mut f.app, KeyCode::Backspace);
+    assert!(!f.app.explore.files_only);
+    assert!(std::sync::Arc::ptr_eq(&f.app.explore.entries, &directories));
+    f.app.explore.complete(
+        &refresh,
+        Ok(raccoon_core::explore::Listing::default()),
+        Instant::now(),
+    );
+    assert!(std::sync::Arc::ptr_eq(&f.app.explore.entries, &directories));
+}

@@ -104,7 +104,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Measure the largest entries of a folder (default: home). Read-only; raccoon never removes what explore shows unless a rule matches it.",
+        description = "Measure the largest entries of a folder (default: home). Set files_only to recursively rank regular files. This tool is read-only.",
         output_schema = output("explore"),
         annotations(read_only_hint = true, open_world_hint = false)
     )]

@@ -970,6 +970,11 @@ impl App {
 
     fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('f') => self.explore.toggle_files(),
+            KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left if self.explore.files_only => {
+                self.explore.toggle_files();
+            }
+
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(entry) = self.explore.entries.get(self.explore.cursor)
                     && entry.is_dir

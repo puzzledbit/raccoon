@@ -162,6 +162,11 @@ impl From<&fs::Metadata> for Entry {
     }
 }
 
+pub(crate) fn file_stat(stat: &Stat) -> (u64, i64) {
+    let entry = Entry::from(stat);
+    (entry.bytes, entry.mtime)
+}
+
 impl From<&Stat> for Entry {
     #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
     fn from(meta: &Stat) -> Self {

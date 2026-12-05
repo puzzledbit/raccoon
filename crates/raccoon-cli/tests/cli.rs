@@ -1015,3 +1015,58 @@ fn explore_tree_caps_output_and_respects_zero_limit() {
         1_000
     );
 }
+
+#[test]
+fn explore_files_only_ranks_regular_files_across_directories() {
+    let home = Home::new();
+    let root = home.path();
+    for (name, bytes) in [
+        ("search/root.txt", 16_384),
+        ("search/a/deep/big.bin", 262_144),
+        ("search/b/medium.bin", 131_072),
+        ("outside/excluded.bin", 524_288),
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![1; bytes]).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("outside"), root.join("search/link")).unwrap();
+
+    let (report, code) = home.json(&["explore", "~/search", "--files-only", "--limit", "2"]);
+    assert_eq!(code, 0);
+    assert_eq!(report["total_entries"], 3);
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/a/deep/big.bin")
+    );
+    assert!(
+        entries[1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/b/medium.bin")
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["is_dir"] == false && entry["files"] == 1)
+    );
+
+    let (shallow, code) = home.json(&["explore", "~/search", "--files-only", "--depth", "1"]);
+    assert_eq!(code, 0);
+    assert_eq!(shallow["total_entries"], 1);
+    assert!(
+        shallow["entries"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/root.txt")
+    );
+
+    let (empty, code) = home.json(&["explore", "~/search", "--files-only", "--limit", "0"]);
+    assert_eq!(code, 0);
+    assert_eq!(empty["total_entries"], 3);
+    assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
+}

@@ -214,6 +214,29 @@ fn status_line(app: &App) -> String {
     }
 }
 
+fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
+    pairs.push(("Refresh", "r"));
+    pairs.push((
+        if app.explore.files_only {
+            "Browse folders"
+        } else {
+            "Files only"
+        },
+        "f",
+    ));
+    if app
+        .explore
+        .entries
+        .get(app.explore.cursor)
+        .is_some_and(|entry| entry.is_dir && !app.explore.blocked)
+    {
+        pairs.push(("Open", "Enter"));
+    }
+    if !app.explore.files_only && app.explore.path.parent().is_some() {
+        pairs.push(("Up", "Backspace"));
+    }
+}
+
 fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut pairs = Vec::new();
     match (&app.modal, app.view) {
@@ -277,20 +300,7 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             pairs.extend([("Filter", "/"), ("Sort", "o")]);
         }
-        (None, View::Explore) => {
-            pairs.push(("Refresh", "r"));
-            if app
-                .explore
-                .entries
-                .get(app.explore.cursor)
-                .is_some_and(|entry| entry.is_dir && !app.explore.blocked)
-            {
-                pairs.push(("Open", "Enter"));
-            }
-            if app.explore.path.parent().is_some() {
-                pairs.push(("Up", "Backspace"));
-            }
-        }
+        (None, View::Explore) => explore_shortcuts(app, &mut pairs),
         (None, View::Pending) if !app.pending.entries.is_empty() => {
             pairs.extend([("Select", "Space"), ("Approve", "d"), ("Reject", "x")]);
         }
@@ -929,19 +939,27 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
 fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let ex = &app.explore;
     let total: u64 = ex.entries.iter().map(|e| e.bytes).sum();
-    let suffix = format!(" · {} · read-only", human_bytes(total));
+    let suffix = if ex.files_only {
+        " · largest files · read-only".to_owned()
+    } else {
+        format!(" · {} · read-only", human_bytes(total))
+    };
     let room = usize::from(area.width).saturating_sub(suffix.width() + 8);
     let title = format!("{}{suffix}", tail(&app.show(&ex.path), room));
     if ex.loading() || ex.entries.is_empty() {
         let text = if ex.loading() {
             if ex.refreshing() {
                 "Refreshing…"
+            } else if ex.files_only {
+                "Searching files…"
             } else {
                 "Measuring…"
             }
             .to_owned()
         } else if let Some(e) = &ex.error {
             format!("Cannot read this directory: {}", sanitize_display(e))
+        } else if ex.files_only {
+            "No regular files found.".to_owned()
         } else {
             "Empty directory.".to_owned()
         };
@@ -954,10 +972,14 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .entries
         .iter()
         .map(|e| {
-            let name = e
-                .path
-                .file_name()
-                .map_or_else(String::new, |n| sanitize_display(&n.to_string_lossy()));
+            let name = if ex.files_only {
+                let path = e.path.strip_prefix(&ex.path).unwrap_or(&e.path);
+                tail(&sanitize_display(&path.to_string_lossy()), name_width)
+            } else {
+                e.path
+                    .file_name()
+                    .map_or_else(String::new, |n| sanitize_display(&n.to_string_lossy()))
+            };
             let suffix = if e.is_dir { "/" } else { "" };
             TableRow::new(vec![
                 right(human_bytes(e.bytes)),
@@ -1217,6 +1239,10 @@ const HELP: &[(&str, &str)] = &[
         "cycle sort / scan again (Explore: refresh current folder)",
     ),
     ("s", "ask the AI for advice (never removes anything)"),
+    (
+        "f",
+        "Explore: toggle the largest regular files in this subtree",
+    ),
     ("x  u", "Pending: reject · History: put trashed items back"),
 ];
 

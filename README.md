@@ -48,6 +48,8 @@ Scanning never reads file contents and never descends into cloud-only (iCloud "d
 
 **Explore from the CLI.** `raccoon explore ~/Library` lists that folder's largest entries. Add `--depth 2` to see one level inside the displayed directories. Depth defaults to 1 and accepts values through 5. With deeper text output, `--limit` applies per directory, and expansion stops at 64 descendant listings or 1,000 rows. Deeper walks can take longer. JSON output supports depth 1.
 
+Use `raccoon explore ~/Library --files-only --limit 25` to rank individual regular files across all descendants by allocated size. The limit applies to the entire list. Add `--depth 1` for files directly inside the folder, or use another depth to bound the search. Files-only output also supports JSON. Symlinks and other mounted filesystems are skipped. Hard-linked paths can each appear in the results.
+
 **Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
 ## Terminal UI
@@ -55,7 +57,7 @@ Scanning never reads file contents and never descends into cloud-only (iCloud "d
 Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, switched with `1`–`4`:
 
 - **Clean**: categories, items and a details pane that explains each decision. `space` selects (on a group row, all of its items), `enter` lists or hides a group's items, `a` selects every `auto` item, and `d` removes the selection (or the highlighted item). The confirmation groups items by "delete permanently" and "move to Trash", shows the total, and is accepted only by a plain `y` typed after it appears; keys typed earlier and pasted text are ignored.
-- **Explore**: browse directories by size, read-only. Enter opens a directory, Backspace returns to its parent, and `r` remeasures the current folder. Listings are cached for the session, and Explore preloads some nearby folders in the background. Cached sizes reflect the last measurement.
+- **Explore**: browse directories by size, read-only. Enter opens a directory, Backspace returns to its parent, and `r` remeasures the current folder. Press `f` to show its largest individual files recursively, then `f` or Backspace to return to directory browsing. Listings are cached for the session, and Explore preloads some nearby folders in the background. Cached sizes reflect the last measurement.
 - **Pending**: approve (`d`) or reject (`x`) items that agents queued.
 - **History**: past operations and the items they touched; `u` puts trashed items back.
 
@@ -63,7 +65,7 @@ Press `?` for all keys. The TUI always acts as a human, so it only starts on an 
 
 ## Web UI
 
-`raccoon web` shows the same views in your browser: Clean, Explore, Pending and History. It listens on 127.0.0.1 only, on a free port, and opens a link that contains a token that works until the server stops (`--no-open` prints the link instead). The page acts as you, with the same policy and a confirmation for anything that removes files. It starts only from an interactive terminal, and stops after 30 minutes without use (change with `--idle-minutes`) or on Ctrl-C; run it again for a new link. `--no-default-features` builds without it (and without on-device AI).
+`raccoon web` shows the same views in your browser: Clean, Explore, Pending and History. Explore has a **Files only** checkbox for recursive file ranking. It listens on 127.0.0.1 only, on a free port, and opens a link that contains a token that works until the server stops (`--no-open` prints the link instead). The page acts as you, with the same policy and a confirmation for anything that removes files. It starts only from an interactive terminal, and stops after 30 minutes without use (change with `--idle-minutes`) or on Ctrl-C; run it again for a new link. `--no-default-features` builds without it (and without on-device AI).
 
 ## AI suggestions
 
@@ -99,7 +101,7 @@ codex mcp add raccoon -- raccoon mcp
 |---|---|
 | `scan` | Finds candidates and the policy's action for each (`auto`, `ask`, `never`) |
 | `list_rules` | The cleanup rules |
-| `explore` | Largest entries of a folder (read-only) |
+| `explore` | Largest entries of a folder, or recursive regular files with `files_only: true` (read-only) |
 | `suggest` | Advice from the backend set in `ai.backend`; agents cannot pick another |
 | `create_plan` | A plan from the last scan (`auto`, `all` or ids); apply it within 10 minutes |
 | `apply_plan` | Applies a plan made in this session, once (a failed apply can be retried; a second call while one runs gets `plan_busy`); `dry_run` previews it, including the approval command a real run would hand to the user. Scan again before the next plan |

@@ -367,6 +367,13 @@ fn start_explore(request: Request) -> ExploreJob {
     thread::spawn(move || {
         let result = if target.mode == Mode::Check {
             explore::validate_directory(&target.path, target.expected).map(|()| Listing::default())
+        } else if target.mode == Mode::Files {
+            explore::largest_files(&target.path, None, 500, &flag).map(|report| {
+                let mut listing = Listing::default();
+                listing.entries = report.entries.into();
+                listing.incomplete = report.incomplete;
+                listing
+            })
         } else {
             explore::listing(
                 &target.path,

@@ -264,7 +264,10 @@ impl Api {
             ("POST", "/api/scan/start") => parse::<Empty>(body).map(|_| self.start_scan()),
             ("POST", "/api/scan/cancel") => parse::<Empty>(body).map(|_| self.cancel_scan()),
             ("GET", "/api/scan") => self.scan(),
-            ("GET", "/api/explore") => self.explore(query(path, "path")),
+            ("GET", "/api/explore") => self.explore(
+                query(path, "path"),
+                query(path, "files_only").as_deref() == Some("true"),
+            ),
             ("POST", "/api/suggest") => {
                 parse::<Suggest>(body).and_then(|s| self.suggest(s.consent))
             }
@@ -395,14 +398,21 @@ impl Api {
         })
     }
 
-    fn explore(&self, path: Option<String>) -> Result<Reply, Reply> {
+    fn explore(&self, path: Option<String>, files_only: bool) -> Result<Reply, Reply> {
         let dir = match path {
             Some(p) => self.resolve(&p)?,
             None => self.env.home.clone(),
         };
-        let doc = ExploreDocument::measure(&dir, EXPLORE_LIMIT, &AtomicBool::new(false))
+        let cancel = AtomicBool::new(false);
+        let measured = if files_only {
+            ExploreDocument::measure_files(&dir, None, EXPLORE_LIMIT, &cancel)
+        } else {
+            ExploreDocument::measure(&dir, EXPLORE_LIMIT, &cancel).map(|doc| (doc, false))
+        };
+        let (doc, incomplete) = measured
             .map_err(|e| error(500, "error", &format!("cannot read {}: {e}", dir.display())))?;
-        Ok(document("explore", &doc))
+        let (status, value) = document("explore", &doc);
+        Ok((if incomplete { 206 } else { status }, value))
     }
 
     /// Advice from the configured backend. A remote backend needs the

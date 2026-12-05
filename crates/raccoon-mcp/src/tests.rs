@@ -306,7 +306,7 @@ fn bad_inputs_are_errors_not_panics() {
         .explore(
             &ExploreInput {
                 path: Some("..".to_owned()),
-                limit: None,
+                ..ExploreInput::default()
             },
             &AtomicBool::new(false),
         )
@@ -330,6 +330,7 @@ fn read_only_tools_return_schema_documents() {
             &ExploreInput {
                 path: Some("~/code".to_owned()),
                 limit: Some(1),
+                ..ExploreInput::default()
             },
             &AtomicBool::new(false),
         )
@@ -529,4 +530,23 @@ fn a_dry_run_shows_what_a_real_apply_would_ask_the_user() {
     );
     let pending = c.list_pending().unwrap();
     assert_eq!(valid(&pending)["entries"], serde_json::json!([]));
+}
+
+#[test]
+fn explore_files_only_keeps_the_existing_schema_and_global_limit() {
+    let fixture = fixture();
+    let calls = calls(&fixture, PLAN_TTL);
+    let input = serde_json::from_str(r#"{"path":"~/code","limit":2,"files_only":true}"#).unwrap();
+    let doc = calls.explore(&input, &AtomicBool::new(false)).unwrap();
+    let doc = valid(&doc);
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(doc["total_entries"], 6);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry["is_dir"] == false));
+    assert!(entries.iter().any(|entry| {
+        entry["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.venv/lib/site.py")
+    }));
 }

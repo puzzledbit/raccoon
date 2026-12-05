@@ -51,12 +51,15 @@ pub enum Command {
     Explore {
         /// Directory to inspect (default: home).
         path: Option<PathBuf>,
-        /// Show at most this many entries per directory.
+        /// Show at most this many entries per directory, or files overall with --files-only.
         #[arg(long, default_value_t = 25)]
         limit: usize,
-        /// Directory levels to show (2–5 require text output).
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=5))]
-        depth: u8,
+        /// Directory levels to search (default: 1, or recursive with --files-only).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        depth: Option<u8>,
+        /// Rank regular files across the search and omit directory rows.
+        #[arg(long)]
+        files_only: bool,
     },
     /// Ask an AI model which items look safe to clean (advice only).
     ///

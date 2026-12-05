@@ -828,3 +828,31 @@ fn query_values_are_percent_decoded() {
     );
     assert_eq!(q("/api/explore", "path"), None);
 }
+
+#[test]
+fn explore_can_rank_individual_files_recursively() {
+    let server = start("");
+    let page = server.call("GET", "/", None);
+    assert!(page.text().contains("id=\"explore-files-only\""));
+    let folder = server.call("GET", "/api/explore?path=~/code", None);
+    assert_eq!(folder.status, 200);
+    assert!(
+        folder.json()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["is_dir"] == true)
+    );
+
+    let files = server.call("GET", "/api/explore?path=~/code&files_only=true", None);
+    assert_eq!(files.status, 200, "{}", files.text());
+    let doc = files.json();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(doc["total_entries"], 4);
+    assert!(entries.iter().all(|entry| entry["is_dir"] == false));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["path"].as_str().unwrap().ends_with("/dep/index.js"))
+    );
+}

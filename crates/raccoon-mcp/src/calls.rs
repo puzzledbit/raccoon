@@ -109,6 +109,9 @@ pub struct ExploreInput {
     pub path: Option<String>,
     /// Largest entries to return (default 20, at most 500).
     pub limit: Option<usize>,
+    /// Recursively rank regular files instead of listing immediate entries.
+    #[serde(default)]
+    pub files_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -319,8 +322,19 @@ impl Calls {
             None => self.env.home.clone(),
         };
         let limit = input.limit.unwrap_or(20).min(MAX_LIMIT);
-        let doc = ExploreDocument::measure(&dir, limit, cancel)
+        let measured = if input.files_only {
+            ExploreDocument::measure_files(&dir, None, limit, cancel)
+        } else {
+            ExploreDocument::measure(&dir, limit, cancel).map(|doc| (doc, false))
+        };
+        let (doc, incomplete) = measured
             .map_err(|e| ToolError::new("error", format!("cannot read {}: {e}", dir.display())))?;
+        if incomplete {
+            return Err(ToolError::new(
+                "partial",
+                "some files could not be measured",
+            ));
+        }
         document("explore", &doc)
     }
 

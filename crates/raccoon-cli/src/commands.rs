@@ -84,7 +84,16 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
             return Ok(Exit::Usage);
         }
     };
-    if cli.json && matches!(&command, Command::Explore { depth: 2.., .. }) {
+    if cli.json
+        && matches!(
+            &command,
+            Command::Explore {
+                depth: Some(2..),
+                files_only: false,
+                ..
+            }
+        )
+    {
         output::error("usage", "explore --json supports only --depth 1")?;
         return Ok(Exit::Usage);
     }
@@ -96,7 +105,12 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
     match command {
         Command::Tui(args) => tui_cmd(ctx, &args),
         Command::Scan(args) => scan_cmd(&ctx, &args.scan, args.show_ids),
-        Command::Explore { path, limit, depth } => explore_cmd(&ctx, path.as_deref(), limit, depth),
+        Command::Explore {
+            path,
+            limit,
+            depth,
+            files_only,
+        } => explore_cmd(&ctx, path.as_deref(), limit, depth, files_only),
         Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),
@@ -343,19 +357,38 @@ fn print_totals(totals: &Totals) {
 
 // ------------------------------------------------------------- explore ----
 
-fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize, depth: u8) -> anyhow::Result<Exit> {
+fn explore_cmd(
+    ctx: &Ctx,
+    path: Option<&Path>,
+    limit: usize,
+    depth: Option<u8>,
+    files_only: bool,
+) -> anyhow::Result<Exit> {
     let dir = match path {
         Some(p) => ctx.resolve(p).context("explore")?,
         None => ctx.env().home.clone(),
     };
-    if depth > 1 {
+    if !files_only && let Some(depth @ 2..) = depth {
         return crate::explore_tree::print(&dir, depth, limit, |path| ctx.show(path));
     }
-    let doc = ExploreDocument::measure(&dir, limit, &AtomicBool::new(false))
-        .with_context(|| format!("cannot read {}", dir.display()))?;
+    let cancel = AtomicBool::new(false);
+    let (doc, incomplete) = if files_only {
+        ExploreDocument::measure_files(&dir, depth, limit, &cancel)
+            .with_context(|| format!("cannot read {}", dir.display()))?
+    } else {
+        (
+            ExploreDocument::measure(&dir, limit, &cancel)
+                .with_context(|| format!("cannot read {}", dir.display()))?,
+            false,
+        )
+    };
+    if incomplete {
+        eprintln!("Some entries could not be fully measured.");
+    }
+    let exit = if incomplete { Exit::Partial } else { Exit::Ok };
     if ctx.json {
         output::json("explore", &doc)?;
-        return Ok(Exit::Ok);
+        return Ok(exit);
     }
     let (entries, total, total_entries) = (&doc.entries, doc.total_bytes, doc.total_entries);
     let mut table = Table::new(&["SIZE", "FILES", "PATH"]).right_align(&[0, 1]);
@@ -373,7 +406,7 @@ fn explore_cmd(ctx: &Ctx, path: Option<&Path>, limit: usize, depth: u8) -> anyho
         human_bytes(total),
         ctx.show(&dir)
     );
-    Ok(Exit::Ok)
+    Ok(exit)
 }
 
 // ------------------------------------------------------------- suggest ----
