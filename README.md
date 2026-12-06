@@ -63,7 +63,7 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, sw
 - **Pending**: approve (`d`) or reject (`x`) items that agents queued.
 - **History**: past operations and the items they touched; `u` puts trashed items back.
 
-Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
+Use Shift+Up/Down to extend the selection, `S` to review it, and `I` to toggle details. Set `RACCOON_MOUSE=1` for wheel scrolling and tab clicks. Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
 
 ## Web UI
 

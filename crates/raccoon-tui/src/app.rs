@@ -26,7 +26,7 @@ use raccoon_core::size::Progress;
 use raccoon_core::util::human_bytes;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum View {
     Clean,
     Explore,
@@ -361,6 +361,7 @@ pub struct App {
     pub session: Session,
     pub view: View,
     pub pane: Pane,
+    pub hidden_details: HashSet<View>,
     pub rows: Vec<Row>,
     pub scanning: bool,
     pub docker: Option<raccoon_core::docker::DockerUsage>,
@@ -403,6 +404,10 @@ pub struct App {
 
 const ADVICE_STATUS_SUFFIX: &str = "Advice only: ACTION decides.";
 
+fn range_key(key: KeyEvent) -> bool {
+    key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Up | KeyCode::Down)
+}
+
 impl App {
     pub fn new(session: Session, now: i64) -> Self {
         let mut explore = ExploreState::new(session.env.home.clone());
@@ -412,6 +417,7 @@ impl App {
             session,
             view: View::Clean,
             pane: Pane::Items,
+            hidden_details: HashSet::new(),
             rows: Vec::new(),
             scanning: false,
             docker: None,
@@ -729,6 +735,12 @@ impl App {
             return self.on_modal_key(modal, key);
         }
         match key.code {
+            KeyCode::Char('I') if self.view != View::Explore => {
+                if !self.hidden_details.remove(&self.view) {
+                    self.hidden_details.insert(self.view);
+                }
+                Effect::None
+            }
             KeyCode::Char('q') => Effect::Quit,
             KeyCode::Esc if self.view == View::Pending && !self.pending.filter.is_empty() => {
                 self.on_pending_key(key)
@@ -882,6 +894,10 @@ impl App {
     }
 
     fn on_clean_key(&mut self, key: KeyEvent) -> Effect {
+        if self.pane == Pane::Items && range_key(key) {
+            self.extend_clean_selection(key.code);
+            return Effect::None;
+        }
         match key.code {
             KeyCode::Char('D') => self.show_docker(),
             KeyCode::Tab => {
@@ -910,7 +926,8 @@ impl App {
             KeyCode::Enter if self.pane == Pane::Items => self.toggle_expanded(),
             KeyCode::Char('a') => self.select_auto(),
             KeyCode::Char('A') => self.selected.clear(),
-            KeyCode::Char('d') => self.confirm_remove(),
+            KeyCode::Char('d') => self.confirm_remove(false),
+            KeyCode::Char('S') => self.confirm_remove(true),
             KeyCode::Char('s') => return self.request_suggestions(),
             code if self.pane == Pane::Categories => {
                 let mut index = self.category_index();
@@ -927,6 +944,29 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    fn extend_clean_selection(&mut self, key: KeyCode) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let previous = self.cursor;
+        Self::move_cursor(&mut self.cursor, self.visible.len(), key);
+        let start = previous.min(self.cursor);
+        let end = previous.max(self.cursor);
+        for line in &self.visible[start..=end] {
+            match *line {
+                Line::Item(i) | Line::Member(i, _) if self.rows[i].action != Action::Never => {
+                    self.selected.insert(self.rows[i].item.id.clone());
+                }
+                Line::Group(i) => {
+                    let ids = self.selectable(&self.groups[i]);
+                    self.selected.extend(ids);
+                }
+                _ => {}
+            }
+        }
+        self.refresh_decision();
     }
 
     fn toggle_current(&mut self) {
@@ -994,7 +1034,7 @@ impl App {
 
     /// Opens the confirmation for the selection, or for the highlighted
     /// item when nothing is selected.
-    fn confirm_remove(&mut self) {
+    fn confirm_remove(&mut self, review: bool) {
         let ids: Vec<String> = if self.selected.is_empty()
             && let Some(group) = self.current_group()
         {
@@ -1045,7 +1085,7 @@ impl App {
             .collect();
         let mut lines = self.removal_lines(&entries);
         let asks = chosen.iter().filter(|r| r.action == Action::Ask).count();
-        if asks > 0 {
+        if asks > 0 && !review {
             lines.push(DialogLine::Text(format!(
                 "{} {} your approval; pressing y approves {}.",
                 count(asks),
@@ -1059,6 +1099,13 @@ impl App {
                 count(hidden),
                 if hidden == 1 { "is" } else { "are" },
             )));
+        }
+        if review {
+            self.modal = Some(Modal::Notice {
+                title: format!("Review {} for removal", count(chosen.len())),
+                lines,
+            });
+            return;
         }
         self.modal = Some(Modal::Confirm(Confirm {
             title: format!("Remove {}?", count(chosen.len())),
@@ -1304,6 +1351,22 @@ impl App {
     }
 
     fn on_pending_key(&mut self, key: KeyEvent) -> Effect {
+        if range_key(key) {
+            let visible = self.pending.visible();
+            if let Some(previous) = visible.iter().position(|&i| i == self.pending.cursor) {
+                let mut position = previous;
+                Self::move_cursor(&mut position, visible.len(), key.code);
+                self.pending.cursor = visible[position];
+                for &index in &visible[previous.min(position)..=previous.max(position)] {
+                    if self.pending.present.get(index) == Some(&true) {
+                        self.pending
+                            .selected
+                            .insert(self.pending.entries[index].item.id.clone());
+                    }
+                }
+            }
+            return Effect::None;
+        }
         match key.code {
             KeyCode::Char('/') => self.modal = Some(Modal::Filter(self.pending.filter.clone())),
             KeyCode::Esc => {
@@ -1319,8 +1382,9 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('d') => self.confirm_pending(true),
-            KeyCode::Char('x') => self.confirm_pending(false),
+            KeyCode::Char('d') => self.confirm_pending(true, false),
+            KeyCode::Char('S') => self.confirm_pending(true, true),
+            KeyCode::Char('x') => self.confirm_pending(false, false),
             code => {
                 let visible = self.pending.visible();
                 Self::move_filtered(&mut self.pending.cursor, &visible, code);
@@ -1330,7 +1394,7 @@ impl App {
     }
 
     /// Approve or reject the selected entries, or the highlighted one.
-    fn confirm_pending(&mut self, approve: bool) {
+    fn confirm_pending(&mut self, approve: bool, review: bool) {
         let ids: Vec<String> = if self.pending.selected.is_empty() {
             self.pending
                 .entries
@@ -1351,6 +1415,13 @@ impl App {
             .filter(|e| ids.contains(&e.item.id))
             .map(|e| (&e.item, e.reason.clone()))
             .collect();
+        if review {
+            self.modal = Some(Modal::Notice {
+                title: format!("Review {} awaiting approval", count(ids.len())),
+                lines: self.removal_lines(&entries),
+            });
+            return;
+        }
         let (title, lines, op) = if approve {
             (
                 format!("Approve and remove {}?", count(ids.len())),

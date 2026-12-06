@@ -1806,3 +1806,26 @@ fn clean_docker_report_keeps_daemon_bytes_separate() {
     key(&mut f.app, KeyCode::Char('D'));
     assert!(render(&f.app, 80, 24).contains("remote daemon"));
 }
+
+#[test]
+fn range_selection_reviews_without_confirming_and_details_are_per_view() {
+    let mut f = fixture();
+    f.app
+        .on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(f.app.selected.len(), 2);
+    assert!(f.app.selected_bytes() > 0);
+    key(&mut f.app, KeyCode::Char('S'));
+    let review = render(&f.app, 80, 24);
+    assert!(review.contains("Review 2 items for removal"));
+    assert!(matches!(f.app.modal, Some(Modal::Notice { .. })));
+    key(&mut f.app, KeyCode::Char('y'));
+    assert!(exists(&f.app, "code/web/node_modules"));
+    key(&mut f.app, KeyCode::Char('I'));
+    assert!(!render(&f.app, 80, 24).contains("╭ Details"));
+    key(&mut f.app, KeyCode::Char('2'));
+    assert!(!f.app.hidden_details.contains(&View::Explore));
+    key(&mut f.app, KeyCode::Char('1'));
+    assert!(!render(&f.app, 80, 24).contains("╭ Details"));
+    key(&mut f.app, KeyCode::Char('I'));
+    assert!(render(&f.app, 80, 24).contains("╭ Details"));
+}

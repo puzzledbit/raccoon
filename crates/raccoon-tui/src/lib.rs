@@ -24,7 +24,8 @@ use raccoon_core::scan::{self, ScanOptions, ScanReport};
 use raccoon_core::size::Progress;
 use raccoon_core::util::now;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 
@@ -63,10 +64,19 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
     let mut terminal = ratatui::try_init()?;
     // Pasted text arrives as one Paste event instead of keystrokes, so it
     // can never drive the UI.
-    let result = execute!(io::stdout(), EnableBracketedPaste)
-        .map_err(TuiError::from)
-        .and_then(|()| event_loop(&mut terminal, App::new(session, now()), options, theme));
+    let mouse = std::env::var_os("RACCOON_MOUSE").is_some_and(|value| value == "1");
+    let result = (if mouse {
+        execute!(io::stdout(), EnableMouseCapture)
+    } else {
+        Ok(())
+    })
+    .and_then(|()| execute!(io::stdout(), EnableBracketedPaste))
+    .map_err(TuiError::from)
+    .and_then(|()| event_loop(&mut terminal, App::new(session, now()), options, theme));
     let _ = execute!(io::stdout(), DisableBracketedPaste);
+    if mouse {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     result
 }
@@ -157,7 +167,26 @@ fn next_effect(
     if !input.poll(Duration::from_millis(100))? {
         return Ok(Effect::None);
     }
-    let Event::Key(key) = input.read()? else {
+    let event = input.read()?;
+    if let Event::Mouse(mouse) = event {
+        if app.modal.is_some() {
+            return Ok(Effect::None);
+        }
+        let key = match mouse.kind {
+            MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) if mouse.row == 0 => {
+                ui::tab_at(app, mouse.column)
+                    .and_then(|index| char::from_digit(u32::try_from(index + 1).ok()?, 10))
+                    .map(KeyCode::Char)
+            }
+            _ => None,
+        };
+        return Ok(key.map_or(Effect::None, |key| {
+            app.on_key(KeyEvent::new(key, KeyModifiers::NONE))
+        }));
+    }
+    let Event::Key(key) = event else {
         return Ok(Effect::None);
     };
     if key.kind != KeyEventKind::Press

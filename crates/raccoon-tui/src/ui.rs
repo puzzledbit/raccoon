@@ -129,16 +129,7 @@ pub fn render(frame: &mut Frame, app: &App, theme: Theme) {
 fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let mut spans = vec![Span::styled(" raccoon ", theme.border(true))];
     for (n, view) in View::ALL.iter().enumerate() {
-        let title = if *view == View::Pending && !app.pending.entries.is_empty() {
-            format!(
-                " {} {} ({}) ",
-                n + 1,
-                view.title(),
-                app.pending.entries.len()
-            )
-        } else {
-            format!(" {} {} ", n + 1, view.title())
-        };
+        let title = tab_text(app, n, *view);
         let style = if *view == app.view {
             theme
                 .fg(Color::Cyan)
@@ -149,6 +140,31 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         spans.push(Span::styled(title, style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn tab_text(app: &App, index: usize, view: View) -> String {
+    if view == View::Pending && !app.pending.entries.is_empty() {
+        format!(
+            " {} {} ({}) ",
+            index + 1,
+            view.title(),
+            app.pending.entries.len()
+        )
+    } else {
+        format!(" {} {} ", index + 1, view.title())
+    }
+}
+
+pub fn tab_at(app: &App, column: u16) -> Option<usize> {
+    let mut start = " raccoon ".width();
+    for (index, view) in View::ALL.iter().enumerate() {
+        let end = start + tab_text(app, index, *view).width();
+        if (start..end).contains(&usize::from(column)) {
+            return Some(index);
+        }
+        start = end;
+    }
+    None
 }
 
 fn status_line(app: &App) -> String {
@@ -203,6 +219,20 @@ fn status_line(app: &App) -> String {
     }
     if !app.status.is_empty() {
         return format!(" {}", sanitize_display(&app.status));
+    }
+    if app.view == View::Pending && !app.pending.selected.is_empty() {
+        let bytes = app
+            .pending
+            .entries
+            .iter()
+            .filter(|e| app.pending.selected.contains(&e.item.id))
+            .map(|e| e.item.bytes)
+            .sum();
+        return format!(
+            " Selected {} ({})",
+            count(app.pending.selected.len()),
+            human_bytes(bytes)
+        );
     }
     match app.view {
         View::Clean if app.scanned => {
@@ -501,6 +531,13 @@ fn cursor_symbol(theme: Theme, focused: bool) -> Span<'static> {
 }
 
 fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    if app.hidden_details.contains(&View::Clean) {
+        let [categories, items] =
+            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).areas(area);
+        render_categories(frame, categories, app, theme);
+        render_items(frame, items, app, theme);
+        return;
+    }
     let wide = area.width >= 120;
     let (left, middle, details) = if wide {
         let [l, m, d] = Layout::horizontal([
@@ -1134,7 +1171,11 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         );
         return;
     }
-    let (list, details) = split_list_details(area);
+    let (list, details) = if app.hidden_details.contains(&View::Pending) {
+        (area, Rect::default())
+    } else {
+        split_list_details(area)
+    };
     let path_width = usize::from(list.width.saturating_sub(CURSOR_WIDTH))
         .saturating_sub(3 + 10 + 14 + 16 + 4 + 2);
     let rows: Vec<TableRow> = visible
@@ -1184,6 +1225,9 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let mut state =
         TableState::default().with_selected(visible.iter().position(|&index| index == p.cursor));
     frame.render_stateful_widget(table, list, &mut state);
+    if details.is_empty() {
+        return;
+    }
 
     let lines = p.entries.get(p.cursor).map_or_else(Vec::new, |e| {
         let mode = match app.session.config.remove_mode(e.item.risk) {
@@ -1240,7 +1284,11 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         frame.render_widget(Paragraph::new(text).block(block(&title, true, theme)), area);
         return;
     }
-    let (list, details) = split_list_details(area);
+    let (list, details) = if app.hidden_details.contains(&View::History) {
+        (area, Rect::default())
+    } else {
+        split_list_details(area)
+    };
     let table_block = block(&title, true, theme);
     let spacing = 1;
     let (id, when, actor, freed, outcomes) = history_column_widths(
@@ -1289,6 +1337,9 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let mut state =
         TableState::default().with_selected(visible.iter().position(|&index| index == h.cursor));
     frame.render_stateful_widget(table, list, &mut state);
+    if details.is_empty() {
+        return;
+    }
 
     render_history_details(frame, details, app, theme);
 }
@@ -1474,6 +1525,8 @@ fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
     lines.extend(
         HELP.iter()
             .chain(&[
+                ("Shift ↑/↓", "Extend visible selection in Clean and Pending"),
+                ("S I", "Review selection; toggle details"),
                 ("V", "Explore: volume usage"),
                 (": P", "Explore: jump to a folder, toggle pin"),
             ])
