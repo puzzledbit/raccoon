@@ -236,6 +236,7 @@ fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
     pairs.push(("Refresh", "r"));
     if !app.explore.inspector.visible() {
         pairs.push(("Go to", ":"));
+        pairs.push(("Volume", "V"));
     }
     if app.explore.inspector.visible() {
         pairs.push(("Hide details", "i"));
@@ -1469,6 +1470,10 @@ fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
     ))];
     lines.extend(
         HELP.iter()
+            .chain(&[
+                ("V", "Explore: volume usage"),
+                (": P", "Explore: jump to a folder, toggle pin"),
+            ])
             .map(|(key, action)| format!("{key:<10} {action}"))
             .chain(GLOSSARY.iter().map(|line| (*line).to_owned()))
             .filter(|text| text.to_lowercase().contains(&folded))

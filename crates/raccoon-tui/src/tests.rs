@@ -1751,3 +1751,31 @@ fn explore_location_picker_persists_pins_and_remembers_the_selection() {
     assert_eq!(f.app.explore.entries[f.app.explore.cursor].path, code);
     assert_eq!(f.app.explore.viewport.get(), 2);
 }
+
+#[test]
+fn explore_volume_separates_filesystem_usage_from_the_visible_listing() {
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    assert_eq!(
+        key(&mut f.app, KeyCode::Char('V')),
+        Effect::VolumeUsage(home)
+    );
+    f.app.show_volume(raccoon_core::explore::VolumeUsage {
+        capacity: 10_240,
+        used: 4096,
+        available: 5120,
+    });
+    let screen = render(&f.app, 80, 24);
+    for label in [
+        "Volume usage",
+        "Capacity: 10.0 KiB",
+        "Used: 4.0 KiB",
+        "Available: 5.0 KiB",
+        "Displayed Explore rows",
+        "snapshots",
+    ] {
+        assert!(screen.contains(label), "{label}: {screen}");
+    }
+}

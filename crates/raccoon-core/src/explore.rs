@@ -82,6 +82,41 @@ pub fn validate_directory(path: &Path, expected: Option<DirectoryId>) -> io::Res
     open_directory(path, expected).map(|_| ())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeUsage {
+    pub capacity: u64,
+    pub used: u64,
+    pub available: u64,
+}
+
+impl From<rustix::fs::StatVfs> for VolumeUsage {
+    fn from(stat: rustix::fs::StatVfs) -> Self {
+        let unit = if stat.f_frsize == 0 {
+            stat.f_bsize
+        } else {
+            stat.f_frsize
+        };
+        Self::from_blocks(unit, stat.f_blocks, stat.f_bfree, stat.f_bavail)
+    }
+}
+
+impl VolumeUsage {
+    fn from_blocks(unit: u64, blocks: u64, free: u64, available: u64) -> Self {
+        let free = free.min(blocks);
+        Self {
+            capacity: blocks.saturating_mul(unit),
+            used: blocks.saturating_sub(free).saturating_mul(unit),
+            available: available.min(free).saturating_mul(unit),
+        }
+    }
+}
+
+/// Read capacity for the filesystem that contains the selected directory.
+pub fn volume_usage(path: &Path) -> io::Result<VolumeUsage> {
+    let (fd, _) = open_directory(path, None)?;
+    Ok(rustix::fs::fstatvfs(&fd)?.into())
+}
+
 /// Read the current logical size of a regular file without following symlinks.
 pub fn logical_file_size(path: &Path) -> io::Result<Option<u64>> {
     let parent = path
@@ -464,6 +499,23 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_totals_keep_reserved_blocks_out_of_available_space() {
+        let usage = VolumeUsage::from_blocks(1024, 100, 60, 50);
+        assert_eq!(
+            usage,
+            VolumeUsage {
+                capacity: 102_400,
+                used: 40_960,
+                available: 51_200
+            }
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let live = volume_usage(&temp.path().canonicalize().unwrap()).unwrap();
+        assert!(live.capacity > 0);
+        assert!(live.used.saturating_add(live.available) <= live.capacity);
+    }
 
     #[test]
     fn inspector_reads_logical_size_without_following_symlinks() {

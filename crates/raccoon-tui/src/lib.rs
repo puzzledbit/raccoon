@@ -97,6 +97,7 @@ struct Jobs {
     inspector: Option<explore_desktop::InspectJob>,
     desktop: Option<Receiver<String>>,
     location: Option<(PathBuf, Receiver<io::Result<PathBuf>>)>,
+    volume: Option<(PathBuf, Receiver<io::Result<explore::VolumeUsage>>)>,
 }
 
 impl Jobs {
@@ -227,6 +228,14 @@ fn event_loop(
                 });
                 jobs.location = Some((origin, rx));
             }
+            Effect::VolumeUsage(path) => {
+                let origin = path.clone();
+                let (send, receive) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = send.send(explore::volume_usage(&path));
+                });
+                jobs.volume = Some((origin, receive));
+            }
             Effect::Quit => {
                 jobs.cancel_all();
                 return Ok(());
@@ -319,6 +328,23 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
                     }
                 }
                 jobs.location = None;
+            }
+        }
+    }
+    if let Some((origin, job)) = &jobs.volume {
+        match job.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            result => {
+                if app.view == View::Explore && app.explore.path == *origin && app.modal.is_none() {
+                    match result {
+                        Ok(Ok(usage)) => app.show_volume(usage),
+                        Ok(Err(error)) => {
+                            app.set_status(&format!("Cannot read filesystem usage: {error}"));
+                        }
+                        Err(_) => app.set_status("Filesystem usage lookup stopped."),
+                    }
+                }
+                jobs.volume = None;
             }
         }
     }

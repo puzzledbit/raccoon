@@ -185,6 +185,7 @@ pub enum Effect {
     CopyPath(PathBuf),
     RevealPath(PathBuf),
     JumpPath(PathBuf),
+    VolumeUsage(PathBuf),
     /// The human confirmed an operation; the loop shows "Working…" and then
     /// calls [`App::run`].
     Run(Op),
@@ -1155,6 +1156,11 @@ impl App {
 
     fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('V') => {
+                self.set_status("Reading filesystem usage…");
+                return Effect::VolumeUsage(self.explore.path.clone());
+            }
+
             KeyCode::Char(':') => {
                 self.modal = Some(Modal::Location {
                     text: String::new(),
@@ -1230,6 +1236,51 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    pub fn show_volume(&mut self, usage: raccoon_core::explore::VolumeUsage) {
+        let folder = self.show(&self.explore.path);
+        let mut lines = vec![
+            DialogLine::Text(folder),
+            DialogLine::Text(format!(
+                "Capacity: {}   Used: {}   Available: {}",
+                human_bytes(usage.capacity),
+                human_bytes(usage.used),
+                human_bytes(usage.available)
+            )),
+        ];
+        let allocation = if self.explore.loading()
+            || self.explore.error.is_some() && self.explore.entries.is_empty()
+        {
+            "Explore listing: unavailable".to_owned()
+        } else {
+            let bytes = self
+                .explore
+                .entries
+                .iter()
+                .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
+            let qualifier = if self.explore.stale {
+                " (stale)"
+            } else if self.explore.files_only || !self.explore.filter.text.trim().is_empty() {
+                " (subset)"
+            } else {
+                ""
+            };
+            format!("Displayed Explore rows: {}{qualifier}", human_bytes(bytes))
+        };
+        lines.push(DialogLine::Text(allocation));
+        lines.extend([
+            DialogLine::Text("Volume totals include data outside this folder.".to_owned()),
+            DialogLine::Text(
+                "Permissions, snapshots, and shared blocks can affect the totals.".to_owned(),
+            ),
+            DialogLine::Text("Displayed bytes are an estimate of allocation.".to_owned()),
+        ]);
+        self.status.clear();
+        self.modal = Some(Modal::Notice {
+            title: "Volume usage".to_owned(),
+            lines,
+        });
     }
 
     fn explore_to(&mut self, path: PathBuf, reselect: Option<PathBuf>) -> Effect {
