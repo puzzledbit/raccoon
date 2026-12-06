@@ -270,6 +270,8 @@ fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
 fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut pairs = Vec::new();
     match (&app.modal, app.view) {
+        (Some(Modal::Help), _) => pairs.extend([("Find", "/"), ("Close", "Esc")]),
+        (Some(Modal::HelpSearch(_)), _) => pairs.push(("Back", "Esc")),
         (Some(Modal::Confirm(_)), _) => pairs.extend([("Confirm", "y"), ("Cancel", "Esc")]),
         (Some(Modal::Filter(_) | Modal::ExploreFilter { .. }), _) => {
             pairs.extend([("Apply filter", "Enter"), ("Cancel", "Esc")]);
@@ -333,19 +335,23 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             pairs.extend([("Filter", "/"), ("Sort", "o")]);
         }
         (None, View::Explore) => explore_shortcuts(app, &mut pairs),
-        (None, View::Pending) if !app.pending.entries.is_empty() => {
-            pairs.extend([("Select", "Space"), ("Approve", "d"), ("Reject", "x")]);
+        (None, View::Pending) => {
+            pairs.push(("Filter", "/"));
+            if app.pending.entries.get(app.pending.cursor).is_some() {
+                pairs.extend([("Select", "Space"), ("Approve", "d"), ("Reject", "x")]);
+            }
         }
-        (None, View::History)
+        (None, View::History) => {
+            pairs.push(("Filter", "/"));
             if app
                 .history
                 .ops
                 .get(app.history.cursor)
-                .is_some_and(|op| !app.history.restorable(op).is_empty()) =>
-        {
-            pairs.push(("Restore", "u"));
+                .is_some_and(|op| !app.history.restorable(op).is_empty())
+            {
+                pairs.push(("Restore", "u"));
+            }
         }
-        _ => {}
     }
     if app.modal.is_none() {
         pairs.extend([("Help", "?"), ("Quit", "q")]);
@@ -1097,14 +1103,22 @@ fn split_list_details(area: Rect) -> (Rect, Rect) {
 
 fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let p = &app.pending;
-    let title = format!("Waiting for your approval ({})", p.entries.len());
-    if p.entries.is_empty() {
+    let visible = p.visible();
+    let title = if p.filter.is_empty() {
+        format!("Waiting for your approval ({})", p.entries.len())
+    } else {
+        format!("Pending ({} of {})", visible.len(), p.entries.len())
+    };
+    if visible.is_empty() {
+        let text = if p.filter.is_empty() {
+            "No items are waiting for approval. Agents queue items here when your policy says ask."
+        } else {
+            "No pending items match. Press Esc to clear the filter."
+        };
         frame.render_widget(
-            Paragraph::new(
-                "No items are waiting for approval. Agents queue items here when your policy says ask.",
-            )
-            .wrap(Wrap { trim: true })
-            .block(block(&title, true, theme)),
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .block(block(&title, true, theme)),
             area,
         );
         return;
@@ -1112,17 +1126,17 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let (list, details) = split_list_details(area);
     let path_width = usize::from(list.width.saturating_sub(CURSOR_WIDTH))
         .saturating_sub(3 + 10 + 14 + 16 + 4 + 2);
-    let rows: Vec<TableRow> = p
-        .entries
+    let rows: Vec<TableRow> = visible
         .iter()
-        .zip(&p.present)
-        .map(|(e, present)| {
+        .map(|&index| {
+            let e = &p.entries[index];
+            let present = p.present.get(index).copied().unwrap_or(false);
             let mark = if p.selected.contains(&e.item.id) {
                 "[x]"
             } else {
                 "[ ]"
             };
-            let gone = if *present { "" } else { " (gone)" };
+            let gone = if present { "" } else { " (gone)" };
             TableRow::new(vec![
                 Cell::from(mark),
                 right(human_bytes(e.item.bytes)),
@@ -1156,7 +1170,8 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     .row_highlight_style(theme.highlight())
     .highlight_spacing(HighlightSpacing::Always)
     .highlight_symbol(cursor_symbol(theme, true));
-    let mut state = TableState::default().with_selected(Some(p.cursor));
+    let mut state =
+        TableState::default().with_selected(visible.iter().position(|&index| index == p.cursor));
     frame.render_stateful_widget(table, list, &mut state);
 
     let lines = p.entries.get(p.cursor).map_or_else(Vec::new, |e| {
@@ -1199,24 +1214,32 @@ fn history_column_widths(inner_width: u16, spacing: u16) -> (u16, u16, u16, u16,
 
 fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let h = &app.history;
-    if h.ops.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No cleanup history yet.").block(block("History", true, theme)),
-            area,
-        );
+    let visible = h.visible();
+    let title = if h.filter.is_empty() {
+        "History".to_owned()
+    } else {
+        format!("History ({} of {})", visible.len(), h.ops.len())
+    };
+    if visible.is_empty() {
+        let text = if h.filter.is_empty() {
+            "No cleanup history yet."
+        } else {
+            "No operations match. Press Esc to clear the filter."
+        };
+        frame.render_widget(Paragraph::new(text).block(block(&title, true, theme)), area);
         return;
     }
     let (list, details) = split_list_details(area);
-    let table_block = block("History", true, theme);
+    let table_block = block(&title, true, theme);
     let spacing = 1;
     let (id, when, actor, freed, outcomes) = history_column_widths(
         table_block.inner(list).width.saturating_sub(CURSOR_WIDTH),
         spacing,
     );
-    let rows: Vec<TableRow> = h
-        .ops
+    let rows: Vec<TableRow> = visible
         .iter()
-        .map(|op| {
+        .map(|&index| {
+            let op = &h.ops[index];
             let timestamp = raccoon_core::time::format_utc(op.at);
             TableRow::new(vec![
                 Cell::from(head(&sanitize_display(&op.op_id), usize::from(id))),
@@ -1252,9 +1275,15 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     .row_highlight_style(theme.highlight())
     .highlight_spacing(HighlightSpacing::Always)
     .highlight_symbol(cursor_symbol(theme, true));
-    let mut state = TableState::default().with_selected(Some(h.cursor));
+    let mut state =
+        TableState::default().with_selected(visible.iter().position(|&index| index == h.cursor));
     frame.render_stateful_widget(table, list, &mut state);
 
+    render_history_details(frame, details, app, theme);
+}
+
+fn render_history_details(frame: &mut Frame, details: Rect, app: &App, theme: Theme) {
+    let h = &app.history;
     let width = usize::from(details.width).saturating_sub(2);
     let rows = usize::from(details.height.saturating_sub(2));
     let lines: Vec<Line> = h.ops.get(h.cursor).map_or_else(Vec::new, |op| {
@@ -1425,6 +1454,25 @@ fn fit_dialog(lines: &[DialogLine], max: usize) -> Vec<DialogLine> {
     out
 }
 
+fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
+    let folded = query.to_lowercase();
+    let mut lines = vec![Line::from(tail(
+        &format!("{}▏", sanitize_display(query)),
+        width,
+    ))];
+    lines.extend(
+        HELP.iter()
+            .map(|(key, action)| format!("{key:<10} {action}"))
+            .chain(GLOSSARY.iter().map(|line| (*line).to_owned()))
+            .filter(|text| text.to_lowercase().contains(&folded))
+            .map(|text| Line::from(head(&text, width))),
+    );
+    if lines.len() == 1 {
+        lines.push(Line::from("No shortcuts or legend entries match."));
+    }
+    lines
+}
+
 fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
     let area = frame.area();
     // Nearly full width on small terminals, three quarters on large ones.
@@ -1442,7 +1490,12 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
                 .map(|(k, v)| Line::from(head(&format!("{k:<10} {v}"), inner)))
                 .chain(GLOSSARY.iter().map(|l| Line::from(head(l, inner))))
                 .collect(),
-            "any key to close",
+            "/ to search, esc to close",
+        ),
+        Modal::HelpSearch(query) => (
+            "Search keys".to_owned(),
+            help_search(query, inner),
+            "esc to return to all shortcuts",
         ),
         Modal::ExploreFilter { text, error, .. } => (
             "Filter Explore".to_owned(),
@@ -1457,7 +1510,7 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
             "enter to apply, esc to cancel",
         ),
         Modal::Filter(text) => (
-            "Filter by path".to_owned(),
+            "Filter list".to_owned(),
             vec![Line::from(tail(
                 &format!("{}▏", sanitize_display(text)),
                 inner,

@@ -1169,7 +1169,7 @@ fn help_fits_80x24_with_the_legend() {
         "regen/redown/review",
         "c/k/r",
         "≈ sizes are estimates",
-        "any key to close",
+        "/ to search, esc to close",
     ] {
         assert!(screen.contains(needle), "{needle} missing:\n{screen}");
     }
@@ -1676,4 +1676,45 @@ fn explore_inspector_shows_file_details_and_dispatches_read_only_actions() {
     key(&mut f.app, KeyCode::Char('p'));
     assert_eq!(f.app.explore.path, file.parent().unwrap());
     assert!(!f.app.explore.files_only);
+}
+
+#[test]
+fn help_search_finds_shortcuts_and_returns_to_the_full_legend() {
+    let mut f = fixture();
+    keys(&mut f.app, "?/reveal");
+    let screen = render(&f.app, 80, 24);
+    assert!(screen.contains("Search keys") && screen.contains("copy path, reveal"));
+    assert!(!screen.contains("ask the AI for advice"));
+    keys(&mut f.app, "missing");
+    assert!(render(&f.app, 80, 24).contains("No shortcuts or legend entries match"));
+    key(&mut f.app, KeyCode::Esc);
+    assert!(render(&f.app, 80, 24).contains("sizes are estimates"));
+}
+
+#[test]
+fn pending_and_history_filters_do_not_act_on_hidden_rows() {
+    let mut f = fixture();
+    queue_for_approval(&mut f.app);
+    keys(&mut f.app, "3 /missing");
+    key(&mut f.app, KeyCode::Enter);
+    assert!(f.app.pending.selected.is_empty());
+    assert!(render(&f.app, 80, 24).contains("No pending items match"));
+    keys(&mut f.app, "dx");
+    assert!(f.app.modal.is_none());
+    assert!(exists(&f.app, "code/api/.venv"));
+    key(&mut f.app, KeyCode::Esc);
+    keys(&mut f.app, "/CLAUDE");
+    key(&mut f.app, KeyCode::Enter);
+    assert!(render(&f.app, 80, 24).contains("Pending (1 of 1)"));
+    keys(&mut f.app, "dy");
+    key(&mut f.app, KeyCode::Esc);
+    keys(&mut f.app, "4/missing");
+    key(&mut f.app, KeyCode::Enter);
+    keys(&mut f.app, "u");
+    assert!(f.app.modal.is_none());
+    assert!(render(&f.app, 80, 24).contains("No operations match"));
+    key(&mut f.app, KeyCode::Esc);
+    keys(&mut f.app, "/venv");
+    key(&mut f.app, KeyCode::Enter);
+    assert_ne!(f.app.history.visible(), [] as [usize; 0]);
 }

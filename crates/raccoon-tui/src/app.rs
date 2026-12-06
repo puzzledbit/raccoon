@@ -154,6 +154,7 @@ impl Confirm {
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
+    HelpSearch(String),
     Filter(String),
     ExploreFilter {
         text: String,
@@ -241,6 +242,7 @@ pub struct PendingState {
     /// Whether each entry's path still exists, checked on reload.
     pub present: Vec<bool>,
     pub cursor: usize,
+    pub filter: String,
     pub selected: BTreeSet<String>,
 }
 
@@ -251,9 +253,73 @@ pub struct HistoryState {
     /// (op id, item id) pairs that were already restored.
     restored: HashSet<(String, String)>,
     pub cursor: usize,
+    pub filter: String,
+}
+
+impl PendingState {
+    pub fn visible(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                filter.is_empty()
+                    || entry
+                        .item
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&filter)
+                    || entry
+                        .requested_by
+                        .to_string()
+                        .to_lowercase()
+                        .contains(&filter)
+                    || entry.reason.to_lowercase().contains(&filter)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn reconcile_filter(&mut self) {
+        let visible = self.visible();
+        let visible_ids: HashSet<_> = visible
+            .iter()
+            .map(|&index| &self.entries[index].item.id)
+            .collect();
+        self.selected.retain(|id| visible_ids.contains(id));
+        if !visible.contains(&self.cursor) {
+            self.cursor = visible.first().copied().unwrap_or(usize::MAX);
+        }
+    }
 }
 
 impl HistoryState {
+    pub fn visible(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        self.ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| {
+                filter.is_empty()
+                    || op.op_id.to_lowercase().contains(&filter)
+                    || op.actor.to_string().to_lowercase().contains(&filter)
+                    || op
+                        .entries
+                        .iter()
+                        .any(|e| e.path.to_string_lossy().to_lowercase().contains(&filter))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn reconcile_filter(&mut self) {
+        let visible = self.visible();
+        if !visible.contains(&self.cursor) {
+            self.cursor = visible.first().copied().unwrap_or(usize::MAX);
+        }
+    }
+
     /// Trashed entries of `op` that can still be put back.
     pub fn restorable<'a>(&self, op: &'a Operation) -> Vec<&'a raccoon_core::journal::Entry> {
         op.entries
@@ -614,12 +680,7 @@ impl App {
             .iter()
             .map(|e| std::fs::symlink_metadata(&e.item.path).is_ok())
             .collect();
-        let ids: HashSet<&String> = self.pending.entries.iter().map(|e| &e.item.id).collect();
-        self.pending.selected.retain(|id| ids.contains(id));
-        self.pending.cursor = self
-            .pending
-            .cursor
-            .min(self.pending.entries.len().saturating_sub(1));
+        self.pending.reconcile_filter();
     }
 
     fn reload_history(&mut self) {
@@ -639,10 +700,7 @@ impl App {
             }
             Err(e) => self.status = format!("cannot read history: {e}"),
         }
-        self.history.cursor = self
-            .history
-            .cursor
-            .min(self.history.ops.len().saturating_sub(1));
+        self.history.reconcile_filter();
     }
 
     pub fn set_status(&mut self, message: &str) {
@@ -661,6 +719,12 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => Effect::Quit,
+            KeyCode::Esc if self.view == View::Pending && !self.pending.filter.is_empty() => {
+                self.on_pending_key(key)
+            }
+            KeyCode::Esc if self.view == View::History && !self.history.filter.is_empty() => {
+                self.on_history_key(key)
+            }
             KeyCode::Esc if self.scanning => Effect::CancelScan,
             KeyCode::Esc if self.asking.is_some() => Effect::CancelAi,
             KeyCode::Char('?') => {
@@ -703,12 +767,39 @@ impl App {
             } => {
                 self.edit_explore_filter(key, text, original, selected, error);
             }
-            Modal::Filter(mut text) => match key.code {
-                KeyCode::Enter => {
-                    self.filter = text;
-                    self.cursor = 0;
-                    self.refresh();
+            Modal::Help if key.code == KeyCode::Char('/') => {
+                self.modal = Some(Modal::HelpSearch(String::new()));
+            }
+            Modal::HelpSearch(mut query) => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Some(Modal::Help);
+                        return Effect::None;
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => query.push(ch),
+                    _ => {}
                 }
+                self.modal = Some(Modal::HelpSearch(query));
+            }
+            Modal::Filter(mut text) => match key.code {
+                KeyCode::Enter => match self.view {
+                    View::Pending => {
+                        self.pending.filter = text;
+                        self.pending.reconcile_filter();
+                    }
+                    View::History => {
+                        self.history.filter = text;
+                        self.history.reconcile_filter();
+                    }
+                    _ => {
+                        self.filter = text;
+                        self.cursor = 0;
+                        self.refresh();
+                    }
+                },
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
                     text.pop();
@@ -1096,8 +1187,23 @@ impl App {
             .map_or(Effect::None, |_| Effect::Explore(path))
     }
 
+    fn move_filtered(cursor: &mut usize, visible: &[usize], key: KeyCode) {
+        let Some(mut position) = visible.iter().position(|index| index == cursor) else {
+            return;
+        };
+        if Self::move_cursor(&mut position, visible.len(), key) {
+            *cursor = visible[position];
+        }
+    }
+
     fn on_pending_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('/') => self.modal = Some(Modal::Filter(self.pending.filter.clone())),
+            KeyCode::Esc => {
+                self.pending.filter.clear();
+                self.pending.reconcile_filter();
+            }
+
             KeyCode::Char(' ') => {
                 if let Some(e) = self.pending.entries.get(self.pending.cursor) {
                     let id = e.item.id.clone();
@@ -1109,7 +1215,8 @@ impl App {
             KeyCode::Char('d') => self.confirm_pending(true),
             KeyCode::Char('x') => self.confirm_pending(false),
             code => {
-                Self::move_cursor(&mut self.pending.cursor, self.pending.entries.len(), code);
+                let visible = self.pending.visible();
+                Self::move_filtered(&mut self.pending.cursor, &visible, code);
             }
         }
         Effect::None
@@ -1167,6 +1274,12 @@ impl App {
 
     fn on_history_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('/') => self.modal = Some(Modal::Filter(self.history.filter.clone())),
+            KeyCode::Esc => {
+                self.history.filter.clear();
+                self.history.reconcile_filter();
+            }
+
             KeyCode::Char('u') => {
                 let Some(op) = self.history.ops.get(self.history.cursor) else {
                     return Effect::None;
@@ -1191,7 +1304,8 @@ impl App {
                 }));
             }
             code => {
-                Self::move_cursor(&mut self.history.cursor, self.history.ops.len(), code);
+                let visible = self.history.visible();
+                Self::move_filtered(&mut self.history.cursor, &visible, code);
             }
         }
         Effect::None
