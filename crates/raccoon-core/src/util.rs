@@ -75,6 +75,32 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Read a local regular file with a strict byte limit.
+pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_dataless(&metadata) || metadata.len() > max_bytes {
+        return Err(io::Error::other(
+            "expected a local regular file within the size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::other("file exceeded the size limit"));
+    }
+    Ok(bytes)
+}
+
 /// Whether a directory's contents live only in the cloud (iCloud Drive,
 /// File Provider). Listing such a directory makes macOS download it, so
 /// raccoon never descends into one.

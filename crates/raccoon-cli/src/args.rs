@@ -69,6 +69,11 @@ pub enum Command {
         #[arg(long, default_value = "1", value_parser = parse_size)]
         min_size: u64,
     },
+    /// Inventory possible leftovers from a previously recorded macOS app.
+    Leftovers {
+        #[command(subcommand)]
+        action: LeftoversAction,
+    },
     /// Save and compare read-only Explore observations.
     Snapshot {
         #[command(subcommand)]
@@ -126,6 +131,20 @@ pub enum Command {
     },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeftoversAction {
+    /// Record an app bundle and its identifier before uninstalling it.
+    Record {
+        /// Path to the installed .app bundle.
+        app: PathBuf,
+        /// Create a new private record here.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Check for exact bundle-ID cache and log paths after uninstalling.
+    Report { record: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]

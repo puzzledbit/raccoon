@@ -54,6 +54,8 @@ Use `raccoon explore ~/Library --files-only --limit 25` to rank individual regul
 
 **Duplicate files.** Run `raccoon duplicates ~/Downloads --min-size 10MiB` to find byte-identical files. Duplicate discovery reads the contents of regular files in the chosen folder. It counts hard-linked copies of the same file once, labels partial results, and reports extra allocated space as an estimate. Shared blocks can reduce actual savings.
 
+**App leftovers on macOS.** Before uninstalling an app, run `raccoon leftovers record /Applications/Example.app --output example.json`. Afterward, run `raccoon leftovers report example.json` to see exact bundle-ID matches in your cache and log folders. The report is read-only, and another installation of the app may still use those files.
+
 **Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
 ## Terminal UI

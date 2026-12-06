@@ -44,6 +44,11 @@ impl Ctx {
         &self.session.env
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn json(&self) -> bool {
+        self.json
+    }
+
     /// Resolves a user-supplied path (`~` allowed) to a canonical one.
     pub(crate) fn resolve(&self, raw: &Path) -> anyhow::Result<PathBuf> {
         self.env()
@@ -120,6 +125,7 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         } => explore_cmd(&ctx, path.as_deref(), limit, depth, files_only),
         Command::Snapshot { action } => crate::snapshots::run(&ctx, action),
         Command::Duplicates { path, min_size } => duplicates_cmd(&ctx, &path, min_size),
+        Command::Leftovers { action } => crate::leftovers::run(&ctx, action),
         Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),

@@ -3,6 +3,7 @@
 mod args;
 mod commands;
 mod explore_tree;
+mod leftovers;
 mod output;
 mod snapshots;
 
