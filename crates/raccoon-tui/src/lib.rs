@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use raccoon_core::Session;
+use raccoon_core::docker::{self, DockerUsage};
 use raccoon_core::explore::{self, Listing};
 use raccoon_core::scan::{self, ScanOptions, ScanReport};
 use raccoon_core::size::Progress;
@@ -71,7 +72,7 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
 }
 
 struct ScanJob {
-    rx: Receiver<ScanReport>,
+    rx: Receiver<(ScanReport, Option<DockerUsage>)>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -303,7 +304,8 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
     }
     if let Some(job) = &jobs.scan {
         match job.rx.try_recv() {
-            Ok(report) => {
+            Ok((report, docker)) => {
+                app.docker = docker;
                 app.now = now();
                 app.on_scan_done(&report);
                 jobs.scan = None;
@@ -431,8 +433,20 @@ fn start_scan(app: &mut App, jobs: &mut Jobs, options: &Options) {
         progress,
     };
     let (tx, rx) = mpsc::channel();
+    let full = opts.roots.is_empty() && opts.rules.as_ref().is_none_or(HashSet::is_empty);
+    let probe_cancel = Arc::clone(&cancel);
     thread::spawn(move || {
-        let _ = tx.send(scan::scan(&env, &catalog, &opts));
+        let result = docker::alongside(
+            full.then_some(|| {
+                Some(
+                    docker::usage(&probe_cancel).unwrap_or_else(|| DockerUsage::Unavailable {
+                        reason: "Docker command is not installed.".to_owned(),
+                    }),
+                )
+            }),
+            || scan::scan(&env, &catalog, &opts),
+        );
+        let _ = tx.send(result);
     });
     jobs.scan = Some(ScanJob { rx, cancel });
 }

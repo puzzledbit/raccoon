@@ -363,6 +363,7 @@ pub struct App {
     pub pane: Pane,
     pub rows: Vec<Row>,
     pub scanning: bool,
+    pub docker: Option<raccoon_core::docker::DockerUsage>,
     pub scanned: bool,
     pub warnings: usize,
     /// Selected category; `None` is "All".
@@ -413,6 +414,7 @@ impl App {
             pane: Pane::Items,
             rows: Vec::new(),
             scanning: false,
+            docker: None,
             scanned: false,
             warnings: 0,
             category: None,
@@ -881,6 +883,7 @@ impl App {
 
     fn on_clean_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('D') => self.show_docker(),
             KeyCode::Tab => {
                 self.pane = match self.pane {
                     Pane::Categories => Pane::Items,
@@ -1475,6 +1478,46 @@ impl App {
 
     /// Shows `text` in a notice, wrapped at word boundaries so long
     /// errors and their hints stay readable.
+    fn show_docker(&mut self) {
+        use raccoon_core::docker::DockerUsage;
+        let lines = match &self.docker {
+            Some(DockerUsage::Ok {
+                reclaimable_bytes,
+                by_type,
+                ..
+            }) => {
+                let mut lines = vec![DialogLine::Text(format!(
+                    "Estimated reclaimable without volumes: {}",
+                    human_bytes(*reclaimable_bytes)
+                ))];
+                lines.extend(by_type.iter().map(|kind| {
+                    DialogLine::Text(format!(
+                        "{} · {} used · {} reclaimable",
+                        raccoon_core::util::sanitize_display(&kind.kind),
+                        human_bytes(kind.size_bytes),
+                        human_bytes(kind.reclaimable_bytes)
+                    ))
+                }));
+                lines.push(DialogLine::Text(
+                    "Read-only Docker report. File cleanup totals exclude Docker.".to_owned(),
+                ));
+                lines
+            }
+            Some(DockerUsage::Unavailable { reason }) => {
+                vec![DialogLine::Text(raccoon_core::util::sanitize_display(
+                    reason,
+                ))]
+            }
+            None => vec![DialogLine::Text(
+                "Docker usage is available after a full scan.".to_owned(),
+            )],
+        };
+        self.modal = Some(Modal::Notice {
+            title: "Docker usage".to_owned(),
+            lines,
+        });
+    }
+
     fn notice(&mut self, title: &str, text: &str) {
         const WIDTH: usize = 70;
         let mut lines = Vec::new();

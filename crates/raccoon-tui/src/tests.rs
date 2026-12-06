@@ -1779,3 +1779,30 @@ fn explore_volume_separates_filesystem_usage_from_the_visible_listing() {
         assert!(screen.contains(label), "{label}: {screen}");
     }
 }
+
+#[test]
+fn clean_docker_report_keeps_daemon_bytes_separate() {
+    use raccoon_core::docker::{DockerType, DockerUsage};
+    let mut f = fixture();
+    f.app.docker = Some(DockerUsage::Ok {
+        reclaimable_bytes: 1_048_576,
+        by_type: vec![DockerType {
+            kind: "Build Cache".to_owned(),
+            size_bytes: 2_097_152,
+            reclaimable_bytes: 1_048_576,
+        }],
+        command: "docker system prune",
+        note: "",
+    });
+    assert!(render(&f.app, 80, 24).contains("Docker ⟨D⟩"));
+    key(&mut f.app, KeyCode::Char('D'));
+    let screen = render(&f.app, 80, 24);
+    assert!(screen.contains("Build Cache · 2.0 MiB used · 1.0 MiB reclaimable"));
+    assert!(screen.contains("File cleanup totals exclude Docker"));
+    key(&mut f.app, KeyCode::Esc);
+    f.app.docker = Some(DockerUsage::Unavailable {
+        reason: "remote daemon".to_owned(),
+    });
+    key(&mut f.app, KeyCode::Char('D'));
+    assert!(render(&f.app, 80, 24).contains("remote daemon"));
+}

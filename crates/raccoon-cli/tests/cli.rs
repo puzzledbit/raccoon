@@ -1146,3 +1146,25 @@ fn saved_explore_snapshots_reopen_and_compare_without_overwriting() {
     let show = run(&["snapshot", "show", "invalid.json"]);
     assert!(!show.status.success());
 }
+
+#[test]
+fn zig_cache_requires_a_project_marker() {
+    let home = Home::new();
+    let root = home.path();
+    for path in ["valid/.zig-cache", "unrelated/.zig-cache"] {
+        fs::create_dir_all(root.join(path)).unwrap();
+        fs::write(root.join(path).join("cache"), vec![1; 32768]).unwrap();
+    }
+    fs::write(root.join("valid/build.zig"), b"// project").unwrap();
+    let (doc, code) = home.json(&["scan", "--rule", "zig-cache", "--min-size", "0"]);
+    assert_eq!(code, 0);
+    let entries = doc["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0]["item"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/valid/.zig-cache")
+    );
+    assert_eq!(entries[0]["item"]["risk"], "regenerable");
+}

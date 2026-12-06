@@ -44,7 +44,7 @@ raccoon restore              # put trashed items back
 
 Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
 
-**Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI and MCP, not yet the TUI) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
+**Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI, MCP, and TUI Clean view) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. In TUI Clean, press `D` to inspect Docker usage separately from file cleanup. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
 
 **Explore from the CLI.** `raccoon explore ~/Library` lists that folder's largest entries. Add `--depth 2` to see one level inside the displayed directories. Depth defaults to 1 and accepts values through 5. With deeper text output, `--limit` applies per directory, and expansion stops at 64 descendant listings or 1,000 rows. Deeper walks can take longer. JSON output supports depth 1.
 

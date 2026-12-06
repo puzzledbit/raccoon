@@ -290,6 +290,9 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
             } else {
                 ("Scan", "r")
             });
+            if app.docker.is_some() {
+                pairs.push(("Docker", "D"));
+            }
             let group = app.current_group();
             let selectable = group.map_or_else(
                 || app.current().is_some_and(|row| row.action != Action::Never),
