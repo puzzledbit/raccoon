@@ -50,6 +50,8 @@ Scanning never reads file contents and never descends into cloud-only (iCloud "d
 
 Use `raccoon explore ~/Library --files-only --limit 25` to rank individual regular files across all descendants by allocated size. The limit applies to the entire list. Add `--depth 1` for files directly inside the folder, or use another depth to bound the search. Files-only output also supports JSON. Symlinks and other mounted filesystems are skipped. Hard-linked paths can each appear in the results.
 
+**Saved Explore scans.** Run `raccoon snapshot save ~/Library --output before.json` to save a private, read-only baseline. Use `raccoon snapshot show before.json` to reopen it. Capture the same root and depth into `after.json`, then run `raccoon snapshot diff before.json after.json` to see growth and shrinkage.
+
 **Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
 ## Terminal UI

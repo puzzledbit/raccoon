@@ -30,7 +30,7 @@ use crate::args::{
 };
 use crate::output::{self, Table, name};
 
-struct Ctx {
+pub(crate) struct Ctx {
     session: Session,
     json: bool,
 }
@@ -40,12 +40,12 @@ impl Ctx {
         sanitize_display(&self.session.env.display(path))
     }
 
-    fn env(&self) -> &Env {
+    pub(crate) fn env(&self) -> &Env {
         &self.session.env
     }
 
     /// Resolves a user-supplied path (`~` allowed) to a canonical one.
-    fn resolve(&self, raw: &Path) -> anyhow::Result<PathBuf> {
+    pub(crate) fn resolve(&self, raw: &Path) -> anyhow::Result<PathBuf> {
         self.env()
             .expand(&raw.to_string_lossy())
             .canonicalize()
@@ -97,6 +97,13 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         output::error("usage", "explore --json supports only --depth 1")?;
         return Ok(Exit::Usage);
     }
+    if cli.json && matches!(&command, Command::Snapshot { .. }) {
+        output::error(
+            "usage",
+            "snapshot commands use text output; saved snapshot files are JSON",
+        )?;
+        return Ok(Exit::Usage);
+    }
     let session = Session::load(Env::from_process()?)?;
     let mut ctx = Ctx {
         session,
@@ -111,6 +118,7 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
             depth,
             files_only,
         } => explore_cmd(&ctx, path.as_deref(), limit, depth, files_only),
+        Command::Snapshot { action } => crate::snapshots::run(&ctx, action),
         Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),

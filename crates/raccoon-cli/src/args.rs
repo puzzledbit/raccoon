@@ -61,6 +61,11 @@ pub enum Command {
         #[arg(long)]
         files_only: bool,
     },
+    /// Save and compare read-only Explore observations.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
     /// Ask an AI model which items look safe to clean (advice only).
     ///
     /// Suggestions never change what the policy allows. The default backend is
@@ -113,6 +118,22 @@ pub enum Command {
     },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotAction {
+    /// Capture a folder listing in a new private file.
+    Save {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=5))]
+        depth: u8,
+    },
+    /// Show a stored snapshot without walking the disk.
+    Show { file: PathBuf },
+    /// Compare two complete snapshots of the same root and depth.
+    Diff { before: PathBuf, after: PathBuf },
 }
 
 #[derive(Debug, Args)]

@@ -4,6 +4,7 @@ mod args;
 mod commands;
 mod explore_tree;
 mod output;
+mod snapshots;
 
 use std::process::ExitCode;
 

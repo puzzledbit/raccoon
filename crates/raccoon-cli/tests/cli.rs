@@ -1070,3 +1070,79 @@ fn explore_files_only_ranks_regular_files_across_directories() {
     assert_eq!(empty["total_entries"], 3);
     assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn saved_explore_snapshots_reopen_and_compare_without_overwriting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    let root = home.path();
+    fs::create_dir(root.join("tree")).unwrap();
+    fs::write(root.join("tree/a.bin"), vec![1; 8192]).unwrap();
+    fs::write(root.join("tree/old.bin"), vec![1; 4096]).unwrap();
+    let run = |args: &[&str]| home.cmd().current_dir(&root).args(args).output().unwrap();
+    assert!(
+        run(&["snapshot", "save", "~/tree", "--output", "before.json"])
+            .status
+            .success()
+    );
+    let before = fs::read(root.join("before.json")).unwrap();
+    assert_eq!(
+        fs::metadata(root.join("before.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        !run(&["snapshot", "save", "~/tree", "--output", "before.json"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(root.join("before.json")).unwrap(), before);
+
+    fs::write(root.join("tree/a.bin"), vec![2; 65536]).unwrap();
+    fs::remove_file(root.join("tree/old.bin")).unwrap();
+    fs::write(root.join("tree/new.bin"), vec![2; 8192]).unwrap();
+    assert!(
+        run(&["snapshot", "save", "~/tree", "--output", "after.json"])
+            .status
+            .success()
+    );
+    fs::rename(root.join("tree"), root.join("moved-tree")).unwrap();
+    let show = run(&["snapshot", "show", "before.json"]);
+    assert!(show.status.success());
+    assert!(String::from_utf8(show.stdout).unwrap().contains("old.bin"));
+    let diff = run(&["snapshot", "diff", "before.json", "after.json"]);
+    assert!(diff.status.success(), "{:?}", diff.stderr);
+    let text = String::from_utf8(diff.stdout).unwrap();
+    assert!(
+        text.contains("grew") && text.contains("added") && text.contains("removed"),
+        "{text}"
+    );
+    assert!(
+        text.find("a.bin").unwrap() < text.find("new.bin").unwrap(),
+        "{text}"
+    );
+    let same = run(&["snapshot", "diff", "before.json", "before.json"]);
+    assert_eq!(
+        String::from_utf8(same.stdout).unwrap().trim(),
+        "No measured changes."
+    );
+
+    let mut invalid: Value = serde_json::from_slice(&before).unwrap();
+    invalid["incomplete"] = true.into();
+    fs::write(root.join("invalid.json"), invalid.to_string()).unwrap();
+    let diff = run(&["snapshot", "diff", "before.json", "invalid.json"]);
+    assert!(!diff.status.success());
+    assert!(
+        String::from_utf8(diff.stderr)
+            .unwrap()
+            .contains("incomplete")
+    );
+    invalid["rows"][0]["path"] = "../escape".into();
+    fs::write(root.join("invalid.json"), invalid.to_string()).unwrap();
+    let show = run(&["snapshot", "show", "invalid.json"]);
+    assert!(!show.status.success());
+}
