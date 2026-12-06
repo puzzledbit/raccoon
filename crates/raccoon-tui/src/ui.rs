@@ -153,6 +153,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 
 fn status_line(app: &App) -> String {
     if app.view == View::Explore {
+        if !app.status.is_empty() {
+            return format!(" {}", sanitize_display(&app.status));
+        }
         let explore = &app.explore;
         if explore.refreshing() {
             return " Refreshing…".to_owned();
@@ -231,6 +234,17 @@ fn status_line(app: &App) -> String {
 
 fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
     pairs.push(("Refresh", "r"));
+    if app.explore.inspector.visible() {
+        pairs.push(("Hide details", "i"));
+        if !app.explore.entries.is_empty() {
+            pairs.extend([("Copy", "y"), ("Reveal", "v")]);
+            if app.explore.files_only {
+                pairs.push(("Parent", "p"));
+            }
+        }
+    } else {
+        pairs.push(("Details", "i"));
+    }
     pairs.extend([("Filter", "/"), ("Sort", "o")]);
     pairs.push((
         if app.explore.files_only {
@@ -955,6 +969,17 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
 }
 
 fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let area = if app.explore.inspector.visible() {
+        let [list, details] = if area.width >= 120 {
+            Layout::horizontal([Constraint::Min(55), Constraint::Length(46)]).areas(area)
+        } else {
+            Layout::vertical([Constraint::Min(6), Constraint::Length(8)]).areas(area)
+        };
+        render_explore_inspector(frame, details, app, theme);
+        list
+    } else {
+        area
+    };
     let ex = &app.explore;
     let total: u64 = ex.entries.iter().map(|e| e.bytes).sum();
     let suffix = if ex.files_only {
@@ -1027,6 +1052,42 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     .highlight_symbol(cursor_symbol(theme, true));
     let mut state = TableState::default().with_selected(Some(ex.cursor));
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn render_explore_inspector(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let state = &app.explore;
+    let panel = block("Details", false, theme);
+    let Some(entry) = state.entries.get(state.cursor) else {
+        frame.render_widget(
+            Paragraph::new("Select an entry to inspect it.").block(panel),
+            area,
+        );
+        return;
+    };
+    let mut lines = vec![
+        Line::from(format!("Allocated: {}", human_bytes(entry.bytes))),
+        Line::from(format!(
+            "Modified: {}",
+            raccoon_core::time::format_utc(entry.newest_mtime)
+        )),
+    ];
+    if entry.is_dir {
+        lines.push(Line::from(format!("Files: {}", entry.files)));
+    } else {
+        let logical = match &state.logical_size {
+            Some((path, Some(size))) if path == &entry.path => human_bytes(*size),
+            Some((path, None)) if path == &entry.path => "unavailable".to_owned(),
+            _ => "measuring…".to_owned(),
+        };
+        lines.push(Line::from(format!("Logical: {logical}")));
+    }
+    lines.push(Line::from(sanitize_display(&entry.path.to_string_lossy())));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel),
+        area,
+    );
 }
 
 fn split_list_details(area: Rect) -> (Rect, Rect) {
@@ -1238,6 +1299,10 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 
 const HELP: &[(&str, &str)] = &[
     (
+        "i y v p",
+        "Explore: details, copy path, reveal, file's parent",
+    ),
+    (
         "1-4  q",
         "switch view (Clean, Explore, Pending, History) / quit",
     ),
@@ -1375,7 +1440,6 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
             "Keys".to_owned(),
             HELP.iter()
                 .map(|(k, v)| Line::from(head(&format!("{k:<10} {v}"), inner)))
-                .chain(std::iter::once(Line::from("")))
                 .chain(GLOSSARY.iter().map(|l| Line::from(head(l, inner))))
                 .collect(),
             "any key to close",

@@ -176,6 +176,8 @@ pub enum Effect {
     Scan,
     CancelScan,
     Explore(PathBuf),
+    CopyPath(PathBuf),
+    RevealPath(PathBuf),
     /// The human confirmed an operation; the loop shows "Working…" and then
     /// calls [`App::run`].
     Run(Op),
@@ -1025,6 +1027,24 @@ impl App {
 
     fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('i') => self.explore.inspector.toggle(),
+            KeyCode::Char('y' | 'v') => {
+                if let Some(entry) = self.explore.entries.get(self.explore.cursor) {
+                    return if key.code == KeyCode::Char('y') {
+                        Effect::CopyPath(entry.path.clone())
+                    } else {
+                        Effect::RevealPath(entry.path.clone())
+                    };
+                }
+            }
+            KeyCode::Char('p') if self.explore.files_only => {
+                if let Some(entry) = self.explore.entries.get(self.explore.cursor)
+                    && let Some(parent) = entry.path.parent()
+                {
+                    return self.explore_to(parent.to_path_buf(), Some(entry.path.clone()));
+                }
+            }
+
             KeyCode::Char('/') => {
                 let original = self.explore.filter.clone();
                 self.modal = Some(Modal::ExploreFilter {

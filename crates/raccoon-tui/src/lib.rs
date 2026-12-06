@@ -4,6 +4,7 @@
 //! stdin and stdout are terminals.
 
 mod app;
+mod explore_desktop;
 mod explore_view;
 mod ui;
 
@@ -93,6 +94,8 @@ struct Jobs {
     scan: Option<ScanJob>,
     explore: Option<ExploreJob>,
     ai: Option<AiRun>,
+    inspector: Option<explore_desktop::InspectJob>,
+    desktop: Option<Receiver<String>>,
 }
 
 impl Jobs {
@@ -195,7 +198,13 @@ fn event_loop(
 
         let effect = next_effect(&mut app, &mut input, &mut confirm_opened, Instant::now, now)?;
         match effect {
-            Effect::None | Effect::Explore(_) => {}
+            Effect::CopyPath(path) if jobs.desktop.is_none() => {
+                jobs.desktop = Some(explore_desktop::start(path, true));
+            }
+            Effect::RevealPath(path) if jobs.desktop.is_none() => {
+                jobs.desktop = Some(explore_desktop::start(path, false));
+            }
+            Effect::None | Effect::Explore(_) | Effect::CopyPath(_) | Effect::RevealPath(_) => {}
             Effect::Quit => {
                 jobs.cancel_all();
                 return Ok(());
@@ -275,6 +284,15 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
             }
             Err(TryRecvError::Empty) => {}
         }
+    }
+    explore_desktop::poll_inspector(app, &mut jobs.inspector);
+    if let Some(job) = &jobs.desktop
+        && let Ok(message) = job.try_recv()
+    {
+        if app.view == View::Explore {
+            app.set_status(&message);
+        }
+        jobs.desktop = None;
     }
     poll_explore(app, &mut jobs.explore, Instant::now());
 }

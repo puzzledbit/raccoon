@@ -82,6 +82,22 @@ pub fn validate_directory(path: &Path, expected: Option<DirectoryId>) -> io::Res
     open_directory(path, expected).map(|_| ())
 }
 
+/// Read the current logical size of a regular file without following symlinks.
+pub fn logical_file_size(path: &Path) -> io::Result<Option<u64>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing file name"))?;
+    let (fd, _) = open_directory(parent, None)?;
+    let stat = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(
+        (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+            .then(|| u64::try_from(stat.st_size).unwrap_or_default()),
+    )
+}
+
 fn open_directory(
     path: &Path,
     expected: Option<DirectoryId>,
@@ -448,6 +464,18 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_reads_logical_size_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("sparse");
+        fs::File::create(&file).unwrap().set_len(1_048_576).unwrap();
+        assert_eq!(logical_file_size(&file).unwrap(), Some(1_048_576));
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(file, &alias).unwrap();
+        assert_eq!(logical_file_size(&alias).unwrap(), None);
+    }
 
     #[test]
     fn recursive_search_filters_and_orders_before_applying_the_limit() {

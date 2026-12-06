@@ -100,6 +100,25 @@ struct Batch {
     remaining: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inspector {
+    Hidden,
+    Visible,
+}
+
+impl Inspector {
+    pub fn visible(self) -> bool {
+        self == Self::Visible
+    }
+
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Hidden => Self::Visible,
+            Self::Visible => Self::Hidden,
+        };
+    }
+}
+
 #[derive(Debug)]
 pub struct ExploreState {
     pub path: PathBuf,
@@ -108,6 +127,9 @@ pub struct ExploreState {
     pub stale: bool,
     pub blocked: bool,
     pub files_only: bool,
+    pub inspector: Inspector,
+    pub logical_size: Option<(PathBuf, Option<u64>)>,
+
     pub filter: Filter,
     pub order: EntryOrder,
     browse_selection: Option<PathBuf>,
@@ -131,6 +153,8 @@ impl ExploreState {
             stale: false,
             blocked: false,
             files_only: false,
+            inspector: Inspector::Hidden,
+            logical_size: None,
             filter: Filter::default(),
             order: EntryOrder::default(),
             browse_selection: None,
@@ -270,6 +294,7 @@ impl ExploreState {
             return;
         }
         self.batch = None;
+        self.logical_size = None;
         self.error = None;
         self.request = Some(
             self.make_request(

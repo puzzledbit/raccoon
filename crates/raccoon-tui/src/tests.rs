@@ -1631,3 +1631,49 @@ fn explore_filters_cached_rows_and_restores_selection_on_escape() {
     key(&mut f.app, KeyCode::Char('o'));
     assert!(render(&f.app, 80, 24).contains("Sort: modified"));
 }
+
+#[test]
+fn explore_inspector_shows_file_details_and_dispatches_read_only_actions() {
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    let file = home.join("code/web/node_modules/dep/index.js");
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    key(&mut f.app, KeyCode::Char('f'));
+    explore_done(
+        &mut f.app,
+        &home,
+        Ok(vec![raccoon_core::explore::Entry {
+            path: file.clone(),
+            is_dir: false,
+            bytes: 4096,
+            files: 1,
+            newest_mtime: NOW,
+        }]),
+    );
+    f.app.explore.logical_size = Some((file.clone(), Some(1_048_576)));
+    key(&mut f.app, KeyCode::Char('i'));
+    for width in [80, 120] {
+        let screen = render(&f.app, width, 24);
+        for label in [
+            "Details",
+            "Allocated: 4.0 KiB",
+            "Logical: 1.0 MiB",
+            "Modified:",
+            "Help ⟨?⟩",
+        ] {
+            assert!(screen.contains(label), "{label}: {screen}");
+        }
+    }
+    assert_eq!(
+        key(&mut f.app, KeyCode::Char('y')),
+        Effect::CopyPath(file.clone())
+    );
+    assert_eq!(
+        key(&mut f.app, KeyCode::Char('v')),
+        Effect::RevealPath(file.clone())
+    );
+    key(&mut f.app, KeyCode::Char('p'));
+    assert_eq!(f.app.explore.path, file.parent().unwrap());
+    assert!(!f.app.explore.files_only);
+}
