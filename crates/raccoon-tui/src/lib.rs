@@ -32,6 +32,7 @@ use ratatui::crossterm::execute;
 use crate::app::{App, DialogLine, Effect, Modal, View};
 use crate::explore_view::{MAX_ROWS, Mode, Request};
 use crate::ui::Theme;
+mod keymap;
 
 /// Keys arriving this soon after a confirmation opens are ignored, so a
 /// burst of typing cannot both open and accept it.
@@ -58,9 +59,19 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(TuiError::NotATerminal);
     }
-    let theme = Theme {
-        color: std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-    };
+    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let mut warnings = Vec::new();
+    let keys = read_setting("RACCOON_KEYS", keymap::Keymap::parse, &mut warnings);
+    let palette = read_setting("RACCOON_THEME", ui::Palette::parse, &mut warnings);
+    let theme = Theme { color, palette };
+    let mut app = App::new(session, now());
+    app.keymap = keys;
+    if !warnings.is_empty() {
+        app.modal = Some(Modal::Notice {
+            title: "TUI settings".to_owned(),
+            lines: warnings.into_iter().map(DialogLine::Text).collect(),
+        });
+    }
     let mut terminal = ratatui::try_init()?;
     // Pasted text arrives as one Paste event instead of keystrokes, so it
     // can never drive the UI.
@@ -72,13 +83,31 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
     })
     .and_then(|()| execute!(io::stdout(), EnableBracketedPaste))
     .map_err(TuiError::from)
-    .and_then(|()| event_loop(&mut terminal, App::new(session, now()), options, theme));
+    .and_then(|()| event_loop(&mut terminal, app, options, theme));
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     if mouse {
         let _ = execute!(io::stdout(), DisableMouseCapture);
     }
     ratatui::restore();
     result
+}
+
+fn read_setting<T: Default>(
+    name: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+    warnings: &mut Vec<String>,
+) -> T {
+    match std::env::var(name) {
+        Ok(value) => match parse(&value) {
+            Ok(setting) => return setting,
+            Err(error) => warnings.push(format!("{name}: {error}. Using the default.")),
+        },
+        Err(std::env::VarError::NotUnicode(_)) => {
+            warnings.push(format!("{name}: expected text. Using the default."));
+        }
+        Err(std::env::VarError::NotPresent) => {}
+    }
+    T::default()
 }
 
 struct ScanJob {
@@ -276,7 +305,10 @@ fn event_loop(
                     job.cancel.store(true, Ordering::Relaxed);
                 }
                 app.scanning = false;
-                app.set_status("Scan cancelled; results may be incomplete. Press r to scan again.");
+                app.set_status(&format!(
+                    "Scan cancelled; results may be incomplete. Press {} to scan again.",
+                    app.keymap.label('r')
+                ));
             }
             Effect::AskAi => {
                 if let Some(job) = app.start_ai() {
@@ -344,7 +376,10 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
             }
             Err(TryRecvError::Disconnected) => {
                 app.scanning = false;
-                app.set_status("The scan stopped unexpectedly. Press r to try again.");
+                app.set_status(&format!(
+                    "The scan stopped unexpectedly. Press {} to try again.",
+                    app.keymap.label('r')
+                ));
                 jobs.scan = None;
             }
             Err(TryRecvError::Empty) => {}

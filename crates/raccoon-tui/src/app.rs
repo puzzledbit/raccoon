@@ -368,6 +368,7 @@ pub struct CategoryRow {
 pub struct App {
     pub session: Session,
     pub view: View,
+    pub keymap: crate::keymap::Keymap,
     pub pane: Pane,
     pub hidden_details: HashSet<View>,
     pub rows: Vec<Row>,
@@ -425,6 +426,7 @@ impl App {
         let mut app = Self {
             session,
             view: View::Clean,
+            keymap: crate::keymap::Keymap::default(),
             pane: Pane::Items,
             hidden_details: HashSet::new(),
             rows: Vec::new(),
@@ -744,6 +746,9 @@ impl App {
         if let Some(modal) = self.modal.take() {
             return self.on_modal_key(modal, key);
         }
+        let Some(key) = self.keymap.translate(key) else {
+            return Effect::None;
+        };
         match key.code {
             KeyCode::Char('I') if !matches!(self.view, View::Explore | View::Duplicates) => {
                 if !self.hidden_details.remove(&self.view) {

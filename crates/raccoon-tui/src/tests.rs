@@ -139,10 +139,38 @@ fn keys(app: &mut App, codes: &str) {
     }
 }
 
+#[test]
+fn custom_bindings_drive_the_view_and_leave_dialog_input_alone() {
+    let mut f = fixture();
+    f.app.keymap = crate::keymap::Keymap::parse("down=],refresh=.,filter=;").unwrap();
+    let before = f.app.cursor;
+    keys(&mut f.app, "j");
+    assert_eq!(f.app.cursor, before);
+    keys(&mut f.app, "]");
+    assert_eq!(f.app.cursor, before + 1);
+    let screen = render(&f.app, 120, 24);
+    assert!(screen.contains("Filter ⟨;⟩"));
+    keys(&mut f.app, "?/sort");
+    assert!(render(&f.app, 120, 24).contains("o  ."));
+    key(&mut f.app, KeyCode::Esc);
+    key(&mut f.app, KeyCode::Esc);
+    keys(&mut f.app, ";]");
+    assert!(matches!(&f.app.modal, Some(Modal::Filter(text)) if text == "]"));
+}
+
 fn draw(app: &App, width: u16, height: u16, color: bool) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|f| ui::render(f, app, Theme { color }))
+        .draw(|f| {
+            ui::render(
+                f,
+                app,
+                Theme {
+                    color,
+                    palette: ui::Palette::Terminal,
+                },
+            );
+        })
         .unwrap();
     terminal
 }

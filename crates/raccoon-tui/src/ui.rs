@@ -32,14 +32,60 @@ const CURSOR_BACKGROUND: Color = Color::Indexed(237);
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub color: bool,
+    pub palette: Palette,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Palette {
+    #[default]
+    Terminal,
+    Light,
+    Dark,
+}
+
+impl Palette {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "" | "terminal" => Ok(Self::Terminal),
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            _ => Err("expected terminal, light, or dark".to_owned()),
+        }
+    }
 }
 
 impl Theme {
     fn fg(self, color: Color) -> Style {
         if self.color {
-            Style::new().fg(color)
+            Style::new().fg(match (self.palette, color) {
+                (Palette::Light, Color::Green) => Color::Rgb(22, 100, 61),
+                (Palette::Light, Color::Yellow) => Color::Rgb(122, 74, 17),
+                (Palette::Light, Color::Magenta) => Color::Rgb(116, 52, 127),
+                (Palette::Light, Color::Red) => Color::Rgb(157, 40, 53),
+                (Palette::Light, Color::Cyan) => Color::Rgb(22, 86, 119),
+                (Palette::Light, Color::DarkGray) => Color::Rgb(91, 102, 118),
+                (Palette::Dark, Color::Green) => Color::Rgb(132, 223, 171),
+                (Palette::Dark, Color::Yellow) => Color::Rgb(245, 204, 128),
+                (Palette::Dark, Color::Magenta) => Color::Rgb(232, 156, 222),
+                (Palette::Dark, Color::Red) => Color::Rgb(255, 150, 159),
+                (Palette::Dark, Color::Cyan) => Color::Rgb(135, 208, 255),
+                (Palette::Dark, Color::DarkGray) => Color::Rgb(167, 180, 199),
+                _ => color,
+            })
         } else {
             Style::new()
+        }
+    }
+
+    fn base(self) -> Style {
+        match (self.color, self.palette) {
+            (true, Palette::Light) => Style::new()
+                .fg(Color::Rgb(27, 35, 49))
+                .bg(Color::Rgb(249, 250, 252)),
+            (true, Palette::Dark) => Style::new()
+                .fg(Color::Rgb(223, 231, 242))
+                .bg(Color::Rgb(19, 26, 39)),
+            _ => Style::new(),
         }
     }
 
@@ -63,7 +109,11 @@ impl Theme {
     fn highlight(self) -> Style {
         if self.color {
             Style::new()
-                .bg(CURSOR_BACKGROUND)
+                .bg(match self.palette {
+                    Palette::Terminal => CURSOR_BACKGROUND,
+                    Palette::Light => Color::Rgb(218, 230, 248),
+                    Palette::Dark => Color::Rgb(42, 58, 84),
+                })
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::new().add_modifier(Modifier::REVERSED)
@@ -77,7 +127,7 @@ impl Theme {
 
     fn border(self, focused: bool) -> Style {
         match (focused, self.color) {
-            (true, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            (true, true) => self.fg(Color::Cyan).add_modifier(Modifier::BOLD),
             (true, false) => Style::new().add_modifier(Modifier::BOLD),
             (false, true) => self.fg(Color::DarkGray),
             (false, false) => Style::new(),
@@ -87,6 +137,7 @@ impl Theme {
 
 pub fn render(frame: &mut Frame, app: &App, theme: Theme) {
     let area = frame.area();
+    frame.render_widget(Block::new().style(theme.base()), area);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         let text = format!(
             "Terminal too small: {}x{}.\nraccoon needs at least {MIN_WIDTH}x{MIN_HEIGHT}.\nPress q to quit.",
@@ -123,7 +174,7 @@ pub fn render(frame: &mut Frame, app: &App, theme: Theme) {
     frame.render_widget(Paragraph::new(status_line(app)), status);
     frame.render_widget(Paragraph::new(key_hints(app, keys.width, theme)), keys);
     if let Some(modal) = &app.modal {
-        render_modal(frame, modal, theme);
+        render_modal(frame, modal, theme, &app.keymap);
     }
 }
 
@@ -258,7 +309,7 @@ fn status_line(app: &App) -> String {
             }
             line
         }
-        View::Clean => " Press r to scan.".to_owned(),
+        View::Clean => format!(" Press {} to scan.", app.keymap.label('r')),
         _ => String::new(),
     }
 }
@@ -461,9 +512,10 @@ fn render_duplicates(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             lines.push(Line::from("No duplicate files found."));
         }
     } else {
-        lines.push(Line::from(
-            "Press r to scan this folder. Choose another folder in Explore.",
-        ));
+        lines.push(Line::from(format!(
+            "Press {} to scan this folder. Choose another folder in Explore.",
+            app.keymap.label('r')
+        )));
     }
     frame.render_widget(Paragraph::new(lines), body);
 }
@@ -474,6 +526,11 @@ fn key_hints(app: &App, width: u16, theme: Theme) -> Line<'static> {
     let divider = " │ ";
     let help_width = "Help ⟨?⟩".width();
     for (action, key) in available_shortcuts(app) {
+        let key = if app.modal.is_none() {
+            app.keymap.label_text(key)
+        } else {
+            key.to_owned()
+        };
         let token = format!("⟨{key}⟩");
         let separator = if spans.len() == 1 { 0 } else { divider.width() };
         let required = separator + action.width() + 1 + token.width();
@@ -657,19 +714,22 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 /// What the item pane says instead of a table, if there is nothing to list.
-fn empty_items_text(app: &App) -> Option<&'static str> {
+fn empty_items_text(app: &App) -> Option<String> {
     if !app.scanned {
         Some(if app.scanning {
-            "Scanning…"
+            "Scanning…".to_owned()
         } else {
-            "Press r to scan."
+            format!("Press {} to scan.", app.keymap.label('r'))
         })
     } else if !app.visible().is_empty() {
         None
     } else if app.filter.is_empty() {
-        Some("Nothing to clean here.")
+        Some("Nothing to clean here.".to_owned())
     } else {
-        Some("No items match the filter. Press / to change it or Esc to clear it.")
+        Some(format!(
+            "No items match the filter. Press {} to change it or Esc to clear it.",
+            app.keymap.label('/')
+        ))
     }
 }
 
@@ -1581,7 +1641,7 @@ fn fit_dialog(lines: &[DialogLine], max: usize) -> Vec<DialogLine> {
     out
 }
 
-fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
+fn help_search(query: &str, width: usize, keymap: &crate::keymap::Keymap) -> Vec<Line<'static>> {
     let folded = query.to_lowercase();
     let mut lines = vec![Line::from(tail(
         &format!("{}▏", sanitize_display(query)),
@@ -1595,7 +1655,7 @@ fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
                 ("V", "Explore: volume usage"),
                 (": P", "Explore: jump to a folder, toggle pin"),
             ])
-            .map(|(key, action)| format!("{key:<10} {action}"))
+            .map(|(key, action)| format!("{:<10} {action}", keymap.label_text(key)))
             .chain(GLOSSARY.iter().map(|line| (*line).to_owned()))
             .filter(|text| text.to_lowercase().contains(&folded))
             .map(|text| Line::from(head(&text, width))),
@@ -1631,11 +1691,12 @@ fn location_lines(
     lines
 }
 
-fn modal_content(
-    modal: &Modal,
+fn modal_content<'a>(
+    modal: &'a Modal,
     inner: usize,
     max_body: usize,
-) -> (String, Vec<Line<'_>>, &'static str) {
+    keymap: &crate::keymap::Keymap,
+) -> (String, Vec<Line<'a>>, &'static str) {
     match modal {
         Modal::Location {
             text,
@@ -1649,14 +1710,14 @@ fn modal_content(
         Modal::Help => (
             "Keys".to_owned(),
             HELP.iter()
-                .map(|(k, v)| Line::from(head(&format!("{k:<10} {v}"), inner)))
+                .map(|(k, v)| Line::from(head(&format!("{:<10} {v}", keymap.label_text(k)), inner)))
                 .chain(GLOSSARY.iter().map(|l| Line::from(head(l, inner))))
                 .collect(),
             "/ to search, esc to close",
         ),
         Modal::HelpSearch(query) => (
             "Search keys".to_owned(),
-            help_search(query, inner),
+            help_search(query, inner, keymap),
             "esc to return to all shortcuts",
         ),
         Modal::ExploreFilter { text, error, .. } => (
@@ -1702,7 +1763,7 @@ fn modal_content(
     }
 }
 
-fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
+fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme, keymap: &crate::keymap::Keymap) {
     let area = frame.area();
     // Nearly full width on small terminals, three quarters on large ones.
     let width = if area.width <= 100 {
@@ -1712,7 +1773,7 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
     };
     let inner = usize::from(width).saturating_sub(2);
     let max_body = usize::from(area.height.saturating_sub(2 + 2 + 2));
-    let (title, mut lines, footer) = modal_content(modal, inner, max_body);
+    let (title, mut lines, footer) = modal_content(modal, inner, max_body, keymap);
     // Last resort for text-only dialogs (help) on short terminals.
     if lines.len() > max_body {
         let hidden = lines.len() - max_body + 1;
@@ -1725,11 +1786,12 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
     let rect = centered(area, width, height);
     let danger = matches!(modal, Modal::Confirm(c) if c.destructive());
     let border = if danger && theme.color {
-        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+        theme.fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {
         theme.border(true)
     };
     let block = Block::new()
+        .style(theme.base())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(Span::styled(

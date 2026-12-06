@@ -70,6 +70,8 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has five views, sw
 
 Use Shift+Up/Down to extend the selection, `S` to review it, and `I` to toggle details. Set `RACCOON_MOUSE=1` for wheel scrolling and tab clicks. Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
 
+Set `RACCOON_THEME=light` or `RACCOON_THEME=dark` for a fixed palette. The default `terminal` palette follows your terminal. Set `RACCOON_KEYS='up=[,down=],refresh=.,filter=;'` to override view shortcuts. Supported actions are `up`, `down`, `refresh`, `filter`, `sort`, and `details`. Choose distinct keys from `- = [ ] ; . '`. The arrow keys still navigate, and dialogs keep their own bindings.
+
 ## Web UI
 
 `raccoon web` shows the same views in your browser: Clean, Explore, Pending and History. Explore has a **Files only** checkbox for recursive file ranking. It listens on 127.0.0.1 only, on a free port, and opens a link that contains a token that works until the server stops (`--no-open` prints the link instead). The page acts as you, with the same policy and a confirmation for anything that removes files. It starts only from an interactive terminal, and stops after 30 minutes without use (change with `--idle-minutes`) or on Ctrl-C; run it again for a new link. `--no-default-features` builds without it (and without on-device AI).
