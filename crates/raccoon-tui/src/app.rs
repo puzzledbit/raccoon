@@ -155,6 +155,12 @@ impl Confirm {
 pub enum Modal {
     Help,
     Filter(String),
+    ExploreFilter {
+        text: String,
+        original: crate::explore_view::Filter,
+        selected: Option<PathBuf>,
+        error: Option<String>,
+    },
     Confirm(Confirm),
     Notice {
         title: String,
@@ -687,6 +693,14 @@ impl App {
 
     fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) -> Effect {
         match modal {
+            Modal::ExploreFilter {
+                text,
+                original,
+                selected,
+                error,
+            } => {
+                self.edit_explore_filter(key, text, original, selected, error);
+            }
             Modal::Filter(mut text) => match key.code {
                 KeyCode::Enter => {
                     self.filter = text;
@@ -968,8 +982,63 @@ impl App {
         lines
     }
 
+    fn edit_explore_filter(
+        &mut self,
+        key: KeyEvent,
+        mut text: String,
+        original: crate::explore_view::Filter,
+        selected: Option<PathBuf>,
+        mut error: Option<String>,
+    ) {
+        match key.code {
+            KeyCode::Esc => {
+                if !self.explore.files_only {
+                    self.explore.set_filter(original, selected);
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(ch) if !ch.is_control() => text.push(ch),
+            _ => {}
+        }
+        if !self.explore.files_only || key.code == KeyCode::Enter {
+            match crate::explore_view::Filter::parse(text.clone(), self.now) {
+                Ok(filter) => {
+                    self.explore.set_filter(filter, selected.clone());
+                    if key.code == KeyCode::Enter {
+                        return;
+                    }
+                    error = None;
+                }
+                Err(reason) => error = Some(reason),
+            }
+        }
+        self.modal = Some(Modal::ExploreFilter {
+            text,
+            original,
+            selected,
+            error,
+        });
+    }
+
     fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char('/') => {
+                let original = self.explore.filter.clone();
+                self.modal = Some(Modal::ExploreFilter {
+                    text: original.text.clone(),
+                    original,
+                    selected: self
+                        .explore
+                        .entries
+                        .get(self.explore.cursor)
+                        .map(|e| e.path.clone()),
+                    error: None,
+                });
+            }
+            KeyCode::Char('o') => self.explore.cycle_order(),
             KeyCode::Char('f') => self.explore.toggle_files(),
             KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left if self.explore.files_only => {
                 self.explore.toggle_files();

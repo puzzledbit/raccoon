@@ -265,7 +265,6 @@ fn measure_listing(
 
 /// A globally ranked listing of regular file paths, with totals before limiting.
 #[derive(Debug)]
-
 pub struct FileReport {
     pub entries: Vec<Entry>,
     pub total_bytes: u64,
@@ -273,8 +272,28 @@ pub struct FileReport {
     pub incomplete: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EntryOrder {
+    #[default]
+    Size,
+    Modified,
+    Name,
+}
+
+impl EntryOrder {
+    pub fn rank(self, bytes: u64, modified: i64) -> Reverse<i128> {
+        Reverse(match self {
+            Self::Size => i128::from(bytes),
+            Self::Modified => i128::from(modified),
+            Self::Name => 0,
+        })
+    }
+}
+
 struct FileWalk<'a> {
-    largest: BinaryHeap<(Reverse<u64>, PathBuf, i64)>,
+    largest: BinaryHeap<(Reverse<i128>, PathBuf, u64, i64)>,
+    order: EntryOrder,
+    matches: &'a dyn Fn(&Path, u64, i64) -> bool,
     total_bytes: u64,
     total_files: usize,
     incomplete: bool,
@@ -291,9 +310,29 @@ pub fn largest_files(
     limit: usize,
     cancel: &AtomicBool,
 ) -> io::Result<FileReport> {
+    search_files(
+        root,
+        max_depth,
+        limit,
+        cancel,
+        EntryOrder::Size,
+        |_, _, _| true,
+    )
+}
+
+pub fn search_files(
+    root: &Path,
+    max_depth: Option<u8>,
+    limit: usize,
+    cancel: &AtomicBool,
+    order: EntryOrder,
+    matches: impl Fn(&Path, u64, i64) -> bool,
+) -> io::Result<FileReport> {
     let (fd, identity) = open_directory(root, None)?;
     let mut walk = FileWalk {
         largest: BinaryHeap::new(),
+        order,
+        matches: &matches,
         total_bytes: 0,
         total_files: 0,
         incomplete: false,
@@ -309,7 +348,7 @@ pub fn largest_files(
             .largest
             .into_sorted_vec()
             .into_iter()
-            .map(|(Reverse(bytes), path, newest_mtime)| Entry {
+            .map(|(_, path, bytes, newest_mtime)| Entry {
                 path,
                 is_dir: false,
                 bytes,
@@ -379,9 +418,12 @@ impl FileWalk<'_> {
 
     fn record(&mut self, path: PathBuf, stat: &rustix::fs::Stat) {
         let (bytes, mtime) = size::file_stat(stat);
+        if !(self.matches)(&path, bytes, mtime) {
+            return;
+        }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.total_files += 1;
-        let candidate = (Reverse(bytes), path, mtime);
+        let candidate = (self.order.rank(bytes, mtime), path, bytes, mtime);
         if self.largest.len() < self.limit {
             self.largest.push(candidate);
         } else if let Some(mut worst) = self.largest.peek_mut()
@@ -406,6 +448,23 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_search_filters_and_orders_before_applying_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("ignored.bin"), vec![9; 100_000]).unwrap();
+        fs::write(root.join("b.zip"), vec![1; 20_000]).unwrap();
+        fs::write(root.join("a.zip"), vec![2; 10_000]).unwrap();
+        let zip = |path: &Path, _, _| path.extension().is_some_and(|e| e == "zip");
+        let cancel = AtomicBool::new(false);
+        for (order, expected) in [(EntryOrder::Size, "b.zip"), (EntryOrder::Name, "a.zip")] {
+            let report = search_files(&root, None, 1, &cancel, order, zip).unwrap();
+            assert_eq!(report.total_files, 2);
+            assert_eq!(report.entries.len(), 1);
+            assert!(report.entries[0].path.ends_with(expected));
+        }
+    }
 
     #[test]
     fn tui_listing_matches_accounting_and_rejects_replacements() {

@@ -162,6 +162,21 @@ fn status_line(app: &App) -> String {
         } else {
             ""
         };
+        let order = match explore.order {
+            raccoon_core::explore::EntryOrder::Size => "size",
+            raccoon_core::explore::EntryOrder::Modified => "modified",
+            raccoon_core::explore::EntryOrder::Name => "name",
+        };
+        if explore.error.is_none() && !explore.loading() && !explore.stale {
+            return if explore.filter.text.trim().is_empty() {
+                format!(" Sort: {order}")
+            } else {
+                format!(
+                    " Sort: {order} · Filter: {}",
+                    sanitize_display(&explore.filter.text)
+                )
+            };
+        }
         return match (&explore.error, explore.entries.is_empty() && !explore.stale) {
             (Some(error), false) => format!("{stale} · {}", sanitize_display(error)),
             _ => stale.to_owned(),
@@ -216,6 +231,7 @@ fn status_line(app: &App) -> String {
 
 fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
     pairs.push(("Refresh", "r"));
+    pairs.extend([("Filter", "/"), ("Sort", "o")]);
     pairs.push((
         if app.explore.files_only {
             "Browse folders"
@@ -241,7 +257,9 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut pairs = Vec::new();
     match (&app.modal, app.view) {
         (Some(Modal::Confirm(_)), _) => pairs.extend([("Confirm", "y"), ("Cancel", "Esc")]),
-        (Some(Modal::Filter(_)), _) => pairs.extend([("Apply filter", "Enter"), ("Cancel", "Esc")]),
+        (Some(Modal::Filter(_) | Modal::ExploreFilter { .. }), _) => {
+            pairs.extend([("Apply filter", "Enter"), ("Cancel", "Esc")]);
+        }
         (Some(_), _) => pairs.push(("Close", "Esc")),
         (None, View::Clean) => {
             pairs.push(if app.scanning {
@@ -958,6 +976,8 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             .to_owned()
         } else if let Some(e) = &ex.error {
             format!("Cannot read this directory: {}", sanitize_display(e))
+        } else if !ex.filter.text.trim().is_empty() {
+            "No entries match the filter.".to_owned()
         } else if ex.files_only {
             "No regular files found.".to_owned()
         } else {
@@ -1359,6 +1379,18 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
                 .chain(GLOSSARY.iter().map(|l| Line::from(head(l, inner))))
                 .collect(),
             "any key to close",
+        ),
+        Modal::ExploreFilter { text, error, .. } => (
+            "Filter Explore".to_owned(),
+            vec![
+                Line::from(tail(&format!("{}▏", sanitize_display(text)), inner)),
+                Line::from(
+                    error
+                        .as_deref()
+                        .unwrap_or("Path terms · min:100 (MiB) · older:30d · ext:zip"),
+                ),
+            ],
+            "enter to apply, esc to cancel",
         ),
         Modal::Filter(text) => (
             "Filter by path".to_owned(),

@@ -1610,3 +1610,24 @@ fn explore_files_toggle_restores_cached_folder_and_discards_late_file_results() 
     );
     assert!(std::sync::Arc::ptr_eq(&f.app.explore.entries, &directories));
 }
+
+#[test]
+fn explore_filters_cached_rows_and_restores_selection_on_escape() {
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    let original = f.app.explore.entries.clone();
+    keys(&mut f.app, "/code");
+    assert_eq!(f.app.explore.entries.len(), 1);
+    assert!(f.app.explore.entries[0].path.ends_with("code"));
+    assert!(f.app.explore.request.is_none());
+    key(&mut f.app, KeyCode::Esc);
+    assert!(std::sync::Arc::ptr_eq(&f.app.explore.entries, &original));
+    keys(&mut f.app, "/min:invalid");
+    key(&mut f.app, KeyCode::Enter);
+    assert!(render(&f.app, 80, 24).contains("Use min:100"));
+    key(&mut f.app, KeyCode::Esc);
+    key(&mut f.app, KeyCode::Char('o'));
+    assert!(render(&f.app, 80, 24).contains("Sort: modified"));
+}

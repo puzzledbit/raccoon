@@ -4,12 +4,68 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use raccoon_core::explore::{DirectoryId, Entry, Listing};
+use raccoon_core::explore::{DirectoryId, Entry, EntryOrder, Listing};
 
 const MAX_LISTINGS: usize = 24;
 pub const MAX_ROWS: usize = 20_000;
 const PRELOAD_COUNT: usize = 8;
 const PRELOAD_TIME: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub text: String,
+    terms: Vec<String>,
+    minimum: u64,
+    older_than: Option<i64>,
+    extension: Option<String>,
+}
+
+impl Filter {
+    pub fn parse(text: String, now: i64) -> Result<Self, String> {
+        let mut filter = Self::default();
+        for term in text.split_whitespace() {
+            if let Some(size) = term.strip_prefix("min:") {
+                filter.minimum = size
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(1024 * 1024))
+                    .ok_or_else(|| "Use min:100 for a minimum of 100 MiB.".to_owned())?;
+            } else if let Some(age) = term.strip_prefix("older:") {
+                let age = raccoon_core::time::parse_duration(age).map_err(|_| {
+                    "Use older:30d for a modification age of at least 30 days.".to_owned()
+                })?;
+                let seconds =
+                    i64::try_from(age.as_secs()).map_err(|_| "Age is too large.".to_owned())?;
+                filter.older_than = Some(now.saturating_sub(seconds));
+            } else if let Some(extension) = term.strip_prefix("ext:") {
+                let extension = extension.trim_start_matches('.');
+                if extension.is_empty() {
+                    return Err("Use ext:zip to match ZIP files.".to_owned());
+                }
+                filter.extension = Some(extension.to_lowercase());
+            } else {
+                filter.terms.push(term.to_lowercase());
+            }
+        }
+        filter.text = text;
+        Ok(filter)
+    }
+
+    pub fn matches(&self, path: &Path, is_dir: bool, bytes: u64, modified: i64) -> bool {
+        bytes >= self.minimum
+            && self.older_than.is_none_or(|cutoff| modified <= cutoff)
+            && self.extension.as_ref().is_none_or(|ext| {
+                !is_dir
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.to_string_lossy().to_lowercase() == *ext)
+            })
+            && (self.terms.is_empty() || {
+                let path = path.to_string_lossy().to_lowercase();
+                self.terms.iter().all(|term| path.contains(term))
+            })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -17,6 +73,8 @@ pub struct Request {
     pub path: PathBuf,
     pub expected: Option<DirectoryId>,
     pub mode: Mode,
+    pub filter: Filter,
+    pub order: EntryOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +108,8 @@ pub struct ExploreState {
     pub stale: bool,
     pub blocked: bool,
     pub files_only: bool,
+    pub filter: Filter,
+    pub order: EntryOrder,
     browse_selection: Option<PathBuf>,
     pub error: Option<String>,
     root: PathBuf,
@@ -71,6 +131,8 @@ impl ExploreState {
             stale: false,
             blocked: false,
             files_only: false,
+            filter: Filter::default(),
+            order: EntryOrder::default(),
             browse_selection: None,
             error: None,
             root,
@@ -82,6 +144,56 @@ impl ExploreState {
             clock: 0,
             batch: None,
         }
+    }
+
+    pub fn set_filter(&mut self, filter: Filter, selected: Option<PathBuf>) {
+        self.filter = filter;
+        self.update_ordered_view(selected);
+    }
+
+    pub fn cycle_order(&mut self) {
+        self.order = match self.order {
+            EntryOrder::Size => EntryOrder::Modified,
+            EntryOrder::Modified => EntryOrder::Name,
+            EntryOrder::Name => EntryOrder::Size,
+        };
+        self.update_ordered_view(None);
+    }
+
+    fn update_ordered_view(&mut self, selected: Option<PathBuf>) {
+        if self.files_only {
+            self.request = Some(self.make_request(self.path.clone(), None, Mode::Files));
+        } else {
+            self.apply_view(selected);
+        }
+    }
+
+    fn apply_view(&mut self, selected: Option<PathBuf>) {
+        let Some(listing) = &self.current else { return };
+        let selected = selected.or_else(|| self.entries.get(self.cursor).map(|e| e.path.clone()));
+        if self.filter.text.trim().is_empty() && self.order == EntryOrder::Size {
+            self.entries = Arc::clone(&listing.entries);
+        } else {
+            let mut entries: Vec<_> = listing
+                .entries
+                .iter()
+                .filter(|e| {
+                    self.filter
+                        .matches(&e.path, e.is_dir, e.bytes, e.newest_mtime)
+                })
+                .cloned()
+                .collect();
+            entries.sort_by(|a, b| {
+                self.order
+                    .rank(a.bytes, a.newest_mtime)
+                    .cmp(&self.order.rank(b.bytes, b.newest_mtime))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            self.entries = entries.into();
+        }
+        self.cursor = selected
+            .and_then(|path| self.entries.iter().position(|e| e.path == path))
+            .unwrap_or_else(|| self.cursor.min(self.entries.len().saturating_sub(1)));
     }
 
     pub fn loading(&self) -> bool {
@@ -198,6 +310,16 @@ impl ExploreState {
             path,
             expected,
             mode,
+            filter: if mode == Mode::Files {
+                self.filter.clone()
+            } else {
+                Filter::default()
+            },
+            order: if mode == Mode::Files {
+                self.order
+            } else {
+                EntryOrder::Size
+            },
         }
     }
 
@@ -219,14 +341,10 @@ impl ExploreState {
         };
         self.clock += 1;
         cached.used = self.clock;
-        self.entries = Arc::clone(&cached.listing.entries);
         self.current = Some(Arc::clone(&cached.listing));
         self.stale = cached.stale;
-        self.cursor = self
-            .reselect
-            .take()
-            .and_then(|old| self.entries.iter().position(|e| e.path == old))
-            .unwrap_or_else(|| self.cursor.min(self.entries.len().saturating_sub(1)));
+        let reselect = self.reselect.take();
+        self.apply_view(reselect);
         true
     }
 
