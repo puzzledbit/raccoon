@@ -96,6 +96,7 @@ struct Jobs {
     ai: Option<AiRun>,
     inspector: Option<explore_desktop::InspectJob>,
     desktop: Option<Receiver<String>>,
+    location: Option<(PathBuf, Receiver<io::Result<PathBuf>>)>,
 }
 
 impl Jobs {
@@ -205,6 +206,27 @@ fn event_loop(
                 jobs.desktop = Some(explore_desktop::start(path, false));
             }
             Effect::None | Effect::Explore(_) | Effect::CopyPath(_) | Effect::RevealPath(_) => {}
+            Effect::JumpPath(path) => {
+                let origin = app.explore.path.clone();
+                let home = app.session.env.home.clone();
+                let start = origin.clone();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let path = if path == std::path::Path::new("~") {
+                        home
+                    } else if let Ok(relative) = path.strip_prefix("~") {
+                        home.join(relative)
+                    } else {
+                        start.join(path)
+                    };
+                    let result = path.canonicalize().and_then(|path| {
+                        explore::validate_directory(&path, None)?;
+                        Ok(path)
+                    });
+                    let _ = tx.send(result);
+                });
+                jobs.location = Some((origin, rx));
+            }
             Effect::Quit => {
                 jobs.cancel_all();
                 return Ok(());
@@ -283,6 +305,21 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
                 jobs.scan = None;
             }
             Err(TryRecvError::Empty) => {}
+        }
+    }
+    if let Some((origin, job)) = &jobs.location {
+        match job.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            result => {
+                if app.view == View::Explore && app.explore.path == *origin && app.modal.is_none() {
+                    match result {
+                        Ok(Ok(path)) => app.explore.navigate(path, None),
+                        Ok(Err(error)) => app.set_status(&format!("Cannot open location: {error}")),
+                        Err(_) => app.set_status("Location lookup stopped."),
+                    }
+                }
+                jobs.location = None;
+            }
         }
     }
     explore_desktop::poll_inspector(app, &mut jobs.inspector);

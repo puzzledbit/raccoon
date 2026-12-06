@@ -234,6 +234,9 @@ fn status_line(app: &App) -> String {
 
 fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
     pairs.push(("Refresh", "r"));
+    if !app.explore.inspector.visible() {
+        pairs.push(("Go to", ":"));
+    }
     if app.explore.inspector.visible() {
         pairs.push(("Hide details", "i"));
         if !app.explore.entries.is_empty() {
@@ -270,6 +273,7 @@ fn explore_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
 fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
     let mut pairs = Vec::new();
     match (&app.modal, app.view) {
+        (Some(Modal::Location { .. }), _) => pairs.extend([("Open", "Enter"), ("Cancel", "Esc")]),
         (Some(Modal::Help), _) => pairs.extend([("Find", "/"), ("Close", "Esc")]),
         (Some(Modal::HelpSearch(_)), _) => pairs.push(("Back", "Esc")),
         (Some(Modal::Confirm(_)), _) => pairs.extend([("Confirm", "y"), ("Cancel", "Esc")]),
@@ -1056,8 +1060,11 @@ fn render_explore(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     .row_highlight_style(theme.highlight())
     .highlight_spacing(HighlightSpacing::Always)
     .highlight_symbol(cursor_symbol(theme, true));
-    let mut state = TableState::default().with_selected(Some(ex.cursor));
+    let mut state = TableState::default()
+        .with_selected(Some(ex.cursor))
+        .with_offset(ex.viewport.get());
     frame.render_stateful_widget(table, area, &mut state);
+    ex.viewport.set(state.offset());
 }
 
 fn render_explore_inspector(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
@@ -1473,17 +1480,46 @@ fn help_search(query: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
-    let area = frame.area();
-    // Nearly full width on small terminals, three quarters on large ones.
-    let width = if area.width <= 100 {
-        area.width.saturating_sub(4)
-    } else {
-        (area.width * 3 / 4).clamp(96, 120)
-    };
-    let inner = usize::from(width).saturating_sub(2);
-    let max_body = usize::from(area.height.saturating_sub(2 + 2 + 2));
-    let (title, mut lines, footer): (String, Vec<Line>, &str) = match modal {
+fn location_lines(
+    text: &str,
+    choices: &[(bool, std::path::PathBuf)],
+    cursor: usize,
+    inner: usize,
+    max_body: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(tail(&format!("{}▏", sanitize_display(text)), inner)),
+        Line::from("Type a path or pick a folder. P toggles pins in Explore."),
+    ];
+    let capacity = max_body.saturating_sub(lines.len()).max(1);
+    let start = cursor.saturating_sub(capacity - 1);
+    for (index, (pinned, path)) in choices.iter().enumerate().skip(start).take(capacity) {
+        let marker = if index == cursor { "›" } else { " " };
+        let label = if *pinned { "Pinned" } else { "Recent" };
+        let path = tail(
+            &sanitize_display(&path.to_string_lossy()),
+            inner.saturating_sub(10),
+        );
+        lines.push(Line::from(format!("{marker} {label}  {path}")));
+    }
+    lines
+}
+
+fn modal_content(
+    modal: &Modal,
+    inner: usize,
+    max_body: usize,
+) -> (String, Vec<Line<'_>>, &'static str) {
+    match modal {
+        Modal::Location {
+            text,
+            choices,
+            cursor,
+        } => (
+            "Go to folder".to_owned(),
+            location_lines(text, choices, *cursor, inner, max_body),
+            "enter to open, esc to cancel",
+        ),
         Modal::Help => (
             "Keys".to_owned(),
             HELP.iter()
@@ -1537,7 +1573,20 @@ fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
                 "any key to close"
             },
         ),
+    }
+}
+
+fn render_modal(frame: &mut Frame, modal: &Modal, theme: Theme) {
+    let area = frame.area();
+    // Nearly full width on small terminals, three quarters on large ones.
+    let width = if area.width <= 100 {
+        area.width.saturating_sub(4)
+    } else {
+        (area.width * 3 / 4).clamp(96, 120)
     };
+    let inner = usize::from(width).saturating_sub(2);
+    let max_body = usize::from(area.height.saturating_sub(2 + 2 + 2));
+    let (title, mut lines, footer) = modal_content(modal, inner, max_body);
     // Last resort for text-only dialogs (help) on short terminals.
     if lines.len() > max_body {
         let hidden = lines.len() - max_body + 1;

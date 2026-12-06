@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -119,11 +120,80 @@ impl Inspector {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Locations {
+    pub pins: Vec<PathBuf>,
+    recent: VecDeque<PathBuf>,
+    positions: VecDeque<(PathBuf, Option<PathBuf>, usize)>,
+}
+
+impl Locations {
+    pub fn load(path: &Path) -> Self {
+        let pins: Vec<PathBuf> = std::fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self {
+            pins: pins
+                .into_iter()
+                .filter(|p| p.is_absolute())
+                .take(12)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn toggle(&mut self, path: &Path, state_file: &Path) -> io::Result<bool> {
+        let mut pins = self.pins.clone();
+        let pinned = if let Some(index) = pins.iter().position(|pin| pin == path) {
+            pins.remove(index);
+            false
+        } else {
+            if pins.len() == 12 {
+                return Err(io::Error::other("unpin a folder first (12 pin limit)"));
+            }
+            pins.push(path.to_path_buf());
+            true
+        };
+        raccoon_core::util::write_private_atomic(state_file, &serde_json::to_vec(&pins)?)?;
+        self.pins = pins;
+        Ok(pinned)
+    }
+
+    pub fn choices(&self) -> Vec<(bool, PathBuf)> {
+        self.pins
+            .iter()
+            .map(|path| (true, path.clone()))
+            .chain(
+                self.recent
+                    .iter()
+                    .filter(|path| !self.pins.contains(path))
+                    .map(|path| (false, path.clone())),
+            )
+            .collect()
+    }
+
+    fn remember(&mut self, path: &Path, selected: Option<PathBuf>, offset: usize) {
+        self.positions.retain(|(folder, _, _)| folder != path);
+        self.positions
+            .push_front((path.to_path_buf(), selected, offset));
+        self.positions.truncate(24);
+    }
+
+    fn visit(&mut self, path: &Path) {
+        self.recent.retain(|entry| entry != path);
+        self.recent.push_front(path.to_path_buf());
+        self.recent.truncate(12);
+    }
+}
+
 #[derive(Debug)]
 pub struct ExploreState {
     pub path: PathBuf,
     pub entries: Arc<[Entry]>,
     pub cursor: usize,
+    pub viewport: Cell<usize>,
+    pub locations: Locations,
     pub stale: bool,
     pub blocked: bool,
     pub files_only: bool,
@@ -150,6 +220,8 @@ impl ExploreState {
             path: root.clone(),
             entries: Arc::default(),
             cursor: 0,
+            viewport: Cell::new(0),
+            locations: Locations::default(),
             stale: false,
             blocked: false,
             files_only: false,
@@ -234,6 +306,8 @@ impl ExploreState {
                 .entries
                 .get(self.cursor)
                 .map(|entry| entry.path.clone());
+            self.locations
+                .remember(&path, self.browse_selection.clone(), self.viewport.get());
             self.stop_preload();
             self.reset(path.clone(), None);
             self.files_only = true;
@@ -276,8 +350,8 @@ impl ExploreState {
     pub fn navigate(&mut self, path: PathBuf, reselect: Option<PathBuf>) {
         self.batch = None;
         self.request = None;
-        self.files_only = false;
         self.reset(path.clone(), reselect);
+        self.files_only = false;
         if !self.show_cached(&path) {
             self.request = Some(self.make_request(path, None, Mode::Measure));
         }
@@ -313,6 +387,21 @@ impl ExploreState {
     }
 
     fn reset(&mut self, path: PathBuf, reselect: Option<PathBuf>) {
+        if !self.files_only && self.path != path && self.current.is_some() {
+            self.locations.remember(
+                &self.path,
+                self.entries.get(self.cursor).map(|e| e.path.clone()),
+                self.viewport.get(),
+            );
+        }
+        let position = self
+            .locations
+            .positions
+            .iter()
+            .find(|(folder, _, _)| *folder == path);
+        self.viewport
+            .set(position.map_or(0, |(_, _, offset)| *offset));
+        self.reselect = reselect.or_else(|| position.and_then(|(_, selected, _)| selected.clone()));
         self.path = path;
         self.current = None;
         self.entries = Arc::default();
@@ -320,7 +409,6 @@ impl ExploreState {
         self.stale = false;
         self.blocked = false;
         self.error = None;
-        self.reselect = reselect;
     }
 
     fn make_request(
@@ -368,6 +456,7 @@ impl ExploreState {
         cached.used = self.clock;
         self.current = Some(Arc::clone(&cached.listing));
         self.stale = cached.stale;
+        self.locations.visit(path);
         let reselect = self.reselect.take();
         self.apply_view(reselect);
         true

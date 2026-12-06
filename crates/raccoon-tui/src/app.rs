@@ -155,6 +155,11 @@ impl Confirm {
 pub enum Modal {
     Help,
     HelpSearch(String),
+    Location {
+        text: String,
+        choices: Vec<(bool, PathBuf)>,
+        cursor: usize,
+    },
     Filter(String),
     ExploreFilter {
         text: String,
@@ -179,6 +184,7 @@ pub enum Effect {
     Explore(PathBuf),
     CopyPath(PathBuf),
     RevealPath(PathBuf),
+    JumpPath(PathBuf),
     /// The human confirmed an operation; the loop shows "Working…" and then
     /// calls [`App::run`].
     Run(Op),
@@ -397,7 +403,9 @@ const ADVICE_STATUS_SUFFIX: &str = "Advice only: ACTION decides.";
 
 impl App {
     pub fn new(session: Session, now: i64) -> Self {
-        let home = session.env.home.clone();
+        let mut explore = ExploreState::new(session.env.home.clone());
+        explore.locations =
+            crate::explore_view::Locations::load(&session.env.state_dir.join("explore-pins.json"));
         let mut app = Self {
             session,
             view: View::Clean,
@@ -414,7 +422,7 @@ impl App {
             sort: Sort::Size,
             modal: None,
             status: String::new(),
-            explore: ExploreState::new(home),
+            explore,
             pending: PendingState::default(),
             history: HistoryState::default(),
             now,
@@ -767,6 +775,35 @@ impl App {
             } => {
                 self.edit_explore_filter(key, text, original, selected, error);
             }
+            Modal::Location {
+                mut text,
+                choices,
+                mut cursor,
+            } => {
+                match key.code {
+                    KeyCode::Esc => return Effect::None,
+                    KeyCode::Enter => {
+                        if text.trim().is_empty() {
+                            return choices
+                                .get(cursor)
+                                .map_or(Effect::None, |(_, path)| Effect::JumpPath(path.clone()));
+                        }
+                        return Effect::JumpPath(PathBuf::from(text.trim()));
+                    }
+                    KeyCode::Up => cursor = cursor.saturating_sub(1),
+                    KeyCode::Down => cursor = (cursor + 1).min(choices.len().saturating_sub(1)),
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => text.push(ch),
+                    _ => {}
+                }
+                self.modal = Some(Modal::Location {
+                    text,
+                    choices,
+                    cursor,
+                });
+            }
             Modal::Help if key.code == KeyCode::Char('/') => {
                 self.modal = Some(Modal::HelpSearch(String::new()));
             }
@@ -1118,6 +1155,22 @@ impl App {
 
     fn on_explore_key(&mut self, key: KeyEvent) -> Effect {
         match key.code {
+            KeyCode::Char(':') => {
+                self.modal = Some(Modal::Location {
+                    text: String::new(),
+                    choices: self.explore.locations.choices(),
+                    cursor: 0,
+                });
+            }
+            KeyCode::Char('P') => {
+                let file = self.session.env.state_dir.join("explore-pins.json");
+                self.status = match self.explore.locations.toggle(&self.explore.path, &file) {
+                    Ok(true) => "Pinned this folder.".to_owned(),
+                    Ok(false) => "Unpinned this folder.".to_owned(),
+                    Err(error) => format!("Cannot save pins: {error}"),
+                };
+            }
+
             KeyCode::Char('i') => self.explore.inspector.toggle(),
             KeyCode::Char('y' | 'v') => {
                 if let Some(entry) = self.explore.entries.get(self.explore.cursor) {

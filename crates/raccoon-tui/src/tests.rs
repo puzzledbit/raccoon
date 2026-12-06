@@ -1718,3 +1718,36 @@ fn pending_and_history_filters_do_not_act_on_hidden_rows() {
     key(&mut f.app, KeyCode::Enter);
     assert_ne!(f.app.history.visible(), [] as [usize; 0]);
 }
+
+#[test]
+fn explore_location_picker_persists_pins_and_remembers_the_selection() {
+    let mut f = fixture();
+    let home = f.app.session.env.home.clone();
+    let code = home.join("code");
+    key(&mut f.app, KeyCode::Char('2'));
+    explore_done(&mut f.app, &home, explore(&home));
+    f.app.explore.cursor = f
+        .app
+        .explore
+        .entries
+        .iter()
+        .position(|entry| entry.path == code)
+        .unwrap();
+    key(&mut f.app, KeyCode::Char('P'));
+    let state_file = f.app.session.env.state_dir.join("explore-pins.json");
+    let loaded = crate::explore_view::Locations::load(&state_file);
+    assert_eq!(loaded.pins, std::slice::from_ref(&home));
+    key(&mut f.app, KeyCode::Char(':'));
+    let screen = render(&f.app, 80, 24);
+    assert!(screen.contains("Go to folder") && screen.contains("Pinned"));
+    assert_eq!(
+        key(&mut f.app, KeyCode::Enter),
+        Effect::JumpPath(home.clone())
+    );
+    f.app.explore.viewport.set(2);
+    f.app.explore.navigate(code.clone(), None);
+    explore_done(&mut f.app, &code, explore(&code));
+    f.app.explore.navigate(home, None);
+    assert_eq!(f.app.explore.entries[f.app.explore.cursor].path, code);
+    assert_eq!(f.app.explore.viewport.get(), 2);
+}
