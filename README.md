@@ -52,16 +52,19 @@ Use `raccoon explore ~/Library --files-only --limit 25` to rank individual regul
 
 **Saved Explore scans.** Run `raccoon snapshot save ~/Library --output before.json` to save a private, read-only baseline. Use `raccoon snapshot show before.json` to reopen it. Capture the same root and depth into `after.json`, then run `raccoon snapshot diff before.json after.json` to see growth and shrinkage.
 
+**Duplicate files.** Run `raccoon duplicates ~/Downloads --min-size 10MiB` to find byte-identical files. Duplicate discovery reads the contents of regular files in the chosen folder. It counts hard-linked copies of the same file once, labels partial results, and reports extra allocated space as an estimate. Shared blocks can reduce actual savings.
+
 **Speed.** On an M2 Max, a full walk of 200,000 files took 1.05 (`scan`) to 1.14 (`explore`) times as long as `dua` by median; see [docs/benchmark.md](docs/benchmark.md).
 
 ## Terminal UI
 
-Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has four views, switched with `1`–`4`:
+Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has five views, switched with `1`–`5`:
 
 - **Clean**: categories, items and a details pane that explains each decision. `space` selects (on a group row, all of its items), `enter` lists or hides a group's items, `a` selects every `auto` item, and `d` removes the selection (or the highlighted item). The confirmation groups items by "delete permanently" and "move to Trash", shows the total, and is accepted only by a plain `y` typed after it appears; keys typed earlier and pasted text are ignored.
 - **Explore**: browse directories by size, read-only. Enter opens a directory, Backspace returns to its parent, and `r` remeasures the current folder. Press `f` to show its largest individual files recursively, then `f` or Backspace to return to directory browsing. Use `/` to filter by path, `min:100` (MiB), `older:30d`, or `ext:zip`. Press `o` to cycle size, modification time, and name. Press `i` for details, `y` to copy the path, `v` to reveal it in the file manager, or `p` to jump to a file’s parent from Files only. Press `:` to jump to a path or pick a recent or pinned folder, and `P` to pin the current folder. Press `V` for the current filesystem’s capacity, used, and available space. Listings are cached for the session, and Explore preloads some nearby folders in the background. Cached sizes reflect the last measurement.
 - **Pending**: approve (`d`) or reject (`x`) items that agents queued.
 - **History**: past operations and the items they touched; `u` puts trashed items back.
+- **Duplicates**: press `r` to scan the current Explore folder for exact duplicates, or Escape to cancel. Use `y` to copy a path or `v` to reveal it.
 
 Use Shift+Up/Down to extend the selection, `S` to review it, and `I` to toggle details. Set `RACCOON_MOUSE=1` for wheel scrolling and tab clicks. Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
 

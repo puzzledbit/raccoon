@@ -2,7 +2,7 @@
 source: crates/raccoon-tui/src/tests.rs
 expression: screen
 ---
-" raccoon  1 Clean  2 Explore  3 Pending  4 History                                                                                                              "
+" raccoon  1 Clean  2 Explore  3 Pending  4 History  5 Duplicates                                                                                                "
 "╭ ▶ History ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│  OPERATION            WHEN (UTC)           ACTOR                 FREED OUTCOMES                                                                              │"
 "│› ############         2027-01-15T08:00:00Z human             195.3 KiB trashed 1                                                                             │"

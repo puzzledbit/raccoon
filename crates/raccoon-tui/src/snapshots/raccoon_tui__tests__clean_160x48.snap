@@ -2,7 +2,7 @@
 source: crates/raccoon-tui/src/tests.rs
 expression: "render(app, w, h)"
 ---
-" raccoon  1 Clean  2 Explore  3 Pending  4 History                                                                                                              "
+" raccoon  1 Clean  2 Explore  3 Pending  4 History  5 Duplicates                                                                                                "
 "╭ Categories ────────────╮╭ ▶ Items (3) ───────────────────────────────────────────────────────────────────────────╮╭ Details ─────────────────────────────────╮"
 "│  All          585.9 KiB││            SIZE RISK           ACTION PATH                                             ││~/code/web/node_modules                   │"
 "│  javascript   293.0 KiB││› [ ]  293.0 KiB regenerable    auto   ~/code/web/node_modules                          ││Action: auto · the auto profile cleans    │"

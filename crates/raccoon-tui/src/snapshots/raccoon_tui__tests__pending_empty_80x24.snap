@@ -2,7 +2,7 @@
 source: crates/raccoon-tui/src/tests.rs
 expression: "render(app, w, h)"
 ---
-" raccoon  1 Clean  2 Explore  3 Pending  4 History                              "
+" raccoon  1 Clean  2 Explore  3 Pending  4 History  5 Duplicates                "
 "╭ ▶ Waiting for your approval (0) ─────────────────────────────────────────────╮"
 "│No items are waiting for approval. Agents queue items here when your policy   │"
 "│says ask.                                                                     │"

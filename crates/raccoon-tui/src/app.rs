@@ -32,10 +32,17 @@ pub enum View {
     Explore,
     Pending,
     History,
+    Duplicates,
 }
 
 impl View {
-    pub const ALL: [Self; 4] = [Self::Clean, Self::Explore, Self::Pending, Self::History];
+    pub const ALL: [Self; 5] = [
+        Self::Clean,
+        Self::Explore,
+        Self::Pending,
+        Self::History,
+        Self::Duplicates,
+    ];
 
     pub const fn title(self) -> &'static str {
         match self {
@@ -43,6 +50,7 @@ impl View {
             Self::Explore => "Explore",
             Self::Pending => "Pending",
             Self::History => "History",
+            Self::Duplicates => "Duplicates",
         }
     }
 }
@@ -381,6 +389,7 @@ pub struct App {
     pub explore: ExploreState,
     pub pending: PendingState,
     pub history: HistoryState,
+    pub duplicates: crate::duplicate_view::DuplicateState,
     /// Clock for decisions and ages; the event loop updates it before each
     /// key, tests set it explicitly.
     pub now: i64,
@@ -432,6 +441,7 @@ impl App {
             modal: None,
             status: String::new(),
             explore,
+            duplicates: crate::duplicate_view::DuplicateState::default(),
             pending: PendingState::default(),
             history: HistoryState::default(),
             now,
@@ -735,13 +745,19 @@ impl App {
             return self.on_modal_key(modal, key);
         }
         match key.code {
-            KeyCode::Char('I') if self.view != View::Explore => {
+            KeyCode::Char('I') if !matches!(self.view, View::Explore | View::Duplicates) => {
                 if !self.hidden_details.remove(&self.view) {
                     self.hidden_details.insert(self.view);
                 }
                 Effect::None
             }
             KeyCode::Char('q') => Effect::Quit,
+            KeyCode::Esc
+                if self.view == View::Duplicates && self.duplicates.progress().is_some() =>
+            {
+                self.duplicates.cancel();
+                Effect::None
+            }
             KeyCode::Esc if self.view == View::Pending && !self.pending.filter.is_empty() => {
                 self.on_pending_key(key)
             }
@@ -754,14 +770,41 @@ impl App {
                 self.modal = Some(Modal::Help);
                 Effect::None
             }
-            KeyCode::Char(c @ '1'..='4') => self.switch(View::ALL[usize::from(c as u8 - b'1')]),
+            KeyCode::Char(c @ '1'..='5') => self.switch(View::ALL[usize::from(c as u8 - b'1')]),
             _ => match self.view {
                 View::Clean => self.on_clean_key(key),
                 View::Explore => self.on_explore_key(key),
                 View::Pending => self.on_pending_key(key),
                 View::History => self.on_history_key(key),
+                View::Duplicates => self.on_duplicate_key(key),
             },
         }
+    }
+
+    fn on_duplicate_key(&mut self, key: KeyEvent) -> Effect {
+        let state = &mut self.duplicates;
+        match key.code {
+            KeyCode::Char('r') if key.modifiers == KeyModifiers::NONE => {
+                state.start(self.explore.path.clone());
+            }
+            KeyCode::Up | KeyCode::Char('k') => state.cursor = state.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if state.paths().nth(state.cursor + 1).is_some() {
+                    state.cursor += 1;
+                }
+            }
+            KeyCode::Char('y' | 'v') => {
+                if let Some((_, path)) = state.paths().nth(state.cursor) {
+                    return if key.code == KeyCode::Char('y') {
+                        Effect::CopyPath(path.clone())
+                    } else {
+                        Effect::RevealPath(path.clone())
+                    };
+                }
+            }
+            _ => {}
+        }
+        Effect::None
     }
 
     fn switch(&mut self, view: View) -> Effect {

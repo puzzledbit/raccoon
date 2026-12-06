@@ -316,7 +316,10 @@ fn event_loop(
     }
 }
 
+mod duplicate_view;
+
 fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
+    app.duplicates.poll();
     if let Some(job) = &jobs.ai {
         let result = match job.rx.try_recv() {
             Ok(result) => Some(result),

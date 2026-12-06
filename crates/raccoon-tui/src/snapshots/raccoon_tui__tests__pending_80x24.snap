@@ -2,7 +2,7 @@
 source: crates/raccoon-tui/src/tests.rs
 expression: "render(app, w, h)"
 ---
-" raccoon  1 Clean  2 Explore  3 Pending (1)  4 History                          "
+" raccoon  1 Clean  2 Explore  3 Pending (1)  4 History  5 Duplicates            "
 "╭ ▶ Waiting for your approval (1) ─────────────────────────────────────────────╮"
 "│            SIZE RISK           REQUESTED BY     PATH                         │"
 "│› [ ]  195.3 KiB redownloadable agent:claude-co… ~/code/api/.venv             │"

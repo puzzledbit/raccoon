@@ -133,7 +133,7 @@ pub fn logical_file_size(path: &Path) -> io::Result<Option<u64>> {
     )
 }
 
-fn open_directory(
+pub(crate) fn open_directory(
     path: &Path,
     expected: Option<DirectoryId>,
 ) -> io::Result<(rustix::fd::OwnedFd, DirectoryId)> {

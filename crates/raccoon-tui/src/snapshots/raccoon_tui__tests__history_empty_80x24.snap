@@ -2,7 +2,7 @@
 source: crates/raccoon-tui/src/tests.rs
 expression: "render(app, w, h)"
 ---
-" raccoon  1 Clean  2 Explore  3 Pending  4 History                              "
+" raccoon  1 Clean  2 Explore  3 Pending  4 History  5 Duplicates                "
 "╭ ▶ History ───────────────────────────────────────────────────────────────────╮"
 "│No cleanup history yet.                                                       │"
 "│                                                                              │"

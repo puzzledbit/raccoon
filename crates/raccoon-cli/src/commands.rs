@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -119,6 +119,7 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
             files_only,
         } => explore_cmd(&ctx, path.as_deref(), limit, depth, files_only),
         Command::Snapshot { action } => crate::snapshots::run(&ctx, action),
+        Command::Duplicates { path, min_size } => duplicates_cmd(&ctx, &path, min_size),
         Command::Suggest(args) => suggest_cmd(&ctx, &args),
         Command::Plan(args) => plan_cmd(&ctx, &args),
         Command::Apply(args) => apply_cmd(&ctx, &args),
@@ -139,6 +140,43 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         } => web_cmd(&ctx, port, !no_open, idle_minutes),
         Command::Mcp | Command::Completions { .. } => unreachable!("handled above"),
     }
+}
+
+fn duplicates_cmd(ctx: &Ctx, path: &Path, min_size: u64) -> anyhow::Result<Exit> {
+    if ctx.json {
+        output::error("usage", "duplicates uses text output")?;
+        return Ok(Exit::Usage);
+    }
+    let root = ctx.resolve(path)?;
+    let report = raccoon_core::duplicates::discover(
+        &root,
+        min_size,
+        &AtomicBool::new(false),
+        &AtomicUsize::new(0),
+    )?;
+    if report.groups.is_empty() {
+        println!("No duplicate groups found.");
+    }
+    for (index, group) in report.groups.iter().enumerate() {
+        println!(
+            "Group {} · {} copies · {} each · {} extra allocated",
+            index + 1,
+            group.paths.len(),
+            human_bytes(group.logical_bytes),
+            human_bytes(group.extra_allocated_bytes),
+        );
+        for path in &group.paths {
+            println!("  {}", ctx.show(path));
+        }
+    }
+    if !report.groups.is_empty() {
+        println!("Shared blocks and hard links may reduce actual savings.");
+    }
+    if report.incomplete {
+        eprintln!("Partial results: some files were unavailable or a scan limit was reached.");
+        return Ok(Exit::Partial);
+    }
+    Ok(Exit::Ok)
 }
 
 /// Asks for a typed `yes` on the terminal.

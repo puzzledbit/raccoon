@@ -109,6 +109,7 @@ pub fn render(frame: &mut Frame, app: &App, theme: Theme) {
         View::Explore => render_explore(frame, body, app, theme),
         View::Pending => render_pending(frame, body, app, theme),
         View::History => render_history(frame, body, app, theme),
+        View::Duplicates => render_duplicates(frame, body, app, theme),
     }
     if theme.color {
         // Keep default-colored text readable on the fixed cursor background
@@ -390,11 +391,81 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
                 pairs.push(("Restore", "u"));
             }
         }
+        (None, View::Duplicates) => duplicate_shortcuts(app, &mut pairs),
     }
     if app.modal.is_none() {
         pairs.extend([("Help", "?"), ("Quit", "q")]);
     }
     pairs
+}
+
+fn duplicate_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
+    if app.duplicates.progress().is_some() {
+        pairs.push(("Cancel", "Esc"));
+    } else {
+        pairs.push(("Scan Explore folder", "r"));
+        if app.duplicates.paths().next().is_some() {
+            pairs.extend([("Copy path", "y"), ("Reveal", "v")]);
+        }
+    }
+}
+
+fn render_duplicates(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+    let state = &app.duplicates;
+    let block = Block::bordered().title(" Exact duplicates ");
+    let body = block.inner(area);
+    frame.render_widget(block, area);
+    let root = state.root.as_ref().unwrap_or(&app.explore.path);
+    let path = |path: &std::path::Path| sanitize_display(&app.session.env.display(path));
+    let mut lines = vec![Line::from(path(root))];
+    if let Some(message) = &state.message {
+        lines.push(Line::from(sanitize_display(message)));
+    } else if let Some(count) = state.progress() {
+        lines.push(Line::from(format!(
+            "Scanning… {count} files hashed. Esc cancels."
+        )));
+    } else if let Some(report) = &state.report {
+        let coverage = if report.incomplete {
+            " · partial results"
+        } else {
+            ""
+        };
+        let count = report.groups.len();
+        let label = if count == 1 { "group" } else { "groups" };
+        lines.push(Line::from(format!("{count} {label}{coverage}")));
+        if let Some((group, selected)) = state.paths().nth(state.cursor) {
+            lines.push(Line::from(format!(
+                "{} copies · {} each · {} extra allocated",
+                group.paths.len(),
+                human_bytes(group.logical_bytes),
+                human_bytes(group.extra_allocated_bytes)
+            )));
+            lines.push(Line::from(
+                "Shared blocks and hard links can reduce savings.",
+            ));
+            lines.push(Line::from(path(selected)));
+            let available = usize::from(body.height).saturating_sub(lines.len());
+            let start = state.cursor.saturating_sub(available.saturating_sub(1));
+            for (index, (_, file)) in state.paths().enumerate().skip(start).take(available) {
+                let focused = index == state.cursor;
+                lines.push(Line::styled(
+                    format!("{} {}", if focused { "›" } else { " " }, path(file)),
+                    if focused {
+                        theme.highlight()
+                    } else {
+                        Style::default()
+                    },
+                ));
+            }
+        } else {
+            lines.push(Line::from("No duplicate files found."));
+        }
+    } else {
+        lines.push(Line::from(
+            "Press r to scan this folder. Choose another folder in Explore.",
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), body);
 }
 
 fn key_hints(app: &App, width: u16, theme: Theme) -> Line<'static> {
@@ -1393,10 +1464,7 @@ const HELP: &[(&str, &str)] = &[
         "i y v p",
         "Explore: details, copy path, reveal, file's parent",
     ),
-    (
-        "1-4  q",
-        "switch view (Clean, Explore, Pending, History) / quit",
-    ),
+    ("1-5  q", "switch view / quit"),
     ("j/k ↑/↓", "move; g/G top/bottom; PgUp/PgDn page"),
     ("h/l tab", "focus categories / items"),
     (
@@ -1410,10 +1478,7 @@ const HELP: &[(&str, &str)] = &[
         "/  Esc",
         "filter by path / clear the filter (Esc also cancels)",
     ),
-    (
-        "o  r",
-        "cycle sort / scan again (Explore: refresh current folder)",
-    ),
+    ("o  r", "sort / scan, refresh Explore, or find Duplicates"),
     ("s", "ask the AI for advice (never removes anything)"),
     (
         "f",

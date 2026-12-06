@@ -61,6 +61,14 @@ pub enum Command {
         #[arg(long)]
         files_only: bool,
     },
+    /// Find byte-identical regular files without removing anything.
+    Duplicates {
+        /// Explicit directory to search.
+        path: PathBuf,
+        /// Minimum logical file size (accepts sizes such as 10MiB).
+        #[arg(long, default_value = "1", value_parser = parse_size)]
+        min_size: u64,
+    },
     /// Save and compare read-only Explore observations.
     Snapshot {
         #[command(subcommand)]
