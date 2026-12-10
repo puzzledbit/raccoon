@@ -33,6 +33,7 @@ use crate::app::{App, DialogLine, Effect, Modal, View};
 use crate::explore_view::{MAX_ROWS, Mode, Request};
 use crate::ui::Theme;
 mod keymap;
+mod theme_config;
 
 /// Keys arriving this soon after a confirmation opens are ignored, so a
 /// burst of typing cannot both open and accept it.
@@ -62,8 +63,39 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut warnings = Vec::new();
     let keys = read_setting("RACCOON_KEYS", keymap::Keymap::parse, &mut warnings);
-    let palette = read_setting("RACCOON_THEME", ui::Palette::parse, &mut warnings);
-    let theme = Theme { color, palette };
+    let styling = match theme_config::load(&session.env.config_dir) {
+        Ok(styling) => styling.gui,
+        Err(error) => {
+            warnings.push(format!(
+                "{}. Using the default style.",
+                raccoon_core::util::sanitize_display(&error)
+            ));
+            theme_config::Gui::default()
+        }
+    };
+    let palette = if std::env::var_os("RACCOON_THEME").is_some() {
+        read_setting("RACCOON_THEME", ui::Palette::parse, &mut warnings)
+    } else {
+        match styling
+            .color_scheme
+            .as_deref()
+            .map(ui::Palette::parse)
+            .transpose()
+        {
+            Ok(palette) => palette.unwrap_or_default(),
+            Err(error) => {
+                warnings.push(format!(
+                    "config.yaml colorScheme: {error}. Using terminal colors."
+                ));
+                ui::Palette::default()
+            }
+        }
+    };
+    let theme = Theme {
+        color,
+        palette,
+        overrides: styling.theme,
+    };
     let mut app = App::new(session, now());
     app.keymap = keys;
     if !warnings.is_empty() {

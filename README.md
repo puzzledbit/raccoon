@@ -70,7 +70,25 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has five views, sw
 
 Use Shift+Up/Down to extend the selection, `S` to review it, and `I` to toggle details. Set `RACCOON_MOUSE=1` for wheel scrolling and tab clicks. Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
 
-Set `RACCOON_THEME=light` or `RACCOON_THEME=dark` for a fixed palette. The default `terminal` palette follows your terminal. Set `RACCOON_KEYS='up=[,down=],refresh=.,filter=;'` to override view shortcuts. Supported actions are `up`, `down`, `refresh`, `filter`, `sort`, and `details`. Choose distinct keys from `- = [ ] ; . '`. The arrow keys still navigate, and dialogs keep their own bindings.
+### TUI styling
+
+Create `~/.config/raccoon/config.yaml` (or `$XDG_CONFIG_HOME/raccoon/config.yaml`) and restart Raccoon:
+
+```yaml
+gui:
+  colorScheme: catppuccin-mocha
+  theme:
+    activeBorderColor: ['#89b4fa', bold]
+    inactiveBorderColor: ['#a6adc8']
+    optionsTextColor: ['#94e2d5', bold]
+    selectedLineBgColor: ['#313244']
+```
+
+Presets are `terminal` (default), `light`, `dark`, `catppuccin-mocha`, `catppuccin-latte`, and `dracula`. The named palettes are adapted from [Catppuccin](https://catppuccin.com/palette/) and [Dracula](https://draculatheme.com/spec), both listed on [TerminalColors](https://terminalcolors.com/). Choose a preset on its own or override individual fields under `gui.theme`. Other fields are `foregroundColor`, `backgroundColor`, `selectedLineFgColor`, `safeColor`, `cautionColor`, `reviewColor`, and `dangerColor`. Attribute lists accept ANSI color names, quoted `'#RRGGBB'`, `default`, and modifiers such as `bold`, `dim`, `reverse`, and `underline`.
+
+`RACCOON_THEME` overrides the YAML preset. `NO_COLOR` disables all theme colors. The cleanup policy and AI settings still live in `config.toml`.
+
+Set `RACCOON_KEYS='up=[,down=],refresh=.,filter=;'` to override view shortcuts. Supported actions are `up`, `down`, `refresh`, `filter`, `sort`, and `details`. Choose distinct keys from `- = [ ] ; . '`. The arrow keys still navigate, and dialogs keep their own bindings.
 
 ## Web UI
 

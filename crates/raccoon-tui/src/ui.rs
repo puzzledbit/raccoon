@@ -21,6 +21,7 @@ use ratatui::widgets::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, DialogLine, GroupRow, Line as ItemLine, Modal, Pane, View, outcome_summary};
+use crate::theme_config::{Attributes, Overrides};
 
 /// The smallest terminal the layout is designed for.
 pub const MIN_WIDTH: u16 = 80;
@@ -33,6 +34,7 @@ const CURSOR_BACKGROUND: Color = Color::Indexed(237);
 pub struct Theme {
     pub color: bool,
     pub palette: Palette,
+    pub overrides: Overrides,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,6 +43,9 @@ pub enum Palette {
     Terminal,
     Light,
     Dark,
+    CatppuccinMocha,
+    CatppuccinLatte,
+    Dracula,
 }
 
 impl Palette {
@@ -49,14 +54,86 @@ impl Palette {
             "" | "terminal" => Ok(Self::Terminal),
             "light" => Ok(Self::Light),
             "dark" => Ok(Self::Dark),
-            _ => Err("expected terminal, light, or dark".to_owned()),
+            "catppuccin-mocha" => Ok(Self::CatppuccinMocha),
+            "catppuccin-latte" => Ok(Self::CatppuccinLatte),
+            "dracula" => Ok(Self::Dracula),
+            _ => Err(
+                "expected terminal, light, dark, catppuccin-mocha, catppuccin-latte, or dracula"
+                    .to_owned(),
+            ),
         }
     }
+
+    // Background, text, selection, green, amber, purple, red, accent, muted.
+    const fn colors(self) -> Option<[u32; 9]> {
+        match self {
+            Self::CatppuccinMocha => Some([
+                0x001e_1e2e,
+                0x00cd_d6f4,
+                0x0031_3244,
+                0x00a6_e3a1,
+                0x00f9_e2af,
+                0x00cb_a6f7,
+                0x00f3_8ba8,
+                0x0089_b4fa,
+                0x00a6_adc8,
+            ]),
+            Self::CatppuccinLatte => Some([
+                0x00ef_f1f5,
+                0x004c_4f69,
+                0x00dc_e0e8,
+                0x0039_7224,
+                0x0082_5316,
+                0x0088_39ef,
+                0x00a9_1d45,
+                0x001e_66f5,
+                0x0064_6780,
+            ]),
+            Self::Dracula => Some([
+                0x0028_2a36,
+                0x00f8_f8f2,
+                0x0044_475a,
+                0x0050_fa7b,
+                0x00f1_fa8c,
+                0x00bd_93f9,
+                0x00ff_6e6e,
+                0x008b_e9fd,
+                0x00a2_acd0,
+            ]),
+            _ => None,
+        }
+    }
+}
+
+fn rgb(value: u32) -> Color {
+    let [_, r, g, b] = value.to_be_bytes();
+    Color::Rgb(r, g, b)
 }
 
 impl Theme {
     fn fg(self, color: Color) -> Style {
         if self.color {
+            let override_style = match color {
+                Color::Green => self.overrides.safe_color,
+                Color::Yellow => self.overrides.caution_color,
+                Color::Magenta => self.overrides.review_color,
+                Color::Red => self.overrides.danger_color,
+                _ => None,
+            };
+            if let Some(style) = override_style {
+                return style.foreground();
+            }
+            if let Some(colors) = self.palette.colors() {
+                return Style::new().fg(match color {
+                    Color::Green => rgb(colors[3]),
+                    Color::Yellow => rgb(colors[4]),
+                    Color::Magenta => rgb(colors[5]),
+                    Color::Red => rgb(colors[6]),
+                    Color::Cyan => rgb(colors[7]),
+                    Color::DarkGray => rgb(colors[8]),
+                    _ => color,
+                });
+            }
             Style::new().fg(match (self.palette, color) {
                 (Palette::Light, Color::Green) => Color::Rgb(22, 100, 61),
                 (Palette::Light, Color::Yellow) => Color::Rgb(122, 74, 17),
@@ -78,15 +155,32 @@ impl Theme {
     }
 
     fn base(self) -> Style {
-        match (self.color, self.palette) {
-            (true, Palette::Light) => Style::new()
-                .fg(Color::Rgb(27, 35, 49))
-                .bg(Color::Rgb(249, 250, 252)),
-            (true, Palette::Dark) => Style::new()
-                .fg(Color::Rgb(223, 231, 242))
-                .bg(Color::Rgb(19, 26, 39)),
-            _ => Style::new(),
+        if !self.color {
+            return Style::new();
         }
+        let base = if let Some(colors) = self.palette.colors() {
+            Style::new().fg(rgb(colors[1])).bg(rgb(colors[0]))
+        } else {
+            match (self.color, self.palette) {
+                (true, Palette::Light) => Style::new()
+                    .fg(Color::Rgb(27, 35, 49))
+                    .bg(Color::Rgb(249, 250, 252)),
+                (true, Palette::Dark) => Style::new()
+                    .fg(Color::Rgb(223, 231, 242))
+                    .bg(Color::Rgb(19, 26, 39)),
+                _ => Style::new(),
+            }
+        };
+        base.patch(
+            self.overrides
+                .foreground_color
+                .map_or_else(Style::new, Attributes::foreground),
+        )
+        .patch(
+            self.overrides
+                .background_color
+                .map_or_else(Style::new, Attributes::background),
+        )
     }
 
     fn risk(self, risk: Risk) -> Style {
@@ -108,13 +202,30 @@ impl Theme {
     /// The cursor row of the focused list.
     fn highlight(self) -> Style {
         if self.color {
-            Style::new()
+            let base = Style::new()
                 .bg(match self.palette {
                     Palette::Terminal => CURSOR_BACKGROUND,
                     Palette::Light => Color::Rgb(218, 230, 248),
                     Palette::Dark => Color::Rgb(42, 58, 84),
+                    _ => self
+                        .palette
+                        .colors()
+                        .map_or(CURSOR_BACKGROUND, |colors| rgb(colors[2])),
                 })
-                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::BOLD);
+            let selection = if let Some(foreground) = self.overrides.selected_line_fg_color {
+                Style {
+                    bg: base.bg,
+                    ..foreground.foreground()
+                }
+            } else {
+                base
+            };
+            selection.patch(
+                self.overrides
+                    .selected_line_bg_color
+                    .map_or_else(Style::new, Attributes::background),
+            )
         } else {
             Style::new().add_modifier(Modifier::REVERSED)
         }
@@ -126,11 +237,30 @@ impl Theme {
     }
 
     fn border(self, focused: bool) -> Style {
+        if self.color
+            && let Some(style) = if focused {
+                self.overrides.active_border_color
+            } else {
+                self.overrides.inactive_border_color
+            }
+        {
+            return style.foreground();
+        }
         match (focused, self.color) {
             (true, true) => self.fg(Color::Cyan).add_modifier(Modifier::BOLD),
             (true, false) => Style::new().add_modifier(Modifier::BOLD),
             (false, true) => self.fg(Color::DarkGray),
             (false, false) => Style::new(),
+        }
+    }
+
+    fn shortcut(self) -> Style {
+        if self.color
+            && let Some(style) = self.overrides.options_text_color
+        {
+            style.foreground()
+        } else {
+            self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
         }
     }
 }
@@ -546,10 +676,7 @@ fn key_hints(app: &App, width: u16, theme: Theme) -> Line<'static> {
             spans.push(Span::styled(divider, theme.fg(Color::DarkGray)));
         }
         spans.push(Span::raw(format!("{action} ")));
-        spans.push(Span::styled(
-            token,
-            theme.fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(token, theme.shortcut()));
         used += required;
     }
     Line::from(spans)

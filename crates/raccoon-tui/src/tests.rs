@@ -168,6 +168,7 @@ fn draw(app: &App, width: u16, height: u16, color: bool) -> Terminal<TestBackend
                 Theme {
                     color,
                     palette: ui::Palette::Terminal,
+                    overrides: crate::theme_config::Overrides::default(),
                 },
             );
         })

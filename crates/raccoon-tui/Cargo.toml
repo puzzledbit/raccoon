@@ -16,6 +16,8 @@ thiserror.workspace = true
 unicode-width = "0.2"
 
 serde_json.workspace = true
+serde.workspace = true
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 [dev-dependencies]
 insta = "1.49"
