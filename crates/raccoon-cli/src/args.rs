@@ -82,8 +82,8 @@ pub enum Command {
     /// Ask an AI model which items look safe to clean (advice only).
     ///
     /// Suggestions never change what the policy allows. The default backend is
-    /// the on-device Apple model; claude and codex send item metadata (paths
-    /// relative to home, sizes, ages) to that CLI's service.
+    /// the on-device Apple model. CLI adapters receive item metadata
+    /// such as paths relative to home, sizes and ages.
     Suggest(SuggestArgs),
     /// Scan and write a plan of items to remove.
     Plan(PlanArgs),
@@ -215,32 +215,13 @@ pub enum SelectMode {
     All,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum BackendArg {
-    Auto,
-    AppleFm,
-    Claude,
-    Codex,
-}
-
-impl From<BackendArg> for raccoon_core::config::AiBackend {
-    fn from(b: BackendArg) -> Self {
-        match b {
-            BackendArg::Auto => Self::Auto,
-            BackendArg::AppleFm => Self::AppleFm,
-            BackendArg::Claude => Self::Claude,
-            BackendArg::Codex => Self::Codex,
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 pub struct SuggestArgs {
     #[command(flatten)]
     pub scan: ScanArgs,
-    /// Which model to ask (default: ai.backend from the config).
-    #[arg(long, value_enum)]
-    pub backend: Option<BackendArg>,
+    /// auto, apple-fm, claude, codex, gemini, pi, or a configured adapter name.
+    #[arg(long)]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Args)]

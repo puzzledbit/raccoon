@@ -290,15 +290,15 @@ fn auto_never_picks_a_remote_backend() {
         Err(e) => assert!(matches!(e, AiError::NoBackend(Some(_)))),
     }
     assert!(matches!(
-        advisor_for(&config, Some(AiBackend::None)),
+        advisor_for(&config, Some(&AiBackend::None)),
         Err(AiError::NoBackend(None))
     ));
     assert!(
-        advisor_for(&config, Some(AiBackend::Claude))
+        advisor_for(&config, Some(&AiBackend::Claude))
             .unwrap()
             .remote()
     );
-    assert!(is_remote(AiBackend::Codex) && !is_remote(AiBackend::Auto));
+    assert!(is_remote(&AiBackend::Codex) && !is_remote(&AiBackend::Auto));
 }
 
 // --------------------------------------------- fake CLI processes ----

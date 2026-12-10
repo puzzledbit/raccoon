@@ -85,6 +85,23 @@ Set `RACCOON_THEME=light` or `RACCOON_THEME=dark` for a fixed palette. The defau
 | `apple-fm` (default via `auto`) | On your Mac (Apple Intelligence, macOS 26+) | Turn on Apple Intelligence |
 | `claude` | Anthropic, through your Claude Code login | `claude` on PATH; set `ai.backend = "claude"` |
 | `codex` | OpenAI, through your Codex login | `codex` on PATH; set `ai.backend = "codex"`. Refused while codex keeps command execution on (true of codex-cli 0.164.0) |
+| `gemini` | Google, through Gemini CLI | `gemini` on PATH and `GEMINI_API_KEY` in the environment |
+| `pi` | The provider selected by Pi | `pi` on PATH and the provider's API key in the environment. Use `ai.pi_model` to select a model, such as a `provider/model` ID. |
+
+Use `raccoon suggest --backend gemini` or `raccoon suggest --backend pi` in a terminal for a one-off run. Set `ai.backend` in the config to use the backend from the TUI. Gemini and Pi use temporary profiles, so provide credentials through your environment. `ai.gemini_model` optionally selects the Gemini model.
+
+To add another CLI, configure a trusted wrapper in your local config:
+
+```toml
+[ai]
+backend = "my-model"
+
+[ai.adapters.my-model]
+program = "/absolute/path/to/my-model-wrapper"
+args = ["--quiet"]
+```
+
+The wrapper reads a text prompt with the response schema and item metadata from stdin, then writes a single JSON response to stdout. It runs with your user permissions, in a temporary working directory, with the configured arguments passed literally. Configure only wrappers you trust to handle the metadata and disable any tools you do not want them to run. Custom adapters follow the same consent rules as remote providers.
 
 `auto` never picks a remote backend. Models see metadata only: the path (relative to home; the last two folder names with `ai.send_paths = "basename-only"` and for anything outside home), rule, risk, size, file count, age and git status, never file contents. Claude runs with every tool, MCP server and plugin disabled; codex runs in a read-only sandbox with its tools switched off, and is refused while it reports command execution still on. Both run from an empty temporary directory and can be cancelled with Esc in the TUI. The TUI asks before sending anything. Agents (no terminal) may use a remote backend only when your config selects it; `--backend claude` on an agent's command line is refused. Pick cheaper models with `ai.claude_model` / `ai.codex_model`.
 

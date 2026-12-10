@@ -51,7 +51,7 @@ pub enum RemoveMode {
     Trash,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AiBackend {
     /// On-device model when available, otherwise none.
@@ -60,7 +60,26 @@ pub enum AiBackend {
     AppleFm,
     Claude,
     Codex,
+    Gemini,
+    Pi,
     None,
+    #[serde(untagged)]
+    Custom(String),
+}
+
+impl From<String> for AiBackend {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "auto" => Self::Auto,
+            "apple-fm" => Self::AppleFm,
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "gemini" => Self::Gemini,
+            "pi" => Self::Pi,
+            "none" => Self::None,
+            _ => Self::Custom(name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -156,6 +175,20 @@ pub struct AiConfig {
     /// Model passed to `codex exec -m`; the CLI's default when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub adapters: std::collections::BTreeMap<String, AiAdapter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiAdapter {
+    pub program: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,8 +330,8 @@ default = "trash"
 [ai]
 # Suggestions only: AI never changes what the policy allows.
 # auto: the on-device Apple model when available, otherwise none.
-# claude / codex send item metadata (paths, sizes, ages) to that CLI's service.
-# auto | apple-fm | claude | codex | none
+# CLI adapters receive item metadata (paths, sizes, ages).
+# auto | apple-fm | claude | codex | gemini | pi | none | a name in ai.adapters
 backend = "auto"
 # What is sent as the path: home-relative or basename-only.
 send_paths = "home-relative"
@@ -306,6 +339,8 @@ send_paths = "home-relative"
 # plenty for this task and costs less.
 # claude_model = "haiku"
 # codex_model = "gpt-5-mini"
+# gemini_model = "your-gemini-model"
+# pi_model = "provider/model"
 "#;
 
 /// A remembered answer from per-directory mode.

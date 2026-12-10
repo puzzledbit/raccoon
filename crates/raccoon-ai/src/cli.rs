@@ -113,7 +113,14 @@ struct Run<'a> {
 }
 
 fn run(spec: &Run<'_>) -> Result<process::Output, AiError> {
-    let out = run_any_status(spec)?;
+    run_configured(spec, |_| {})
+}
+
+fn run_configured(
+    spec: &Run<'_>,
+    configure: impl FnOnce(&mut Command),
+) -> Result<process::Output, AiError> {
+    let out = run_any_status_with(spec, configure)?;
     if !out.status.success() {
         let text: String = failure_text(&out).chars().take(300).collect();
         return Err(AiError::Backend {
@@ -126,8 +133,16 @@ fn run(spec: &Run<'_>) -> Result<process::Output, AiError> {
 
 /// Runs the backend and returns its output whatever its exit status.
 fn run_any_status(spec: &Run<'_>) -> Result<process::Output, AiError> {
+    run_any_status_with(spec, |_| {})
+}
+
+fn run_any_status_with(
+    spec: &Run<'_>,
+    configure: impl FnOnce(&mut Command),
+) -> Result<process::Output, AiError> {
     let mut cmd = Command::new(spec.program);
     cmd.args(&spec.args).current_dir(spec.cwd);
+    configure(&mut cmd);
     let limits = Limits {
         timeout: spec.timeout,
         max_output: MAX_OUTPUT,
@@ -142,6 +157,275 @@ fn run_any_status(spec: &Run<'_>) -> Result<process::Output, AiError> {
         },
     })?;
     Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdapterKind {
+    Gemini,
+    Pi,
+    Custom,
+}
+
+pub(crate) struct CliAdapter {
+    kind: AdapterKind,
+    program: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl CliAdapter {
+    pub(crate) fn builtin(kind: AdapterKind, model: Option<&str>) -> Self {
+        let (program, flags): (&str, &[&str]) = match kind {
+            AdapterKind::Gemini => (
+                "gemini",
+                &[
+                    "--output-format",
+                    "json",
+                    "--approval-mode",
+                    "plan",
+                    "--admin-policy",
+                    "deny-tools.toml",
+                    "--prompt",
+                    "Answer the request supplied on stdin.",
+                ],
+            ),
+            AdapterKind::Pi => (
+                "pi",
+                &[
+                    "--print",
+                    "--no-session",
+                    "--no-tools",
+                    "--no-extensions",
+                    "--no-skills",
+                    "--no-prompt-templates",
+                    "--no-themes",
+                    "--no-context-files",
+                ],
+            ),
+            AdapterKind::Custom => unreachable!("custom adapters have an explicit program"),
+        };
+        let mut args: Vec<_> = flags.iter().map(OsString::from).collect();
+        if let Some(model) = model {
+            args.extend([OsString::from("--model"), OsString::from(model)]);
+        }
+        Self {
+            kind,
+            program: program.into(),
+            args,
+        }
+    }
+
+    pub(crate) fn custom(config: &raccoon_core::config::AiAdapter) -> Self {
+        Self {
+            kind: AdapterKind::Custom,
+            program: config.program.clone(),
+            args: config.args.iter().map(OsString::from).collect(),
+        }
+    }
+
+    fn prepare(&self, cwd: &Path) -> Result<(), AiError> {
+        if self.kind != AdapterKind::Gemini {
+            return Ok(());
+        }
+        let prepare = || -> std::io::Result<()> {
+            let home = cwd.join(".gemini");
+            std::fs::create_dir(&home)?;
+            std::fs::write(
+                home.join("settings.json"),
+                r#"{"security":{"auth":{"selectedType":"gemini-api-key"},"disableYoloMode":true},"hooksConfig":{"enabled":false}}"#,
+            )?;
+            std::fs::write(
+                cwd.join("deny-tools.toml"),
+                "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n",
+            )
+        };
+        prepare().map_err(|error| AiError::Backend {
+            backend: self.name(),
+            message: format!("cannot prepare isolated Gemini profile: {error}"),
+        })
+    }
+}
+
+impl Advisor for CliAdapter {
+    fn name(&self) -> &'static str {
+        match self.kind {
+            AdapterKind::Gemini => "gemini",
+            AdapterKind::Pi => "pi",
+            AdapterKind::Custom => "custom-cli",
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        match self.kind {
+            AdapterKind::Gemini => "Google",
+            AdapterKind::Pi => "the configured Pi model provider",
+            AdapterKind::Custom => "your configured command and its model provider",
+        }
+    }
+
+    fn remote(&self) -> bool {
+        true
+    }
+    fn max_items(&self) -> usize {
+        MAX_ITEMS
+    }
+    fn availability(&self) -> Availability {
+        if self.kind == AdapterKind::Custom
+            && !self.program.is_absolute()
+            && self.program.parent() != Some(Path::new(""))
+        {
+            return Availability::Unavailable(
+                "use an absolute executable path or a command on PATH".into(),
+            );
+        }
+        match availability(&self.program) {
+            Availability::Available
+                if self.kind == AdapterKind::Gemini
+                    && std::env::var_os("GEMINI_API_KEY").is_none_or(|key| key.is_empty()) =>
+            {
+                Availability::Unavailable("set GEMINI_API_KEY in Raccoon's environment".into())
+            }
+            status => status,
+        }
+    }
+
+    fn ask(&self, instructions: &str, items: &str, cancel: &AtomicBool) -> Result<String, AiError> {
+        let backend = self.name();
+        let cwd = scratch(backend)?;
+        let program = locate(&self.program)
+            .and_then(|path| std::path::absolute(path).ok())
+            .ok_or_else(|| AiError::Unavailable {
+                backend,
+                reason: "executable not found; check PATH and permissions".into(),
+            })?;
+        self.prepare(cwd.path())?;
+        // Gemini also processes @ references in headless input. Escape literal
+        // @ characters in the JSON so filenames cannot trigger expansion.
+        let items = if self.kind == AdapterKind::Gemini {
+            std::borrow::Cow::Owned(items.replace('@', "\\u0040"))
+        } else {
+            std::borrow::Cow::Borrowed(items)
+        };
+        let request = format!(
+            "{instructions}\nReturn only JSON matching this schema:\n{}",
+            response_schema()
+        );
+        let spec = Run {
+            backend,
+            program: &program,
+            args: self.args.clone(),
+            stdin: prompt(&request, &items),
+            cwd: cwd.path(),
+            timeout: TIMEOUT,
+            cancel,
+            hint: match self.kind {
+                AdapterKind::Gemini => "check Gemini CLI and GEMINI_API_KEY",
+                AdapterKind::Pi => "check Pi and your provider API key",
+                AdapterKind::Custom => "check the configured adapter command",
+            },
+        };
+        let out = run_configured(&spec, |cmd| match self.kind {
+            AdapterKind::Gemini => {
+                cmd.env("GEMINI_CLI_HOME", cwd.path());
+            }
+            AdapterKind::Pi => {
+                cmd.env("PI_CODING_AGENT_DIR", cwd.path());
+            }
+            AdapterKind::Custom => {}
+        })?;
+        if self.kind == AdapterKind::Gemini {
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&out.stdout).map_err(|error| AiError::BadAnswer {
+                    backend,
+                    message: error.to_string(),
+                })?;
+            return envelope["response"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| AiError::BadAnswer {
+                    backend,
+                    message: "missing Gemini response field".into(),
+                });
+        }
+        String::from_utf8(out.stdout).map_err(|error| AiError::BadAnswer {
+            backend,
+            message: error.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    fn fixture(body: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock");
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn gemini_blocks_tools_and_escapes_path_expansion() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$GEMINI_CLI_HOME" -ef .
+            test -f .gemini/settings.json
+            test "$3 $4 $5 $6" = '--approval-mode plan --admin-policy deny-tools.toml'
+            grep -q 'decision = "deny"' deny-tools.toml
+            payload=$(cat)
+            case "$payload" in *'\u0040private'*) ;; *) exit 1 ;; esac
+            printf '%s' '{"response":"{\"suggestions\":[]}"}'
+        "#,
+        );
+        let mut adapter = CliAdapter::builtin(AdapterKind::Gemini, None);
+        adapter.program = program;
+        let result = adapter
+            .ask("Test", r#"["@private"]"#, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(result, r#"{"suggestions":[]}"#);
+    }
+
+    #[test]
+    fn pi_uses_an_isolated_non_persistent_tool_free_session() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$PI_CODING_AGENT_DIR" -ef .
+            test "$1 $2 $3 $4" = '--print --no-session --no-tools --no-extensions'
+            test "$8 $9 ${10}" = '--no-context-files --model test/model'
+            cat >/dev/null
+            printf '%s' '{"suggestions":[]}'
+        "#,
+        );
+        let mut adapter = CliAdapter::builtin(AdapterKind::Pi, Some("test/model"));
+        adapter.program = program;
+        assert_eq!(
+            adapter.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
+            r#"{"suggestions":[]}"#
+        );
+    }
+
+    #[test]
+    fn configured_adapter_uses_literal_arguments_and_stdin() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$1" = 'two words; literal'
+            grep -q 'Items (JSON):'
+            printf '%s' '{"suggestions":[]}'
+        "#,
+        );
+        let input = format!(
+            "[ai]\nbackend = 'fixture'\n[ai.adapters.fixture]\nprogram = {:?}\nargs = ['two words; literal']",
+            program.to_str().unwrap(),
+        );
+        let config = raccoon_core::Config::parse(&input).unwrap();
+        let advisor = crate::advisor_for(&config.ai, None).unwrap();
+        assert!(advisor.remote());
+        assert_eq!(
+            advisor.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
+            r#"{"suggestions":[]}"#
+        );
+    }
 }
 
 fn scratch(backend: &'static str) -> Result<tempfile::TempDir, AiError> {

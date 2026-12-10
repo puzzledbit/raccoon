@@ -466,12 +466,15 @@ fn explore_cmd(
 /// The advisor for this call, enforcing who may send data off the machine.
 fn choose_advisor(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Box<dyn raccoon_ai::Advisor>> {
     let config = &ctx.session.config.ai;
-    let choice = args.backend.map(raccoon_core::config::AiBackend::from);
+    let choice = args
+        .backend
+        .clone()
+        .map(raccoon_core::config::AiBackend::from);
     // Agents may send data off the machine only where the user configured
     // it; a flag on their own command line is not consent.
-    if let Some(backend) = choice
+    if let Some(backend) = &choice
         && raccoon_ai::is_remote(backend)
-        && backend != config.backend
+        && *backend != config.backend
         && !io::stdin().is_terminal()
     {
         return Err(SessionError::NotHuman(
@@ -479,7 +482,7 @@ fn choose_advisor(ctx: &Ctx, args: &SuggestArgs) -> anyhow::Result<Box<dyn racco
         )
         .into());
     }
-    let advisor = raccoon_ai::advisor_for(config, choice)?;
+    let advisor = raccoon_ai::advisor_for(config, choice.as_ref())?;
     if let raccoon_ai::Availability::Unavailable(reason) = advisor.availability() {
         return Err(raccoon_ai::AiError::Unavailable {
             backend: advisor.name(),

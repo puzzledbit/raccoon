@@ -166,7 +166,7 @@ pub enum AiError {
         reason: String,
     },
     #[error(
-        "no AI backend is available{}; the user can choose one with ai.backend (apple-fm, claude or codex) in raccoon's config",
+        "no AI backend is available{}; choose a backend with ai.backend in raccoon's config",
         .0.as_ref().map(|r| format!(" (the on-device model: {r})")).unwrap_or_default()
     )]
     NoBackend(Option<String>),
@@ -251,12 +251,33 @@ pub trait Advisor: Send + Sync {
 /// service requires choosing it explicitly.
 pub fn advisor_for(
     config: &AiConfig,
-    choice: Option<AiBackend>,
+    choice: Option<&AiBackend>,
 ) -> Result<Box<dyn Advisor>, AiError> {
-    match choice.unwrap_or(config.backend) {
+    use cli::{AdapterKind, CliAdapter};
+    match choice.unwrap_or(&config.backend) {
         AiBackend::None => Err(AiError::NoBackend(None)),
         AiBackend::Claude => Ok(Box::new(ClaudeCli::new(config.claude_model.clone()))),
         AiBackend::Codex => Ok(Box::new(CodexCli::new(config.codex_model.clone()))),
+        AiBackend::Gemini => Ok(Box::new(CliAdapter::builtin(
+            AdapterKind::Gemini,
+            config.gemini_model.as_deref(),
+        ))),
+        AiBackend::Pi => Ok(Box::new(CliAdapter::builtin(
+            AdapterKind::Pi,
+            config.pi_model.as_deref(),
+        ))),
+        AiBackend::Custom(name) => config.adapters.get(name).map_or_else(
+            || {
+                Err(AiError::Unavailable {
+                    backend: "custom-cli",
+                    reason: format!(
+                        "no adapter named {:?} in ai.adapters",
+                        raccoon_core::util::sanitize_display(name)
+                    ),
+                })
+            },
+            |adapter| Ok(Box::new(CliAdapter::custom(adapter)) as Box<dyn Advisor>),
+        ),
         AiBackend::AppleFm => Ok(Box::new(AppleFm)),
         AiBackend::Auto => match AppleFm.availability() {
             Availability::Available => Ok(Box::new(AppleFm)),
@@ -266,8 +287,11 @@ pub fn advisor_for(
 }
 
 /// Whether `backend` sends data off this machine.
-pub const fn is_remote(backend: AiBackend) -> bool {
-    matches!(backend, AiBackend::Claude | AiBackend::Codex)
+pub const fn is_remote(backend: &AiBackend) -> bool {
+    !matches!(
+        backend,
+        AiBackend::Auto | AiBackend::AppleFm | AiBackend::None
+    )
 }
 
 pub const INSTRUCTIONS: &str = "\
