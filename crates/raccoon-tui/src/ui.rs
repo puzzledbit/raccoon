@@ -803,7 +803,14 @@ fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .areas(area);
         (l, m, d)
     } else {
-        let details_height = (area.height / 3).clamp(7, 12);
+        let extra_path_rows = app.current().map_or(0, |row| {
+            let width = usize::from(area.width.saturating_sub(2)).max(1);
+            app.show(&row.item.path).width().saturating_sub(1) / width
+        });
+        let details_height = (area.height / 3)
+            .clamp(7, 12)
+            .saturating_add(u16::try_from(extra_path_rows).unwrap_or(u16::MAX))
+            .min(area.height.saturating_sub(6));
         let [top, d] =
             Layout::vertical([Constraint::Min(6), Constraint::Length(details_height)]).areas(area);
         let [l, m] = Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).areas(top);
@@ -1202,7 +1209,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
         .current_decision()
         .filter(|d| d.trace.len() > 1 && d.action == row.action && d.reason() == row.reason);
     let source = trace.and_then(|d| d.trace.last()).map(|step| step.source);
-    let mut lines = vec![Line::from(tail(&app.show(&item.path), width))];
+    let mut lines = vec![Line::from(app.show(&item.path))];
     lines.extend(action_summary(row, source, theme, width, narrow));
     // Right under the decision it advises on, one line on narrow layouts so
     // it never pushes the facts out of view.

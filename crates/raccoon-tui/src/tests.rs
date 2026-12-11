@@ -217,13 +217,21 @@ fn selection_and_two_group_confirm_snapshots() {
 }
 
 #[test]
-fn long_and_wide_paths_are_shortened_from_the_left() {
+fn long_and_wide_paths_wrap_in_details_and_shorten_in_lists() {
     let deep = format!(
-        "{}/package.json",
+        "workspace-prefix/{}/package.json",
         "very-long-directory-name/".repeat(8) + "ウェブアプリ🦝"
     );
     let modules = deep.replace("package.json", "node_modules/x.js");
     let mut f = fixture_with(&[(&deep, 10), (&modules, 400_000)]);
+    for (width, height) in [(80, 24), (160, 48)] {
+        let screen = render(&f.app, width, height);
+        assert!(screen.contains("~/workspace-prefix/"), "{screen}");
+        assert!(screen.contains("ウェブアプリ"), "{screen}");
+        assert!(screen.contains("node_modules"), "{screen}");
+        assert!(screen.contains("Action:"), "{screen}");
+        assert!(screen.contains("would be deleted permanently"), "{screen}");
+    }
     snapshot("long_paths", &f.app);
     keys(&mut f.app, "ad");
     snapshot("long_paths_confirm", &f.app);
