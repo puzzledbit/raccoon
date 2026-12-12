@@ -1,0 +1,64 @@
+name: Release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact commit SHA to package
+        required: true
+        type: string
+      macos:
+        description: Also build and test on the macOS hosted runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.macos && '[{"os":"ubuntu-latest","platform":"linux-x86_64"},{"os":"macos-26","platform":"macos-arm64"}]' || '[{"os":"ubuntu-latest","platform":"linux-x86_64"}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - name: Validate revision
+        env:
+          REVISION: ${{ inputs.revision }}
+        shell: bash
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Build and test
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --workspace --no-default-features
+          cargo +stable test --locked --workspace
+          cargo +stable build --locked --release -p raccoon-cli
+      - name: Package and checksum
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          REVISION: ${{ inputs.revision }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(uname -m)" = "${PLATFORM#*-}"
+          read -r app version <<< "$(target/release/raccoon --version)"
+          test "$app" = raccoon
+          name="raccoon-$version-$PLATFORM"
+          mkdir -p dist
+          tar -czf "dist/$name.tar.gz" -C target/release raccoon
+          cd dist
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          shasum -a 256 -c "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raccoon-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
