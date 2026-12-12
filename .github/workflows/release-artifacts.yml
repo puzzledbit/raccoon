@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.macos && '[{"os":"ubuntu-latest","platform":"linux-x86_64"},{"os":"macos-26","platform":"macos-arm64"}]' || '[{"os":"ubuntu-latest","platform":"linux-x86_64"}]') }}
+        include: ${{ fromJSON(format('[{{"os":"ubuntu-24.04","platform":"linux-x86_64","arch":"x86_64"}},{{"os":"ubuntu-24.04-arm","platform":"linux-arm64","arch":"aarch64"}}{0}]', inputs.macos && ',{"os":"macos-26","platform":"macos-arm64","arch":"arm64"}' || '')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -44,21 +44,80 @@ jobs:
       - name: Package and checksum
         env:
           PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
           REVISION: ${{ inputs.revision }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
-          test "$(uname -m)" = "${PLATFORM#*-}"
+          test "$(uname -m)" = "$ARCH"
           read -r app version <<< "$(target/release/raccoon --version)"
           test "$app" = raccoon
           name="raccoon-$version-$PLATFORM"
           mkdir -p dist
-          tar -czf "dist/$name.tar.gz" -C target/release raccoon
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" LICENSE-MIT LICENSE-APACHE \
+            -C target/release raccoon
           cd dist
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           shasum -a 256 -c "$name.tar.gz.sha256"
+      - name: Build and clean-install Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev
+          bash scripts/build-deb.sh target/release/raccoon dist
+          expected="$(target/release/raccoon --version)"
+          for image in ubuntu:24.04 debian:trixie-slim; do
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -euxc '
+              apt-get update
+              apt-get install -y --no-install-recommends /dist/*.deb
+              test "$(raccoon --version)" = "$1"
+              install -d -o nobody /tmp/raccoon-home
+              runuser -u nobody -- env HOME=/tmp/raccoon-home raccoon explore /usr/share/doc/raccoon
+            ' sh "$expected"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: raccoon-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
+
+  apt:
+    name: Verify signed APT repository (${{ matrix.os }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: raccoon-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Sign with a temporary key and install through APT
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils dpkg-dev
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill all; rm -rf -- "$GNUPGHOME"' EXIT
+          gpg --batch --passphrase "" --quick-generate-key 'Raccoon CI <ci@example.invalid>' ed25519 sign 1d
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+          version=$(dpkg-deb -f dist/*_"$(dpkg --print-architecture)".deb Version)
+          bash scripts/build-apt-repo.sh "$version" dist apt-repo "$fingerprint"
+          docker run --rm -v "$PWD/apt-repo:/raccoon-repo:ro" ubuntu:24.04 sh -euxc '
+            printf "%s\n" "deb [signed-by=/raccoon-repo/raccoon.gpg] file:/raccoon-repo stable main" > /etc/apt/sources.list.d/raccoon.list
+            apt-get update
+            apt-get install -y --no-install-recommends raccoon
+            test "$(raccoon --version)" = "raccoon $1"
+            install -d -o nobody /tmp/raccoon-home
+            runuser -u nobody -- env HOME=/tmp/raccoon-home raccoon explore /usr/share/doc/raccoon
+          ' sh "$version"

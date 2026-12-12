@@ -16,13 +16,17 @@ raccoon finds reclaimable space (build artifacts, package manager and tool cache
 
 ## Install
 
-Rust 1.89 or newer. Clone the repository, then from its root:
+Get the latest version from [GitHub Releases](https://github.com/puzzledbit/raccoon/releases). When a release includes prebuilt archives, see [supported platforms and checksum verification](docs/distribution.md).
+
+See the [distribution guide](docs/distribution.md) for Homebrew, Cargo and APT availability.
+
+To build from source, install Rust 1.89 or newer, check out the release tag, and run from the repository root:
 
 ```bash
 cargo install --locked --path crates/raccoon-cli
 ```
 
-This puts `raccoon` in `~/.cargo/bin`, which must be on your `PATH` (agents start it by name too). Prebuilt binaries and Homebrew are not available yet.
+This puts `raccoon` in `~/.cargo/bin`, which must be on your `PATH` (agents start it by name too). Homebrew tap installation will be available after the release archives and tap are published.
 
 The default build on Apple silicon includes on-device AI and needs the macOS 26 SDK (Xcode 26) to build; the binary still runs on older macOS. Without that SDK, or to leave the feature out, add `--no-default-features`.
 

@@ -11,6 +11,19 @@ readme = "../../README.md"
 keywords = ["disk", "cleanup", "cache", "cli", "mcp"]
 categories = ["command-line-utilities", "filesystem"]
 
+[package.metadata.binstall]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/raccoon-{ version }-linux-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/raccoon-{ version }-linux-arm64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/raccoon-{ version }-macos-arm64.tar.gz"
+
 [features]
 default = ["apple-fm", "web"]
 # `raccoon web`: the TUI's views in a browser, on 127.0.0.1 only.
