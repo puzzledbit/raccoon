@@ -1,24 +1,24 @@
 # raccoon
 
-Fast disk cleanup for developers, safe for humans and AI agents.
+See what takes up disk space and what Raccoon would delete before you clean.
 
 [![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-31537d)](#install)
 [![Rust 1.89 or newer](https://img.shields.io/badge/Rust-1.89%2B-8e4f34)](#install)
 [![GitHub releases](https://img.shields.io/badge/GitHub-Releases-44546f)](https://github.com/puzzledbit/raccoon/releases)
 
-raccoon finds reclaimable space (build artifacts, package manager and tool caches, model downloads), labels each item with a risk class, and only removes what your policy allows. It is a single Rust binary for macOS and Linux.
+Raccoon finds reclaimable space in build artifacts, package manager caches, and model downloads. It labels each item with a risk and shows what your policy allows. It runs on macOS and Linux.
+
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
 ## Demo
 
-[![Raccoon Clean view showing sample Node.js, Python, and Rust projects](docs/media/raccoon-clean.png)](docs/media/raccoon-demo.mp4)
+![Raccoon walkthrough showing cleanup review, Explore, AI suggestions, duplicate detection, History restore, and CLI commands](docs/media/raccoon-demo.gif)
 
-[Watch the 16-second demo](docs/media/raccoon-demo.mp4) to see a scan, a cleanup selection review, and Explore. The terminal was recorded with synthetic projects in an isolated home.
+The walkthrough uses synthetic Node.js, Python, and Rust projects. A local demo adapter supplies the AI suggestions.
 
 ## Install
 
-Get the latest version from [GitHub Releases](https://github.com/puzzledbit/raccoon/releases). When a release includes prebuilt archives, see [supported platforms and checksum verification](docs/distribution.md).
-
-See the [distribution guide](docs/distribution.md) for Homebrew, Cargo and APT availability.
+Get the latest version from [GitHub Releases](https://github.com/puzzledbit/raccoon/releases). The [distribution guide](docs/distribution.md) covers supported platforms, checksum verification, and Homebrew, Cargo, and APT availability.
 
 To build from source, install Rust 1.89 or newer, check out the release tag, and run from the repository root:
 
@@ -26,20 +26,28 @@ To build from source, install Rust 1.89 or newer, check out the release tag, and
 cargo install --locked --path crates/raccoon-cli
 ```
 
-This puts `raccoon` in `~/.cargo/bin`, which must be on your `PATH` (agents start it by name too). Homebrew tap installation will be available after the release archives and tap are published.
+Add `~/.cargo/bin` to your `PATH` if your shell cannot find `raccoon`.
 
 The default build on Apple silicon includes on-device AI and needs the macOS 26 SDK (Xcode 26) to build; the binary still runs on older macOS. Without that SDK, or to leave the feature out, add `--no-default-features`.
 
 ## Quick start
 
-```sh
-raccoon                      # interactive terminal UI
+Start with a read-only look at the current folder:
 
-raccoon scan                 # what can be cleaned, and what the policy would do
-raccoon plan                 # write a plan with the items the policy allows without asking
-raccoon apply <plan.json>    # review and apply it
-raccoon restore              # put trashed items back
+```sh
+raccoon explore .            # see what takes up space
+raccoon scan .               # preview cleanup candidates
+raccoon                      # open the interactive terminal UI
 ```
+
+When you're ready to clean, create a plan for the current folder and review it before applying:
+
+```sh
+raccoon plan .
+raccoon apply path/to/plan.json
+```
+
+Use `raccoon history` to inspect past operations and `raccoon restore` to recover items moved to Trash.
 
 `--json` on any command prints a machine-readable `raccoon.v1` document; see [docs/cli-json.md](docs/cli-json.md).
 
