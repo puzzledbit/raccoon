@@ -2,9 +2,17 @@
 
 Fast disk cleanup for developers, safe for humans and AI agents.
 
+[![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-31537d)](#install)
+[![Rust 1.89 or newer](https://img.shields.io/badge/Rust-1.89%2B-8e4f34)](#install)
+[![GitHub releases](https://img.shields.io/badge/GitHub-Releases-44546f)](https://github.com/puzzledbit/raccoon/releases)
+
 raccoon finds reclaimable space (build artifacts, package manager and tool caches, model downloads), labels each item with a risk class, and only removes what your policy allows. It is a single Rust binary for macOS and Linux.
 
-> Status: early development. Done: core engine, CLI, terminal UI, web UI, AI suggestions, MCP server.
+## Demo
+
+[![Raccoon Clean view showing sample Node.js, Python, and Rust projects](docs/media/raccoon-clean.png)](docs/media/raccoon-demo.mp4)
+
+[Watch the 16-second demo](docs/media/raccoon-demo.mp4) to see a scan, a cleanup selection review, and Explore. The terminal was recorded with synthetic projects in an isolated home.
 
 ## Install
 
