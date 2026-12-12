@@ -325,7 +325,9 @@ impl Advisor for CliAdapter {
         };
         let out = run_configured(&spec, |cmd| match self.kind {
             AdapterKind::Gemini => {
-                cmd.env("GEMINI_CLI_HOME", cwd.path());
+                // Raccoon owns this fresh directory and supplies its tool policy.
+                cmd.env("GEMINI_CLI_HOME", cwd.path())
+                    .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
             }
             AdapterKind::Pi => {
                 cmd.env("PI_CODING_AGENT_DIR", cwd.path());
@@ -370,6 +372,7 @@ mod adapter_tests {
         let (_dir, program) = fixture(
             r#"
             test "$GEMINI_CLI_HOME" -ef .
+            test "$GEMINI_CLI_TRUST_WORKSPACE" = true
             test -f .gemini/settings.json
             test "$3 $4 $5 $6" = '--approval-mode plan --admin-policy deny-tools.toml'
             grep -q 'decision = "deny"' deny-tools.toml
