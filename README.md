@@ -70,6 +70,8 @@ Run `raccoon` (or `raccoon tui [ROOTS…]`) in a terminal. It has five views, sw
 
 Use Shift+Up/Down to extend the selection, `S` to review it, and `I` to toggle details. Set `RACCOON_MOUSE=1` for wheel scrolling and tab clicks. Press `?` for all keys and `/` within Help to search. In Pending and History, `/` filters the list and Escape clears the filter. The TUI always acts as a human, so it only starts on an interactive terminal. Colors are decoration only: every risk and action is also written out, and `NO_COLOR` is respected.
 
+In Clean, `i` opens the full absolute path with scrolling and `y` copies it. In Duplicates, highlight a copy to see its modification time, press Space to mark the one to keep, and press `e` to copy the other paths from reviewed groups as a JSON list. Duplicate review is read-only. If a scan reports partial coverage, choose a smaller folder in Explore and scan again.
+
 ### TUI styling
 
 Create `~/.config/raccoon/config.yaml` (or `$XDG_CONFIG_HOME/raccoon/config.yaml`) and restart Raccoon:

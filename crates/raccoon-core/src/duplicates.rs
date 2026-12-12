@@ -19,6 +19,8 @@ const CHUNK: usize = 8192;
 pub struct Group {
     pub logical_bytes: u64,
     pub paths: Vec<PathBuf>,
+    /// Modification times in the same order as paths.
+    pub modified: Vec<i64>,
     /// Allocation reported for copies other than the first. Shared blocks
     /// and links outside the scan may reduce actual savings.
     pub extra_allocated_bytes: u64,
@@ -27,7 +29,27 @@ pub struct Group {
 #[derive(Debug, Default)]
 pub struct Report {
     pub groups: Vec<Group>,
-    pub incomplete: bool,
+    pub considered: usize,
+    pub bytes_read: u64,
+    pub candidate_limit: bool,
+    pub read_limit: bool,
+    pub unavailable: bool,
+}
+
+impl Report {
+    pub const fn incomplete(&self) -> bool {
+        self.candidate_limit || self.read_limit || self.unavailable
+    }
+
+    pub fn limits(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.candidate_limit, "25,000-file limit"),
+            (self.read_limit, "8 GiB read limit"),
+            (self.unavailable, "unavailable or changed files"),
+        ]
+        .into_iter()
+        .filter_map(|(hit, label)| hit.then_some(label))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +147,8 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 struct Reader<'a> {
     remaining: u64,
     cancel: &'a AtomicBool,
+    bytes_read: u64,
+    limit_hit: bool,
 }
 
 impl Reader<'_> {
@@ -135,9 +159,23 @@ impl Reader<'_> {
             .checked_sub(buffer.len() as u64)
             .ok_or_else(|| {
                 self.remaining = 0;
+                self.limit_hit = true;
                 io::Error::other("duplicate scan hit its read budget")
             })?;
-        file.read_exact(buffer)
+        let mut rest = buffer;
+        while !rest.is_empty() {
+            check_cancelled(self.cancel)?;
+            match file.read(rest) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => {
+                    self.bytes_read += count as u64;
+                    rest = &mut rest[count..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn hash(&mut self, candidate: &Candidate) -> io::Result<[u8; 32]> {
@@ -185,7 +223,9 @@ pub fn discover(
     let device = fsat::key(&fstat(&root_fd)?).0;
     let listing = explore::largest_files(root, None, MAX_CANDIDATES, cancel)?;
     let mut report = Report {
-        incomplete: listing.incomplete || listing.total_files > MAX_CANDIDATES,
+        considered: listing.entries.len(),
+        candidate_limit: listing.total_files > MAX_CANDIDATES,
+        unavailable: listing.incomplete,
         ..Report::default()
     };
     let mut seen = HashSet::new();
@@ -202,16 +242,18 @@ pub fn discover(
                 }
             }
             Ok(_) => {}
-            Err(_) => report.incomplete = true,
+            Err(_) => report.unavailable = true,
         }
     }
     let mut reader = Reader {
         remaining: READ_BUDGET,
         cancel,
+        bytes_read: 0,
+        limit_hit: false,
     };
     for (logical_bytes, candidates) in by_size.into_iter().rev() {
         if reader.remaining == 0 {
-            report.incomplete = true;
+            reader.limit_hit = true;
             break;
         }
         if candidates.len() < 2 {
@@ -220,8 +262,11 @@ pub fn discover(
         let mut groups = BTreeMap::<_, Vec<Vec<Candidate>>>::new();
         for candidate in candidates {
             check_cancelled(cancel)?;
+            if reader.limit_hit {
+                break;
+            }
             let Ok(hash) = reader.hash(&candidate) else {
-                report.incomplete = true;
+                report.unavailable |= !reader.limit_hit;
                 continue;
             };
             progress.fetch_add(1, Ordering::Relaxed);
@@ -234,7 +279,7 @@ pub fn discover(
                         break;
                     }
                     Ok(false) => {}
-                    Err(_) => report.incomplete = true,
+                    Err(_) => report.unavailable |= !reader.limit_hit,
                 }
             }
             if let Some(index) = matched {
@@ -247,13 +292,17 @@ pub fn discover(
             group.retain(|candidate| {
                 let valid = inspect(&candidate.path, device)
                     .is_ok_and(|current| current.stamp == candidate.stamp);
-                report.incomplete |= !valid;
+                report.unavailable |= !valid;
                 valid
             });
             if group.len() > 1 {
                 group.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                 report.groups.push(Group {
                     logical_bytes,
+                    modified: group
+                        .iter()
+                        .map(|item| i64::try_from(item.stamp.modified.0).unwrap_or_default())
+                        .collect(),
                     extra_allocated_bytes: group
                         .iter()
                         .skip(1)
@@ -266,6 +315,8 @@ pub fn discover(
     }
     check_cancelled(cancel)?;
     explore::open_directory(root, Some(identity))?;
+    report.bytes_read = reader.bytes_read;
+    report.read_limit = reader.limit_hit;
     Ok(report)
 }
 
@@ -285,7 +336,7 @@ mod tests {
         fs::hard_link(root.join("a"), root.join("alias")).unwrap();
         symlink(root.join("a"), root.join("link")).unwrap();
         let report = discover(&root, 1, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
-        assert!(!report.incomplete);
+        assert!(!report.incomplete());
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].logical_bytes, 9);
         assert_eq!(report.groups[0].paths.len(), 2);

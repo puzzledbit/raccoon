@@ -206,6 +206,20 @@ fn clean_view_snapshots() {
 }
 
 #[test]
+fn clean_can_open_and_copy_the_absolute_path() {
+    let mut f = fixture();
+    let path = f.app.current().unwrap().item.path.clone();
+    assert_eq!(key(&mut f.app, KeyCode::Char('i')), Effect::None);
+    assert!(render(&f.app, 120, 24).contains("Full path"));
+    assert_eq!(
+        key(&mut f.app, KeyCode::Char('y')),
+        Effect::CopyPath(path.clone())
+    );
+    key(&mut f.app, KeyCode::Esc);
+    assert_eq!(key(&mut f.app, KeyCode::Char('y')), Effect::CopyPath(path));
+}
+
+#[test]
 fn selection_and_two_group_confirm_snapshots() {
     let mut f = fixture();
     keys(&mut f.app, "a");

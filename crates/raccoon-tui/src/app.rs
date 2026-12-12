@@ -162,6 +162,10 @@ impl Confirm {
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
+    FullPath {
+        path: PathBuf,
+        offset: usize,
+    },
     HelpSearch(String),
     Location {
         text: String,
@@ -191,6 +195,7 @@ pub enum Effect {
     CancelScan,
     Explore(PathBuf),
     CopyPath(PathBuf),
+    CopyDuplicateExport(String),
     RevealPath(PathBuf),
     JumpPath(PathBuf),
     VolumeUsage(PathBuf),
@@ -798,14 +803,26 @@ impl App {
                     state.cursor += 1;
                 }
             }
-            KeyCode::Char('y' | 'v') => {
-                if let Some((_, path)) = state.paths().nth(state.cursor) {
-                    return if key.code == KeyCode::Char('y') {
-                        Effect::CopyPath(path.clone())
-                    } else {
-                        Effect::RevealPath(path.clone())
-                    };
+            KeyCode::Char('i' | 'y' | 'v') => {
+                if let Some((_, path, _)) = state.paths().nth(state.cursor) {
+                    match key.code {
+                        KeyCode::Char('y') => return Effect::CopyPath(path.clone()),
+                        KeyCode::Char('v') => return Effect::RevealPath(path.clone()),
+                        _ => {
+                            self.modal = Some(Modal::FullPath {
+                                path: path.clone(),
+                                offset: 0,
+                            });
+                        }
+                    }
                 }
+            }
+            KeyCode::Char(' ') => state.mark_keep(),
+            KeyCode::Char('e') => {
+                if let Some(text) = state.export() {
+                    return Effect::CopyDuplicateExport(text);
+                }
+                self.set_status("Mark a copy to keep before exporting.");
             }
             _ => {}
         }
@@ -867,6 +884,9 @@ impl App {
                     cursor,
                 });
             }
+            Modal::FullPath { path, offset } => {
+                return self.on_full_path_key(path, offset, key.code);
+            }
             Modal::Help if key.code == KeyCode::Char('/') => {
                 self.modal = Some(Modal::HelpSearch(String::new()));
             }
@@ -927,6 +947,32 @@ impl App {
         Effect::None
     }
 
+    fn on_full_path_key(&mut self, path: PathBuf, offset: usize, key: KeyCode) -> Effect {
+        let last = crate::ui::full_path_rows(&path).len().saturating_sub(1);
+        let next = match key {
+            KeyCode::Esc => return Effect::None,
+            KeyCode::Char('y') => {
+                self.modal = Some(Modal::FullPath {
+                    path: path.clone(),
+                    offset,
+                });
+                return Effect::CopyPath(path);
+            }
+            KeyCode::Up => offset.saturating_sub(1),
+            KeyCode::Down => offset.saturating_add(1),
+            KeyCode::PageUp => offset.saturating_sub(8),
+            KeyCode::PageDown => offset.saturating_add(8),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => offset,
+        };
+        self.modal = Some(Modal::FullPath {
+            path,
+            offset: next.min(last),
+        });
+        Effect::None
+    }
+
     fn move_cursor(cursor: &mut usize, len: usize, key: KeyCode) -> bool {
         let last = len.saturating_sub(1);
         *cursor = match key {
@@ -948,6 +994,15 @@ impl App {
         }
         match key.code {
             KeyCode::Char('D') => self.show_docker(),
+            KeyCode::Char('i' | 'y') if self.pane == Pane::Items => {
+                if let Some(row) = self.current() {
+                    let path = row.item.path.clone();
+                    if key.code == KeyCode::Char('y') {
+                        return Effect::CopyPath(path);
+                    }
+                    self.modal = Some(Modal::FullPath { path, offset: 0 });
+                }
+            }
             KeyCode::Tab => {
                 self.pane = match self.pane {
                     Pane::Categories => Pane::Items,

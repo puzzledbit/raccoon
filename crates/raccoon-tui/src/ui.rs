@@ -553,6 +553,9 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
                 pairs.push(("Ask AI", "s"));
             }
             pairs.extend([("Filter", "/"), ("Sort", "o")]);
+            if app.pane == Pane::Items && app.current().is_some() {
+                pairs.push(("Path", "i"));
+            }
         }
         (None, View::Explore) => explore_shortcuts(app, &mut pairs),
         (None, View::Pending) => {
@@ -586,7 +589,13 @@ fn duplicate_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>)
     } else {
         pairs.push(("Scan Explore folder", "r"));
         if app.duplicates.paths().next().is_some() {
-            pairs.extend([("Copy path", "y"), ("Reveal", "v")]);
+            pairs.extend([
+                ("Keep copy", "Space"),
+                ("Export paths", "e"),
+                ("Full path", "i"),
+                ("Copy path", "y"),
+                ("Reveal", "v"),
+            ]);
         }
     }
 }
@@ -606,7 +615,7 @@ fn render_duplicates(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             "Scanning… {count} files hashed. Esc cancels."
         )));
     } else if let Some(report) = &state.report {
-        let coverage = if report.incomplete {
+        let coverage = if report.incomplete() {
             " · partial results"
         } else {
             ""
@@ -614,7 +623,18 @@ fn render_duplicates(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         let count = report.groups.len();
         let label = if count == 1 { "group" } else { "groups" };
         lines.push(Line::from(format!("{count} {label}{coverage}")));
-        if let Some((group, selected)) = state.paths().nth(state.cursor) {
+        lines.push(Line::from(format!(
+            "{} files considered · {} read",
+            report.considered,
+            human_bytes(report.bytes_read)
+        )));
+        if report.incomplete() {
+            lines.push(Line::from(format!(
+                "{}. Choose a smaller folder in Explore and rescan.",
+                report.limits().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        if let Some((group, selected, modified)) = state.paths().nth(state.cursor) {
             lines.push(Line::from(format!(
                 "{} copies · {} each · {} extra allocated",
                 group.paths.len(),
@@ -624,13 +644,29 @@ fn render_duplicates(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             lines.push(Line::from(
                 "Shared blocks and hard links can reduce savings.",
             ));
-            lines.push(Line::from(path(selected)));
+            let modified = raccoon_core::time::format_utc(modified);
+            lines.push(Line::from(format!("{modified}  {}", path(selected))));
             let available = usize::from(body.height).saturating_sub(lines.len());
             let start = state.cursor.saturating_sub(available.saturating_sub(1));
-            for (index, (_, file)) in state.paths().enumerate().skip(start).take(available) {
+            for (index, (_, file, modified)) in
+                state.paths().enumerate().skip(start).take(available)
+            {
                 let focused = index == state.cursor;
+                let keep = if state.kept.contains(file) {
+                    "[keep] "
+                } else {
+                    "       "
+                };
                 lines.push(Line::styled(
-                    format!("{} {}", if focused { "›" } else { " " }, path(file)),
+                    format!(
+                        "{} {keep}{}  {}",
+                        if focused { "›" } else { " " },
+                        raccoon_core::time::format_utc(modified)
+                            .chars()
+                            .take(10)
+                            .collect::<String>(),
+                        tail(&path(file), usize::from(body.width).saturating_sub(21))
+                    ),
                     if focused {
                         theme.highlight()
                     } else {
@@ -1209,8 +1245,8 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
         .current_decision()
         .filter(|d| d.trace.len() > 1 && d.action == row.action && d.reason() == row.reason);
     let source = trace.and_then(|d| d.trace.last()).map(|step| step.source);
-    let mut lines = vec![Line::from(app.show(&item.path))];
-    lines.extend(action_summary(row, source, theme, width, narrow));
+    let mut lines = action_summary(row, source, theme, width, narrow);
+    lines.push(Line::from(app.show(&item.path)));
     // Right under the decision it advises on, one line on narrow layouts so
     // it never pushes the facts out of view.
     if let Some(by) = app.advised_by {
@@ -1825,6 +1861,22 @@ fn location_lines(
     lines
 }
 
+pub(crate) fn full_path_rows(path: &std::path::Path) -> Vec<String> {
+    let path = sanitize_display(&path.to_string_lossy());
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for ch in path.chars() {
+        let width = ch.width().unwrap_or_default();
+        if used + width > 74 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("one path row").push(ch);
+        used += width;
+    }
+    rows
+}
+
 fn modal_content<'a>(
     modal: &'a Modal,
     inner: usize,
@@ -1832,6 +1884,18 @@ fn modal_content<'a>(
     keymap: &crate::keymap::Keymap,
 ) -> (String, Vec<Line<'a>>, &'static str) {
     match modal {
+        Modal::FullPath { path, offset } => {
+            let rows = full_path_rows(path);
+            (
+                "Full path".to_owned(),
+                rows.into_iter()
+                    .skip(*offset)
+                    .take(max_body)
+                    .map(Line::from)
+                    .collect(),
+                "↑/↓ scroll · Home/End · y copy full path · Esc close",
+            )
+        }
         Modal::Location {
             text,
             choices,

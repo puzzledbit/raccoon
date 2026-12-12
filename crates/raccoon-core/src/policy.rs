@@ -83,6 +83,7 @@ impl Decision {
 /// An item with the policy's decision about it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Decided<'a> {
+    #[serde(serialize_with = "crate::document::display_item")]
     pub item: &'a Item,
     pub action: Action,
     pub reason: String,

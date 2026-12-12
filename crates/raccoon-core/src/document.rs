@@ -16,9 +16,101 @@ use crate::scan::{self, Item, ScanReport, ScanWarning};
 use crate::session::{Session, Totals};
 use crate::size::Progress;
 
+pub(crate) fn display_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+fn display_roots<S: serde::Serializer>(
+    roots: &[PathBuf],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(roots.iter().map(|path| path.to_string_lossy()))
+}
+
+pub(crate) fn display_item<S: serde::Serializer>(
+    item: &Item,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if item.path.to_str().is_some()
+        && item
+            .group
+            .as_ref()
+            .is_none_or(|group| group.root.to_str().is_some())
+    {
+        return item.serialize(serializer);
+    }
+    let mut display = item.clone();
+    display.path = display.path.to_string_lossy().into_owned().into();
+    if let Some(group) = &mut display.group {
+        group.root = group.root.to_string_lossy().into_owned().into();
+    }
+    display.serialize(serializer)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn scan_and_explore_reports_display_non_utf8_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(OsString::from_vec(b"invalid-\xff".to_vec()));
+        #[cfg(target_os = "linux")]
+        let report = {
+            std::fs::write(&path, b"fixture").unwrap();
+            ExploreDocument::measure(&root, 10, &AtomicBool::new(false)).unwrap()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let report = ExploreDocument {
+            path: root.clone(),
+            total_bytes: 1,
+            total_entries: 1,
+            entries: vec![Entry {
+                path: path.clone(),
+                is_dir: false,
+                bytes: 1,
+                files: 1,
+                newest_mtime: 0,
+            }],
+        };
+        assert_eq!(report.entries[0].path, path);
+        let json = serde_json::to_value(report).unwrap();
+        assert!(
+            json["entries"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("invalid-�")
+        );
+        let env = crate::Env::with_home(&root).unwrap();
+        let item = Item::fixture(&env, path, crate::Risk::Review, false);
+        let row = Decided {
+            item: &item,
+            action: crate::config::Action::Ask,
+            reason: String::new(),
+        };
+        let json = serde_json::to_value(row).unwrap();
+        assert!(
+            json["item"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("invalid-�")
+        );
+        assert!(item.path.to_str().is_none());
+        assert!(serde_json::to_value(item).is_err());
+    }
+}
+
 /// `scan`: every item with the policy's decision.
 #[derive(Debug, Serialize)]
 pub struct ScanDocument<'a> {
+    #[serde(serialize_with = "display_roots")]
     pub roots: &'a [PathBuf],
     pub items: Vec<Decided<'a>>,
     pub warnings: &'a [ScanWarning],
@@ -52,6 +144,7 @@ impl<'a> ScanDocument<'a> {
 /// `explore`: the largest entries of a folder.
 #[derive(Debug, Serialize)]
 pub struct ExploreDocument {
+    #[serde(serialize_with = "display_path")]
     pub path: PathBuf,
     pub total_bytes: u64,
     pub total_entries: usize,

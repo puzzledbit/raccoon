@@ -155,6 +155,7 @@ pub struct ScanOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanWarning {
+    #[serde(serialize_with = "crate::document::display_path")]
     pub path: PathBuf,
     pub message: String,
 }

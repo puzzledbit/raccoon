@@ -294,6 +294,10 @@ fn event_loop(
             Effect::CopyPath(path) if jobs.desktop.is_none() => {
                 jobs.desktop = Some(explore_desktop::start(path, true));
             }
+            Effect::CopyDuplicateExport(text) => {
+                jobs.desktop
+                    .get_or_insert_with(|| explore_desktop::copy_export(text));
+            }
             Effect::RevealPath(path) if jobs.desktop.is_none() => {
                 jobs.desktop = Some(explore_desktop::start(path, false));
             }
@@ -453,9 +457,7 @@ fn poll_jobs(app: &mut App, jobs: &mut Jobs) {
     if let Some(job) = &jobs.desktop
         && let Ok(message) = job.try_recv()
     {
-        if app.view == View::Explore {
-            app.set_status(&message);
-        }
+        app.set_status(&message);
         jobs.desktop = None;
     }
     poll_explore(app, &mut jobs.explore, Instant::now());

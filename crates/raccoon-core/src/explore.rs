@@ -19,6 +19,7 @@ use crate::size::{self, Progress};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(serialize_with = "crate::document::display_path")]
     pub path: PathBuf,
     pub is_dir: bool,
     pub bytes: u64,

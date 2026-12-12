@@ -51,8 +51,8 @@ impl Ctx {
 
     /// Resolves a user-supplied path (`~` allowed) to a canonical one.
     pub(crate) fn resolve(&self, raw: &Path) -> anyhow::Result<PathBuf> {
-        self.env()
-            .expand(&raw.to_string_lossy())
+        raw.strip_prefix("~")
+            .map_or_else(|_| raw.to_path_buf(), |suffix| self.env().home.join(suffix))
             .canonicalize()
             .with_context(|| format!("{}", raw.display()))
     }
@@ -178,8 +178,16 @@ fn duplicates_cmd(ctx: &Ctx, path: &Path, min_size: u64) -> anyhow::Result<Exit>
     if !report.groups.is_empty() {
         println!("Shared blocks and hard links may reduce actual savings.");
     }
-    if report.incomplete {
-        eprintln!("Partial results: some files were unavailable or a scan limit was reached.");
+    println!(
+        "{} files considered · {} read",
+        report.considered,
+        human_bytes(report.bytes_read)
+    );
+    if report.incomplete() {
+        eprintln!(
+            "Partial results: {}. Try a smaller root.",
+            report.limits().collect::<Vec<_>>().join(", ")
+        );
         return Ok(Exit::Partial);
     }
     Ok(Exit::Ok)

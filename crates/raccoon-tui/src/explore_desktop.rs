@@ -71,7 +71,23 @@ pub fn start(path: PathBuf, copy: bool) -> Receiver<String> {
     receiver
 }
 
+pub fn copy_export(text: String) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let message = match copy_bytes(text.as_bytes()) {
+            Ok(()) => "Duplicate paths copied as JSON.".to_owned(),
+            Err(error) => format!("Cannot copy duplicate paths: {error}"),
+        };
+        let _ = sender.send(message);
+    });
+    receiver
+}
+
 fn copy_path(path: &Path) -> io::Result<()> {
+    copy_bytes(path.as_os_str().as_bytes())
+}
+
+fn copy_bytes(bytes: &[u8]) -> io::Result<()> {
     let mut command = if cfg!(target_os = "macos") {
         Command::new("pbcopy")
     } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -90,7 +106,7 @@ fn copy_path(path: &Path) -> io::Result<()> {
         .stdin
         .take()
         .expect("piped clipboard stdin")
-        .write_all(path.as_os_str().as_bytes());
+        .write_all(bytes);
     let status = child.wait()?;
     written?;
     if status.success() {
