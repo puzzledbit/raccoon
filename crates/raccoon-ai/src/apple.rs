@@ -10,7 +10,7 @@ pub struct AppleFm;
 
 /// The on-device model has a small context window (about 4k tokens), so
 /// requests carry fewer items than the cloud CLIs.
-const MAX_ITEMS: usize = 25;
+const MAX_ITEMS: usize = 12;
 
 impl Advisor for AppleFm {
     fn name(&self) -> &'static str {
@@ -34,6 +34,10 @@ impl Advisor for AppleFm {
 
     fn max_items(&self) -> usize {
         MAX_ITEMS
+    }
+
+    fn retry_truncated(&self) -> bool {
+        true
     }
 
     fn availability(&self) -> Availability {

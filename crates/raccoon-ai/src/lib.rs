@@ -232,6 +232,10 @@ pub trait Advisor: Send + Sync {
     }
     /// How many items fit in one request.
     fn max_items(&self) -> usize;
+    /// Whether to retry an incomplete JSON document in two smaller requests.
+    fn retry_truncated(&self) -> bool {
+        false
+    }
     fn availability(&self) -> Availability;
     /// A check cheap enough for a UI thread. A backend whose full check is
     /// slow (codex runs a subprocess) only looks for the program here and
@@ -386,13 +390,8 @@ pub fn suggest(
         .iter()
         .map(|i| summarize(env, i, send_paths, now))
         .collect();
-    let payload = serde_json::to_string(&summaries).map_err(|e| AiError::Backend {
-        backend: advisor.name(),
-        message: e.to_string(),
-    })?;
-    let raw = advisor.ask(INSTRUCTIONS, &payload, cancel)?;
-    let ids: HashSet<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
-    let (mut suggestions, dropped) = parse_answer(advisor.name(), &raw, &ids)?;
+    let (mut suggestions, dropped) =
+        ask_batch(advisor, &summaries, cancel, advisor.retry_truncated())?;
     if advisor.experimental() {
         for s in &mut suggestions {
             s.confidence = None;
@@ -421,6 +420,43 @@ pub fn suggest(
     })
 }
 
+fn ask_batch(
+    advisor: &dyn Advisor,
+    summaries: &[ItemSummary],
+    cancel: &AtomicBool,
+    retry_truncated: bool,
+) -> Result<(Vec<Suggestion>, usize), AiError> {
+    let backend = advisor.name();
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AiError::Cancelled { backend });
+    }
+    let payload = serde_json::to_string(summaries).map_err(|error| AiError::Backend {
+        backend,
+        message: error.to_string(),
+    })?;
+    let raw = advisor.ask(INSTRUCTIONS, &payload, cancel)?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AiError::Cancelled { backend });
+    }
+    match serde_json::from_str::<Answer>(&raw) {
+        Ok(answer) => {
+            let ids: HashSet<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+            Ok(validate_rows(answer, &ids))
+        }
+        Err(error) if error.is_eof() && retry_truncated && summaries.len() > 1 => {
+            let (left, right) = summaries.split_at(summaries.len() / 2);
+            let (mut suggestions, left_dropped) = ask_batch(advisor, left, cancel, false)?;
+            let (right_suggestions, right_dropped) = ask_batch(advisor, right, cancel, false)?;
+            suggestions.extend(right_suggestions);
+            Ok((suggestions, left_dropped + right_dropped))
+        }
+        Err(error) => Err(AiError::BadAnswer {
+            backend,
+            message: error.to_string(),
+        }),
+    }
+}
+
 #[derive(Deserialize)]
 struct Answer {
     suggestions: Vec<serde_json::Value>,
@@ -447,6 +483,13 @@ pub fn parse_answer<S: std::hash::BuildHasher>(
         backend,
         message: e.to_string(),
     })?;
+    Ok(validate_rows(answer, known))
+}
+
+fn validate_rows<S: std::hash::BuildHasher>(
+    answer: Answer,
+    known: &HashSet<&str, S>,
+) -> (Vec<Suggestion>, usize) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut dropped = 0;
@@ -475,7 +518,7 @@ pub fn parse_answer<S: std::hash::BuildHasher>(
                 .collect(),
         });
     }
-    Ok((out, dropped))
+    (out, dropped)
 }
 
 #[cfg(test)]

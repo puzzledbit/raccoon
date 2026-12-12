@@ -96,6 +96,7 @@ struct Fake {
     answer: Answerer,
     max: usize,
     experimental: bool,
+    retry_truncated: bool,
 }
 
 impl Fake {
@@ -105,6 +106,7 @@ impl Fake {
             answer: Box::new(answer),
             max: 100,
             experimental: false,
+            retry_truncated: false,
         }
     }
 
@@ -128,6 +130,9 @@ impl Advisor for Fake {
     }
     fn max_items(&self) -> usize {
         self.max
+    }
+    fn retry_truncated(&self) -> bool {
+        self.retry_truncated
     }
     fn availability(&self) -> Availability {
         Availability::Available
@@ -231,6 +236,30 @@ fn only_the_largest_items_are_sent_and_the_rest_are_reported() {
         vec![largest.id.clone()],
         "the model said nothing"
     );
+}
+
+#[test]
+fn incomplete_json_retries_as_two_smaller_validated_batches() {
+    let h = home();
+    let items = items(&h.env);
+    assert_eq!(items.len(), 2);
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let mut fake = Fake::new(move |payload| {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(payload).unwrap();
+        seen.lock().unwrap().push(rows.len());
+        if rows.len() > 1 {
+            r#"{"suggestions":[{"reason":"cut off"#.to_owned()
+        } else {
+            clean_everything(payload)
+        }
+    });
+    fake.retry_truncated = true;
+    let report = ask(&fake, &h.env, &items, SendPaths::HomeRelative);
+    assert_eq!(*calls.lock().unwrap(), [2, 1, 1]);
+    assert_eq!(report.sent_items, 2);
+    assert_eq!(report.suggestions.len(), 2);
+    assert_eq!(report.unanswered, [] as [String; 0]);
 }
 
 #[test]
