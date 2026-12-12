@@ -392,7 +392,23 @@ mod tests {
         let mut cmd = Command::new("perl");
         cmd.args([
             "-e",
-            "use POSIX; if (fork() == 0) { POSIX::setsid(); sleep 5; exit } print \"x\"",
+            r#"
+                use POSIX;
+                pipe(my $reader, my $writer) or die "pipe: $!";
+                my $pid = fork();
+                defined $pid or die "fork: $!";
+                if ($pid == 0) {
+                    close $reader;
+                    POSIX::setsid() >= 0 or die "setsid: $!";
+                    syswrite($writer, "1") == 1 or die "signal ready: $!";
+                    close $writer;
+                    sleep 5;
+                    exit;
+                }
+                close $writer;
+                sysread($reader, my $ready, 1) == 1 or die "helper did not escape";
+                print "x";
+            "#,
         ]);
         let started = Instant::now();
         let err = run(cmd, None, Duration::from_secs(20)).unwrap_err();
