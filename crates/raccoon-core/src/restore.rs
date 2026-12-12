@@ -1,6 +1,5 @@
 //! Undoing trash-backed removals recorded in the journal.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -53,14 +52,9 @@ pub(crate) fn restore(
     now: i64,
     destination_ok: &dyn Fn(&Entry) -> Result<(), String>,
 ) -> Result<RestoreReport, RestoreError> {
-    let entries = journal.read().map_err(RestoreError::Journal)?.entries;
-    let restored: HashSet<(&str, &str)> = entries
-        .iter()
-        .filter_map(|e| match &e.outcome {
-            Outcome::Restored { from_op } => Some((from_op.as_str(), e.item_id.as_str())),
-            _ => None,
-        })
-        .collect();
+    let records = journal.read().map_err(RestoreError::Journal)?;
+    let restored = records.restored();
+    let entries = &records.entries;
     let open = |e: &&Entry| {
         e.outcome.removed() && !restored.contains(&(e.op_id.as_str(), e.item_id.as_str()))
     };

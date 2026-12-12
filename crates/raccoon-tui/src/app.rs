@@ -121,6 +121,7 @@ pub enum Op {
     Approve(Vec<String>),
     Reject(Vec<String>),
     Restore(String),
+    ForgetHistory(Option<String>),
 }
 
 /// What pressing `y` in a confirmation does.
@@ -721,12 +722,9 @@ impl App {
         match self.session.journal().read() {
             Ok(records) => {
                 self.history.restored = records
-                    .entries
-                    .iter()
-                    .filter_map(|e| match &e.outcome {
-                        Outcome::Restored { from_op } => Some((from_op.clone(), e.item_id.clone())),
-                        _ => None,
-                    })
+                    .restored()
+                    .into_iter()
+                    .map(|(op, item)| (op.to_owned(), item.to_owned()))
                     .collect();
                 let mut ops = operations(&records.entries);
                 ops.reverse();
@@ -1561,6 +1559,14 @@ impl App {
                 self.history.reconcile_filter();
             }
 
+            KeyCode::Char('d') if key.modifiers.is_empty() => self.confirm_forget_history(false),
+            KeyCode::Char('D')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.confirm_forget_history(true);
+            }
             KeyCode::Char('u') => {
                 let Some(op) = self.history.ops.get(self.history.cursor) else {
                     return Effect::None;
@@ -1590,6 +1596,35 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    fn confirm_forget_history(&mut self, all: bool) {
+        let (title, id) = if all && !self.history.ops.is_empty() {
+            (
+                "Clear all history, including filtered-out operations?".to_owned(),
+                None,
+            )
+        } else if !all {
+            let Some(op) = self.history.ops.get(self.history.cursor) else {
+                return;
+            };
+            (
+                "Remove the selected operation from history?".to_owned(),
+                Some(op.op_id.clone()),
+            )
+        } else {
+            return;
+        };
+        self.modal = Some(Modal::Confirm(Confirm {
+            title,
+            lines: vec![
+                DialogLine::Text("Files in Trash stay there.".to_owned()),
+                DialogLine::Text(
+                    "Raccoon loses the ability to restore forgotten removals.".to_owned(),
+                ),
+            ],
+            on_yes: OnYes::Run(Op::ForgetHistory(id)),
+        }));
     }
 
     /// Items worth asking about: visible and not refused by the policy.
@@ -1780,6 +1815,12 @@ impl App {
     pub fn run(&mut self, op: Op) -> Effect {
         let (rescan, result) = match op {
             Op::Remove(ids) => (false, self.remove(&ids)),
+            Op::ForgetHistory(id) => (
+                false,
+                self.session.journal().forget(id.as_deref()).map(|removed| {
+                    (true, vec![DialogLine::Text(format!("Removed {removed} journal records."))])
+                }).map_err(|error| error.to_string()),
+            ),
             Op::Approve(ids) => (
                 true,
                 self.session

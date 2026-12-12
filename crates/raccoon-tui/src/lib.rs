@@ -369,6 +369,7 @@ fn event_loop(
                     app::Op::Approve(_) => "Approving and removing items…",
                     app::Op::Reject(_) => "Rejecting items…",
                     app::Op::Restore(_) => "Putting items back…",
+                    app::Op::ForgetHistory(_) => "Updating history…",
                 };
                 app.modal = Some(Modal::Notice {
                     title: doing.to_owned(),

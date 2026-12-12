@@ -25,4 +25,4 @@ expression: screen
 "│                                                                              │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
 "                                                                                "
-" Filter ⟨/⟩ │ Restore ⟨u⟩ │ Help ⟨?⟩ │ Quit ⟨q⟩                                 "
+" Filter ⟨/⟩ │ Remove entry ⟨d⟩ │ Restore ⟨u⟩ │ Clear history ⟨D⟩ │ Help ⟨?⟩     "

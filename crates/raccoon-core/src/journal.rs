@@ -199,8 +199,32 @@ pub struct Journal {
 #[derive(Debug, Default)]
 pub struct Records {
     pub entries: Vec<Entry>,
+    forgotten_restores: Vec<RestoreMarker>,
     /// Lines that could not be parsed (e.g. truncated by a crash).
     pub skipped: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RestoreMarker {
+    restored_from: String,
+    restored_item: String,
+}
+
+impl Records {
+    pub fn restored(&self) -> std::collections::HashSet<(&str, &str)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.outcome {
+                Outcome::Restored { from_op } => Some((from_op.as_str(), entry.item_id.as_str())),
+                _ => None,
+            })
+            .chain(
+                self.forgotten_restores
+                    .iter()
+                    .map(|marker| (marker.restored_from.as_str(), marker.restored_item.as_str())),
+            )
+            .collect()
+    }
 }
 
 impl Journal {
@@ -210,12 +234,24 @@ impl Journal {
         }
     }
 
-    /// Appends an entry and syncs it to disk before returning, so a removal
-    /// is never followed by a lost record.
-    pub fn append(&self, entry: &Entry) -> io::Result<()> {
+    fn lock(&self) -> io::Result<fs::File> {
         if let Some(parent) = self.path.parent() {
             util::create_private_dir(parent)?;
         }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path.with_extension("lock"))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(file)
+    }
+
+    /// Appends an entry and syncs it to disk before returning, so a removal
+    /// is never followed by a lost record.
+    pub fn append(&self, entry: &Entry) -> io::Result<()> {
+        let _lock = self.lock()?;
         let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
         line.push(b'\n');
         let mut file = OpenOptions::new()
@@ -242,10 +278,46 @@ impl Journal {
             }
             match serde_json::from_str(&line) {
                 Ok(entry) => records.entries.push(entry),
-                Err(_) => records.skipped += 1,
+                Err(_) => match serde_json::from_str::<RestoreMarker>(&line) {
+                    Ok(marker) => records.forgotten_restores.push(marker),
+                    Err(_) => records.skipped += 1,
+                },
             }
         }
         Ok(records)
+    }
+
+    /// Forget one operation or the entire journal. Never modifies files in Trash.
+    pub fn forget(&self, op_id: Option<&str>) -> io::Result<usize> {
+        let _lock = self.lock()?;
+        let original = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut updated = Vec::new();
+        let mut removed = 0;
+        for line in original.split_inclusive(|byte| *byte == b'\n') {
+            if let Ok(entry) = serde_json::from_slice::<Entry>(line)
+                && op_id.is_none_or(|id| id == entry.op_id)
+            {
+                removed += 1;
+                if let (Some(_), Outcome::Restored { from_op }) = (op_id, entry.outcome) {
+                    let marker = RestoreMarker {
+                        restored_from: from_op,
+                        restored_item: entry.item_id,
+                    };
+                    serde_json::to_writer(&mut updated, &marker).map_err(io::Error::other)?;
+                    updated.push(b'\n');
+                }
+            } else if op_id.is_some() {
+                updated.extend_from_slice(line);
+            }
+        }
+        if removed > 0 || (op_id.is_none() && !original.is_empty()) {
+            util::write_private_atomic(&self.path, &updated)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -296,6 +368,42 @@ mod tests {
             Actor::Human
         );
         assert!(serde_json::from_str::<Actor>("\"root\"").is_err());
+    }
+
+    #[test]
+    fn forget_keeps_other_rows_and_restore_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(&dir.path().join("journal.jsonl"));
+        journal
+            .append(&entry("trash", Outcome::Trashed { trash_path: None }))
+            .unwrap();
+        journal
+            .append(&entry(
+                "restore",
+                Outcome::Restored {
+                    from_op: "trash".to_owned(),
+                },
+            ))
+            .unwrap();
+        journal.append(&entry("other", Outcome::Deleted)).unwrap();
+        assert_eq!(journal.forget(Some("restore")).unwrap(), 1);
+        let records = journal.read().unwrap();
+        assert_eq!(
+            records
+                .entries
+                .iter()
+                .map(|entry| entry.op_id.as_str())
+                .collect::<Vec<_>>(),
+            ["trash", "other"]
+        );
+        assert!(records.restored().contains(&("trash", "i")));
+        assert_eq!(records.skipped, 0);
+        assert_eq!(journal.forget(None).unwrap(), 2);
+        let records = journal.read().unwrap();
+        assert_eq!(records.entries, []);
+        assert!(records.restored().is_empty());
+        journal.append(&entry("new", Outcome::Deleted)).unwrap();
+        assert_eq!(journal.read().unwrap().entries[0].op_id, "new");
     }
 
     #[test]

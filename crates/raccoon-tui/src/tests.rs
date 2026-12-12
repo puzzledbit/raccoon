@@ -455,6 +455,17 @@ fn history_narrow_layout_and_restore_hint_follow_the_selection() {
         Some(Modal::Confirm(confirm))
             if matches!(&confirm.on_yes, crate::app::OnYes::Run(crate::app::Op::Restore(id)) if id == available)
     ));
+    key(&mut app, KeyCode::Esc);
+    keys(&mut app, "dY");
+    assert_eq!(journal.read().unwrap().entries.len(), 5);
+    keys(&mut app, "dy");
+    assert_eq!(journal.read().unwrap().entries.len(), 3);
+    key(&mut app, KeyCode::Esc);
+    keys(&mut app, "/missing");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.history.visible(), [] as [usize; 0]);
+    keys(&mut app, "Dy");
+    assert_eq!(journal.read().unwrap().entries, []);
 }
 
 #[test]

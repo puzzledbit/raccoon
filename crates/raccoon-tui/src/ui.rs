@@ -564,23 +564,26 @@ fn available_shortcuts(app: &App) -> Vec<(&'static str, &'static str)> {
                 pairs.extend([("Select", "Space"), ("Approve", "d"), ("Reject", "x")]);
             }
         }
-        (None, View::History) => {
-            pairs.push(("Filter", "/"));
-            if app
-                .history
-                .ops
-                .get(app.history.cursor)
-                .is_some_and(|op| !app.history.restorable(op).is_empty())
-            {
-                pairs.push(("Restore", "u"));
-            }
-        }
+        (None, View::History) => history_shortcuts(app, &mut pairs),
         (None, View::Duplicates) => duplicate_shortcuts(app, &mut pairs),
     }
     if app.modal.is_none() {
         pairs.extend([("Help", "?"), ("Quit", "q")]);
     }
     pairs
+}
+
+fn history_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
+    pairs.push(("Filter", "/"));
+    if let Some(operation) = app.history.ops.get(app.history.cursor) {
+        pairs.push(("Remove entry", "d"));
+        if !app.history.restorable(operation).is_empty() {
+            pairs.push(("Restore", "u"));
+        }
+    }
+    if !app.history.ops.is_empty() {
+        pairs.push(("Clear history", "D"));
+    }
 }
 
 fn duplicate_shortcuts(app: &App, pairs: &mut Vec<(&'static str, &'static str)>) {
@@ -1714,7 +1717,10 @@ const HELP: &[(&str, &str)] = &[
         "f",
         "Explore: toggle the largest regular files in this subtree",
     ),
-    ("x  u", "Pending: reject · History: put trashed items back"),
+    (
+        "x u d D",
+        "Pending: reject · History: restore, remove entry, clear all",
+    ),
 ];
 
 const GLOSSARY: &[&str] = &[
