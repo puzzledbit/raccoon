@@ -220,6 +220,59 @@ fn clean_shows_general_categories_and_auto_selection_skips_personal_files() {
     }
 }
 
+#[test]
+fn clean_capture_and_download_filters_share_the_explore_parser() {
+    let mut f = fixture_with(&[
+        ("Desktop/Screenshot 2026.png", 1_200_000),
+        ("Movies/Screen Recording 2026.mov", 1_200_000),
+        ("Downloads/setup.zip", 1_200_000),
+        ("Documents/report.zip", 1_200_000),
+    ]);
+    for (query, suffix) in [
+        ("kind:screenshots", "Screenshot 2026.png"),
+        ("kind:screen-recordings", "Screen Recording 2026.mov"),
+        ("kind:old-downloads", "Downloads/setup.zip"),
+    ] {
+        f.app.modal = Some(Modal::Filter(query.to_owned()));
+        key(&mut f.app, KeyCode::Enter);
+        assert_eq!(f.app.visible().len(), 1, "{query}");
+        assert!(
+            f.app.current().unwrap().item.path.ends_with(suffix),
+            "{query}"
+        );
+        let filter = crate::explore_view::Filter::parse(query.to_owned(), NOW)
+            .unwrap()
+            .in_home(&f.app.session.env.home);
+        assert!(filter.matches_item(&f.app.current().unwrap().item));
+    }
+    f.app.modal = Some(Modal::Filter("kind:typo".to_owned()));
+    key(&mut f.app, KeyCode::Enter);
+    assert!(matches!(f.app.modal, Some(Modal::Notice { .. })));
+    assert_eq!(f.app.filter, "kind:old-downloads");
+}
+
+#[test]
+fn managed_categories_are_read_only_and_never_selected() {
+    let mut f = fixture_with(&[(
+        "Pictures/Photos.photoslibrary/originals/photo.jpg",
+        1_200_000,
+    )]);
+    let screen = render(&f.app, 160, 48);
+    assert!(screen.contains("photo libraries"), "{screen}");
+    assert!(screen.contains("kept (read-only or protected)"), "{screen}");
+    assert!(!screen.contains("would be moved to Trash"), "{screen}");
+    key(&mut f.app, KeyCode::Char(' '));
+    assert_eq!(f.app.selected.len(), 0);
+    key(&mut f.app, KeyCode::Char('a'));
+    assert!(
+        f.app
+            .rows
+            .iter()
+            .filter(|row| row.item.risk == raccoon_core::Risk::Protected)
+            .all(|row| !f.app.selected.contains(&row.item.id))
+    );
+}
+
 fn row_of(app: &App, rule: &str) -> usize {
     app.visible()
         .iter()

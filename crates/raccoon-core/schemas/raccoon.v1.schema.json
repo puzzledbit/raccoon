@@ -761,6 +761,12 @@
           "oneOf": [
             {
               "type": "object",
+              "properties": { "kind": { "const": "inventory" } },
+              "required": ["kind"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
               "properties": { "kind": { "const": "personal-files" } },
               "required": ["kind"],
               "additionalProperties": false

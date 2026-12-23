@@ -228,6 +228,11 @@ fn tui_cmd(ctx: Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
         bail!("unknown rule {id:?}; see `raccoon rules`");
     }
     let options = raccoon_tui::Options {
+        filter: {
+            raccoon_core::filter::Filter::parse(args.filter.clone(), now())
+                .map_err(anyhow::Error::msg)?;
+            args.filter.clone()
+        },
         roots,
         min_bytes: args.min_size,
         rules: (!args.rules.is_empty()).then(|| args.rules.iter().cloned().collect()),
@@ -239,6 +244,9 @@ fn tui_cmd(ctx: Ctx, args: &ScanArgs) -> anyhow::Result<Exit> {
 // ---------------------------------------------------------------- scan ----
 
 fn run_scan(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<ScanReport> {
+    let filter = raccoon_core::filter::Filter::parse(args.filter.clone(), now())
+        .map_err(anyhow::Error::msg)?
+        .in_home(&ctx.session.env.home);
     let roots = args
         .roots
         .iter()
@@ -254,12 +262,13 @@ fn run_scan(ctx: &Ctx, args: &ScanArgs) -> anyhow::Result<ScanReport> {
     if !ctx.json && io::stderr().is_terminal() {
         eprintln!("Scanning…");
     }
-    let report = ctx.session.scan(&ScanOptions {
+    let mut report = ctx.session.scan(&ScanOptions {
         roots,
         min_bytes: args.min_size,
         rules,
         ..ScanOptions::default()
     });
+    report.retain_filter(&filter);
     if !ctx.json {
         print_warnings(ctx, &report);
     }
@@ -285,7 +294,7 @@ fn print_warnings(ctx: &Ctx, report: &ScanReport) {
 
 fn scan_cmd(ctx: &Ctx, args: &ScanArgs, show_ids: bool) -> anyhow::Result<Exit> {
     // Docker is not a path, so only a full scan reports it.
-    let full = args.roots.is_empty() && args.rules.is_empty();
+    let full = args.roots.is_empty() && args.rules.is_empty() && args.filter.trim().is_empty();
     let cancel = AtomicBool::new(false);
     let (report, docker) = raccoon_core::docker::alongside(
         full.then_some(|| raccoon_core::docker::usage(&cancel)),
@@ -1187,6 +1196,7 @@ fn rules_cmd(ctx: &Ctx) -> anyhow::Result<Exit> {
     let mut table = Table::new(&["ID", "RISK", "CATEGORY", "MATCHES"]);
     for rule in rules {
         let target = match &rule.matcher {
+            Matcher::Inventory {} => "managed data (report only)".to_owned(),
             Matcher::PersonalFiles {} => format!(
                 "personal files, at least {}",
                 human_bytes(rule.category.personal_min_bytes())

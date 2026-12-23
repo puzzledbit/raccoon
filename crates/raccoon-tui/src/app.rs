@@ -590,15 +590,17 @@ impl App {
     }
 
     fn compute_visible(&self) -> (Vec<Line>, Vec<GroupRow>) {
-        let needle = self.filter.to_lowercase();
-        let hit = |p: &Path| p.to_string_lossy().to_lowercase().contains(&needle);
+        let filter = crate::explore_view::Filter::parse(self.filter.clone(), self.now)
+            .map(|filter| filter.in_home(&self.session.env.home))
+            .unwrap_or_default();
         let shown: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
                 let item = &self.rows[i].item;
                 self.category.is_none_or(|c| item.category == c)
-                    && (needle.is_empty()
-                        || hit(&item.path)
-                        || item.group.as_ref().is_some_and(|g| hit(&g.root)))
+                    && (filter.matches_item(item)
+                        || item.group.as_ref().is_some_and(|g| {
+                            filter.matches(&g.root, true, item.bytes, item.newest_mtime)
+                        }))
             })
             .collect();
         // A group shows all its members when any of them matches.
@@ -843,6 +845,16 @@ impl App {
         Effect::None
     }
 
+    fn set_clean_filter(&mut self, text: String) {
+        if let Err(error) = crate::explore_view::Filter::parse(text.clone(), self.now) {
+            self.notice("Invalid filter", &error);
+            return;
+        }
+        self.filter = text;
+        self.cursor = 0;
+        self.refresh();
+    }
+
     fn on_modal_key(&mut self, modal: Modal, key: KeyEvent) -> Effect {
         match modal {
             Modal::ExploreFilter {
@@ -912,11 +924,7 @@ impl App {
                         self.history.filter = text;
                         self.history.reconcile_filter();
                     }
-                    _ => {
-                        self.filter = text;
-                        self.cursor = 0;
-                        self.refresh();
-                    }
+                    _ => self.set_clean_filter(text),
                 },
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
@@ -1286,7 +1294,9 @@ impl App {
             _ => {}
         }
         if !self.explore.files_only || key.code == KeyCode::Enter {
-            match crate::explore_view::Filter::parse(text.clone(), self.now) {
+            match crate::explore_view::Filter::parse(text.clone(), self.now)
+                .map(|filter| filter.in_home(&self.session.env.home))
+            {
                 Ok(filter) => {
                     self.explore.set_filter(filter, selected.clone());
                     if key.code == KeyCode::Enter {

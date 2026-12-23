@@ -169,6 +169,12 @@ pub struct ScanReport {
     pub cancelled: bool,
 }
 
+impl ScanReport {
+    pub fn retain_filter(&mut self, filter: &crate::filter::Filter) {
+        self.items.retain(|item| filter.matches_item(item));
+    }
+}
+
 /// Home-relative directories never descended into while looking for
 /// artifacts or personal files: they hold application data and are covered by
 /// known-path rules where relevant.
@@ -212,12 +218,26 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
     };
     let wanted = |rule: &Rule| opts.rules.as_ref().is_none_or(|ids| ids.contains(&rule.id));
     let sink = Sink::default();
+    let inventory = crate::inventory::discover(env, &roots, opts.roots.is_empty(), &opts.cancel);
+    for warning in &inventory.warnings {
+        sink.warn(&warning.path, &warning.message);
+    }
+    let claimed: Vec<PathBuf> = inventory
+        .candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
 
     let mut known: Vec<(&Rule, PathBuf)> = catalog
         .known_paths()
         .filter(|(rule, _)| wanted(rule))
         .map(|(rule, rel)| (rule, env.expand(rel)))
         .filter(|(_, path)| roots.iter().any(|root| path.starts_with(root)))
+        .filter(|(_, path)| {
+            !claimed
+                .iter()
+                .any(|managed| path.starts_with(managed) || managed.starts_with(path))
+        })
         .collect();
     known.sort_by(|a, b| a.1.cmp(&b.1));
     let known_paths: HashSet<PathBuf> = catalog.known_paths().map(|(_, p)| env.expand(p)).collect();
@@ -241,16 +261,19 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
         opts,
         artifacts: &artifacts,
         personal: &personal,
+        catalog,
         skip: WALK_SKIP
             .iter()
             .map(|rel| env.home.join(rel))
             .filter(|p| !roots.contains(p))
             .chain(known_paths)
+            .chain(claimed)
             .collect(),
         sink: &sink,
     };
 
     rayon::scope(|s| {
+        s.spawn(|_| walker.add_inventory(&inventory.candidates));
         s.spawn(|_| {
             known.par_iter().for_each(|(rule, path)| {
                 if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
@@ -260,21 +283,7 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
         });
         for root in &roots {
             let walker = &walker;
-            s.spawn(move |_| match fs::symlink_metadata(root) {
-                Ok(meta)
-                    if meta.is_dir()
-                        && !util::is_dataless(&meta)
-                        && !crate::personal::is_bundle(root)
-                        && protect::check_walk(env, root).is_ok() =>
-                {
-                    walker.walk(root, meta.dev());
-                }
-                Ok(meta) if meta.is_dir() => walker
-                    .sink
-                    .warn(root, "protected or cloud-only directory was not scanned"),
-                Ok(_) => walker.sink.warn(root, "not a directory"),
-                Err(e) => walker.sink.warn(root, &e.to_string()),
-            });
+            s.spawn(move |_| walker.walk_root(root));
         }
     });
 
@@ -364,7 +373,9 @@ fn measured_item(rule: &Rule, path: &Path, identity: Identity, usage: size::Usag
         path: path.to_path_buf(),
         rule_id: rule.id.clone(),
         category: rule.category,
-        risk: if rule.is_personal_file() {
+        risk: if rule.is_inventory() {
+            Risk::Protected
+        } else if rule.is_personal_file() {
             rule.risk.max(Risk::Review)
         } else {
             rule.risk
@@ -411,11 +422,53 @@ struct Walker<'a> {
     opts: &'a ScanOptions,
     artifacts: &'a [ArtifactRule<'a>],
     personal: &'a [&'a Rule],
+    catalog: &'a Catalog,
     skip: HashSet<PathBuf>,
     sink: &'a Sink,
 }
 
 impl Walker<'_> {
+    fn walk_root(&self, root: &Path) {
+        if self.skip.contains(root) || self.add_bundle(root) {
+            return;
+        }
+        match fs::symlink_metadata(root) {
+            Ok(meta)
+                if meta.is_dir()
+                    && !util::is_dataless(&meta)
+                    && !crate::personal::is_bundle(root)
+                    && protect::check_walk(self.env, root).is_ok() =>
+            {
+                self.walk(root, meta.dev());
+            }
+            Ok(meta) if meta.is_dir() => self
+                .sink
+                .warn(root, "protected or cloud-only directory was not scanned"),
+            Ok(_) => self.sink.warn(root, "not a directory"),
+            Err(error) => self.sink.warn(root, &error.to_string()),
+        }
+    }
+
+    fn inventory_rule(&self, category: Category) -> Option<&Rule> {
+        self.catalog.rules().iter().find(|rule| {
+            rule.is_inventory()
+                && rule.category == category
+                && self
+                    .opts
+                    .rules
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&rule.id))
+        })
+    }
+
+    fn add_inventory(&self, candidates: &[crate::inventory::Candidate]) {
+        candidates.par_iter().for_each(|candidate| {
+            if let Some(rule) = self.inventory_rule(candidate.category) {
+                self.add(rule, &candidate.path);
+            }
+        });
+    }
+
     fn cancelled(&self) -> bool {
         self.opts.cancel.load(Ordering::Relaxed)
     }
@@ -431,11 +484,23 @@ impl Walker<'_> {
         }
         // Protections are checked again at removal; filtering here keeps
         // refused paths out of the results entirely.
-        if protect::check_rule_static(self.env, path, rule).is_err() {
+        if rule.is_inventory() {
+            if !rule.matches_path(self.env, path)
+                || !path.canonicalize().is_ok_and(|canonical| canonical == path)
+            {
+                return;
+            }
+        } else if protect::check_rule_static(self.env, path, rule).is_err() {
             return;
         }
         match measure_item(rule, path, &self.opts.progress, &self.opts.cancel) {
             Ok(mut item) => {
+                if item.category == Category::IncompleteDownloads
+                    && crate::util::now().saturating_sub(item.newest_mtime)
+                        < crate::inventory::DOWNLOAD_STALE_SECONDS
+                {
+                    return;
+                }
                 // Size filtering happens before the git check so small items
                 // do not each cost a process spawn.
                 let minimum = if rule.is_personal_file() {
@@ -466,6 +531,20 @@ impl Walker<'_> {
             }
             Err(e) => self.sink.warn(path, &e.to_string()),
         }
+    }
+
+    fn add_bundle(&self, path: &Path) -> bool {
+        let Some(category) = crate::inventory::bundle_category(self.env, path) else {
+            return false;
+        };
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !util::is_dataless(&meta))
+        {
+            return false;
+        }
+        if let Some(rule) = self.inventory_rule(category) {
+            self.add(rule, path);
+        }
+        true
     }
 
     fn add_file(&self, path: &Path, dev: u64) {
@@ -520,8 +599,13 @@ impl Walker<'_> {
 
         subdirs.into_par_iter().for_each(|name| {
             let path = dir.join(&name);
+            if self.skip.contains(&path) {
+                return;
+            }
+            if self.add_bundle(&path) {
+                return;
+            }
             if name == ".git"
-                || self.skip.contains(&path)
                 || crate::personal::is_bundle(&path)
                 || protect::check_walk(self.env, &path).is_err()
             {
@@ -946,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn general_files_skip_protected_hidden_and_bundled_data_and_links() {
+    fn general_files_skip_hidden_data_and_links_and_report_protected_bundles_whole() {
         let (_d, env, catalog) = setup();
         let size = 10 * 1024 * 1024;
         for name in [
@@ -969,7 +1053,13 @@ mod tests {
             env.home.join("Downloads/linked.zip"),
         )
         .unwrap();
-        assert_eq!(scan(&env, &catalog, &ScanOptions::default()).items, []);
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items.len(), 2, "{:?}", report.items);
+        assert!(report.items.iter().all(|item| item.risk == Risk::Protected
+            && matches!(
+                item.category,
+                Category::Applications | Category::PhotoLibraries
+            )));
     }
 
     #[test]
@@ -988,7 +1078,10 @@ mod tests {
                     }
                     write(&project.join(dir_name).join("f"), 1);
                 }
-                crate::rules::Matcher::PersonalFiles {} => continue, // Covered by personal-file fixtures.
+                // Covered by personal-file and managed-data fixtures.
+                crate::rules::Matcher::PersonalFiles {} | crate::rules::Matcher::Inventory {} => {
+                    continue;
+                }
             }
             expected.insert(rule.id.clone());
         }

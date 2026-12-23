@@ -12,61 +12,7 @@ pub const MAX_ROWS: usize = 20_000;
 const PRELOAD_COUNT: usize = 8;
 const PRELOAD_TIME: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Filter {
-    pub text: String,
-    terms: Vec<String>,
-    minimum: u64,
-    older_than: Option<i64>,
-    extension: Option<String>,
-}
-
-impl Filter {
-    pub fn parse(text: String, now: i64) -> Result<Self, String> {
-        let mut filter = Self::default();
-        for term in text.split_whitespace() {
-            if let Some(size) = term.strip_prefix("min:") {
-                filter.minimum = size
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_mul(1024 * 1024))
-                    .ok_or_else(|| "Use min:100 for a minimum of 100 MiB.".to_owned())?;
-            } else if let Some(age) = term.strip_prefix("older:") {
-                let age = raccoon_core::time::parse_duration(age).map_err(|_| {
-                    "Use older:30d for a modification age of at least 30 days.".to_owned()
-                })?;
-                let seconds =
-                    i64::try_from(age.as_secs()).map_err(|_| "Age is too large.".to_owned())?;
-                filter.older_than = Some(now.saturating_sub(seconds));
-            } else if let Some(extension) = term.strip_prefix("ext:") {
-                let extension = extension.trim_start_matches('.');
-                if extension.is_empty() {
-                    return Err("Use ext:zip to match ZIP files.".to_owned());
-                }
-                filter.extension = Some(extension.to_lowercase());
-            } else {
-                filter.terms.push(term.to_lowercase());
-            }
-        }
-        filter.text = text;
-        Ok(filter)
-    }
-
-    pub fn matches(&self, path: &Path, is_dir: bool, bytes: u64, modified: i64) -> bool {
-        bytes >= self.minimum
-            && self.older_than.is_none_or(|cutoff| modified <= cutoff)
-            && self.extension.as_ref().is_none_or(|ext| {
-                !is_dir
-                    && path
-                        .extension()
-                        .is_some_and(|e| e.to_string_lossy().to_lowercase() == *ext)
-            })
-            && (self.terms.is_empty() || {
-                let path = path.to_string_lossy().to_lowercase();
-                self.terms.iter().all(|term| path.contains(term))
-            })
-    }
-}
+pub use raccoon_core::filter::Filter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

@@ -91,6 +91,8 @@ pub struct NoArgs {}
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScanInput {
+    /// Path/size/age/extension filter, or kind:screenshots, kind:screen-recordings, kind:old-downloads, kind:recent-downloads.
+    pub filter: Option<String>,
     /// Folders to scan instead of the default locations: absolute paths
     /// or `~/…`.
     #[serde(default)]
@@ -262,7 +264,11 @@ impl Calls {
 
     pub fn scan(&self, input: ScanInput, cancel: Arc<AtomicBool>) -> Result {
         let session = self.session()?;
-        let full = input.roots.is_empty() && input.rules.is_empty();
+        let filter = raccoon_core::filter::Filter::parse(input.filter.unwrap_or_default(), now())
+            .map_err(|message| ToolError::new("usage", message))?
+            .in_home(&session.env.home);
+        let full =
+            input.roots.is_empty() && input.rules.is_empty() && filter.text.trim().is_empty();
         let roots = input
             .roots
             .iter()
@@ -284,7 +290,7 @@ impl Calls {
         // asked while the walk runs.
         let host = std::env::var("DOCKER_HOST").ok();
         let probe_cancel = Arc::clone(&cancel);
-        let (report, docker) = raccoon_core::docker::alongside(
+        let (mut report, docker) = raccoon_core::docker::alongside(
             full.then_some(|| {
                 raccoon_core::docker::usage_with(&self.docker, host.as_deref(), &probe_cancel)
             }),
@@ -298,6 +304,7 @@ impl Calls {
                 })
             },
         );
+        report.retain_filter(&filter);
         if report.cancelled {
             // A partial scan has wrong sizes and missing items; never plan
             // from it.

@@ -201,8 +201,12 @@ async function pollScan() {
   await loadScan();
 }
 
+let scanRequest = 0;
 async function loadScan() {
-  const { status: code, data } = await api("GET", "/api/scan");
+  const request = ++scanRequest;
+  const filter = $("clean-filter").value || "";
+  const { status: code, data } = await api("GET", `/api/scan?filter=${encodeURIComponent(filter)}`);
+  if (request !== scanRequest) return;
   if (code !== 200) return showError(data, "could not load the scan");
   scan = data.scan;
   modes = data.remove_modes || {};
@@ -299,6 +303,7 @@ function renderClean() {
     row.append(
       pick,
       el("td", display(d.item.path), "path"),
+      el("td", d.item.category.replaceAll("-", " ")),
       el("td", bytes(d.item.bytes), "num"),
       el("td", d.item.risk, `risk risk-${d.item.risk}`),
       el("td", d.action, `action action-${d.action}`),
@@ -354,6 +359,7 @@ function renderClean() {
     row.append(
       pick,
       path,
+      el("td", members[0].item.category.replaceAll("-", " ")),
       el("td", bytes(members.reduce((sum, d) => sum + d.item.bytes, 0)), "num"),
       el("td", members[0].item.risk, `risk risk-${members[0].item.risk}`),
       el("td", action, `action action-${action}`),
@@ -408,7 +414,7 @@ function renderDetails(d) {
   const lines = [
     el("p", display(d.item.path), "path strong"),
     el("p", `Action: ${d.action} \u00b7 ${d.reason}`),
-    el("p", `${bytes(d.item.bytes)} \u00b7 ${plural(d.item.files, "file")} \u00b7 ${removal}`),
+    el("p", `${bytes(d.item.bytes)} \u00b7 ${plural(d.item.files, "file")} \u00b7 ${age(d.item.newest_mtime)} \u00b7 ${removal}`),
     el("p", `Risk: ${d.item.risk} \u00b7 rule ${d.item.rule_id}`),
   ];
   if (d.item.git) {
@@ -698,6 +704,16 @@ async function init() {
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => show(tab.dataset.view));
   $("scan").addEventListener("click", startScan);
   $("cancel-scan").addEventListener("click", () => api("POST", "/api/scan/cancel", {}));
+  $("clean-filter-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    selected.clear();
+    focusedId = null;
+    loadScan();
+  });
+  $("clean-filter-kind").addEventListener("change", () => {
+    $("clean-filter").value = $("clean-filter-kind").value;
+    $("clean-filter-form").requestSubmit();
+  });
   $("select-auto").addEventListener("click", () => {
     for (const d of scan ? scan.items : []) if (d.action === "auto") selected.add(d.item.id);
     renderClean();

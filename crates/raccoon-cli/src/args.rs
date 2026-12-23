@@ -175,6 +175,9 @@ pub struct ScanCommandArgs {
 
 #[derive(Debug, Args)]
 pub struct ScanArgs {
+    /// Filter by path, min:100 (MiB), older:30d, ext:zip or kind:screenshots/screen-recordings/old-downloads/recent-downloads.
+    #[arg(long, default_value = "", value_parser = parse_filter)]
+    pub filter: String,
     /// Directories to search for personal files, caches and build artifacts (default: home).
     pub roots: Vec<PathBuf>,
     /// Ignore items smaller than this, e.g. 10M or 1G (personal files also have category minimums).
@@ -183,6 +186,11 @@ pub struct ScanArgs {
     /// Only use these rule ids (repeatable).
     #[arg(long = "rule")]
     pub rules: Vec<String>,
+}
+
+fn parse_filter(text: &str) -> Result<String, String> {
+    raccoon_core::filter::Filter::parse(text.to_owned(), raccoon_core::util::now())
+        .map(|_| text.to_owned())
 }
 
 impl ScanArgs {

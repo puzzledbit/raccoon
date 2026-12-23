@@ -13,47 +13,19 @@ mod macos {
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
     use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use anyhow::{Context, ensure};
+    use raccoon_core::app_record::{Record, app_path, valid_identifier};
     use raccoon_core::process::{Limits, run_with};
     use raccoon_core::size::{Progress, measure};
     use raccoon_core::util::{human_bytes, now, read_regular_bounded, sanitize_display};
-    use serde::{Deserialize, Serialize};
 
     use super::{Ctx, Exit, LeftoversAction};
     use crate::output::Table;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Record {
-        version: u8,
-        bundle: PathBuf,
-        identifier: String,
-        recorded_at: i64,
-    }
-
-    fn valid_identifier(id: &str) -> bool {
-        id.len() <= 255
-            && id.contains('.')
-            && id.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-    }
-
-    fn app_path(path: &Path) -> bool {
-        path.is_absolute()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-            && !path.components().any(|part| part == Component::ParentDir)
-    }
 
     fn bundle_id(bundle: &Path) -> anyhow::Result<String> {
         ensure!(app_path(bundle), "expected a macOS .app directory");
@@ -110,6 +82,7 @@ mod macos {
             .open(output)?;
         target.write_all(&bytes)?;
         target.sync_all()?;
+        record.save_to_state(ctx.env())?;
         println!("Recorded {} at {}.", record.identifier, display(output));
         Ok(Exit::Ok)
     }

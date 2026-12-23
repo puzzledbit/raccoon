@@ -180,6 +180,47 @@ fn it_listens_on_loopback_only() {
 }
 
 #[test]
+fn cached_scan_filters_captures_and_downloads_without_changing_the_saved_scan() {
+    let server = start("");
+    for name in [
+        "Desktop/Screenshot.png",
+        "Movies/Screen Recording.mov",
+        "Downloads/old.zip",
+        "Downloads/recent.zip",
+    ] {
+        write(&server.env.home, name);
+        fs::write(server.env.home.join(name), vec![42; 1_200_000]).unwrap();
+    }
+    fs::File::open(server.env.home.join("Downloads/old.zip"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(45 * 86_400))
+        .unwrap();
+    let original = server.scan();
+    let count = original["scan"]["items"].as_array().unwrap().len();
+    for (filter, suffix) in [
+        ("screenshots", "Screenshot.png"),
+        ("screen-recordings", "Screen Recording.mov"),
+        ("old-downloads", "Downloads/old.zip"),
+        ("recent-downloads", "Downloads/recent.zip"),
+    ] {
+        let reply = server.call("GET", &format!("/api/scan?filter=kind%3A{filter}"), None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let doc = reply.json();
+        let items = doc["scan"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{filter}: {doc}");
+        assert!(items[0]["item"]["path"].as_str().unwrap().ends_with(suffix));
+    }
+    let restored = server.call("GET", "/api/scan", None).json();
+    assert_eq!(restored["scan"]["items"].as_array().unwrap().len(), count);
+    assert_eq!(
+        server
+            .call("GET", "/api/scan?filter=kind%3Atypo", None)
+            .status,
+        400
+    );
+}
+
+#[test]
 fn requests_without_the_token_a_wrong_host_or_a_foreign_origin_are_refused() {
     let s = start("");
     let host = s.host();

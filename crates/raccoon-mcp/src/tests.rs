@@ -130,6 +130,46 @@ fn agent_apply_removes_auto_and_queues_ask() {
 }
 
 #[test]
+fn filtered_scan_keeps_capture_files_reviewable_and_managed_data_protected() {
+    let fixture = fixture();
+    for name in [
+        "Desktop/Screenshot.png",
+        "Pictures/Photos.photoslibrary/originals/photo.jpg",
+    ] {
+        let path = fixture.env.home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![42; 1_200_000]).unwrap();
+    }
+    let calls = calls(&fixture, PLAN_TTL);
+    let doc = calls
+        .scan(
+            ScanInput {
+                filter: Some("kind:screenshots".to_owned()),
+                ..ScanInput::default()
+            },
+            no_cancel(),
+        )
+        .unwrap();
+    valid(&doc);
+    assert_eq!(doc["items"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["items"][0]["action"], "ask");
+    let plan_id = plan(&calls, Select::All);
+    let applied = apply(&calls, &plan_id, false).unwrap();
+    valid(&applied);
+    assert_eq!(applied["counts"]["needs_approval"], 1);
+    assert!(fixture.env.home.join("Desktop/Screenshot.png").exists());
+    let all = scan_all(&calls);
+    let library = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["item"]["category"] == "photo-libraries")
+        .unwrap();
+    assert_eq!(library["action"], "never");
+    assert_eq!(library["item"]["risk"], "protected");
+}
+
+#[test]
 fn a_plan_is_used_up_by_a_real_run_but_not_by_a_dry_run() {
     let f = fixture();
     let c = calls(&f, PLAN_TTL);

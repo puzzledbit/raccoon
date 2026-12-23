@@ -140,6 +140,11 @@ pub fn check_rule(env: &Env, path: &Path, rule: &Rule) -> Result<(), Refusal> {
 }
 
 pub fn check_rule_static(env: &Env, path: &Path, rule: &Rule) -> Result<(), Refusal> {
+    if rule.is_inventory() || rule.category.is_managed() {
+        return Err(Refusal::ProtectedLocation {
+            location: crate::inventory::guidance(rule.category).to_owned(),
+        });
+    }
     if rule.is_personal_file() {
         check_personal_static(env, path)
     } else {

@@ -164,11 +164,21 @@ impl<'a> Policy<'a> {
             trace: Vec::new(),
         };
 
-        let protection = if item.category.is_personal() {
-            protect::check_personal_static(self.env, &item.path)
-        } else {
-            protect::check_static(self.env, &item.path, item.artifact)
-        };
+        if item.risk == Risk::Protected || item.category.is_managed() {
+            d.push(
+                Source::Protection,
+                Action::Never,
+                crate::inventory::guidance(item.category),
+            );
+            return d;
+        }
+
+        let protection =
+            if item.category.is_personal() && crate::personal::in_scope(self.env, &item.path) {
+                protect::check_personal_static(self.env, &item.path)
+            } else {
+                protect::check_static(self.env, &item.path, item.artifact)
+            };
         if let Err(refusal) = protection {
             d.push(Source::Protection, Action::Never, refusal.to_string());
             return d;
@@ -248,6 +258,15 @@ impl<'a> Policy<'a> {
     /// Steps that can only lower the action: risk ceiling, other volumes,
     /// recent changes, and what the directory contains.
     fn apply_limits(&self, d: &mut Decision, item: &Item, now: i64) {
+        if item.category == crate::rules::Category::IncompleteDownloads
+            && now.saturating_sub(item.newest_mtime) < crate::inventory::DOWNLOAD_STALE_SECONDS
+        {
+            d.cap(
+                Source::RecentlyModified,
+                Action::Never,
+                "download changed within seven days; it may still be active",
+            );
+        }
         if item.category.is_personal() {
             d.cap(
                 Source::RiskCeiling,
@@ -304,6 +323,9 @@ impl<'a> Policy<'a> {
                 );
             }
             _ => {}
+        }
+        if item.category == crate::rules::Category::IncompleteDownloads && d.action == Action::Ask {
+            d.push(Source::Contents, Action::Ask, "download unchanged for at least seven days; confirm it has stopped and is abandoned before moving it to Trash");
         }
     }
 }

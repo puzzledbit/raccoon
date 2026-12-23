@@ -7,6 +7,7 @@
 #[cfg(not(unix))]
 compile_error!("raccoon currently supports Unix-like systems (macOS and Linux) only");
 
+pub mod app_record;
 pub mod config;
 pub mod docker;
 pub mod document;
@@ -14,9 +15,11 @@ pub mod duplicates;
 pub mod env;
 pub mod exec;
 pub mod explore;
+pub mod filter;
 pub mod fsat;
 pub mod git;
 pub mod group;
+pub mod inventory;
 pub mod journal;
 pub mod pending;
 pub mod personal;

@@ -33,6 +33,20 @@
       <button type="button" id="ask-ai">Ask AI</button>
       <button type="button" id="remove" class="danger" disabled>Remove selected</button>
     </div>
+    <form id="clean-filter-form" class="toolbar">
+      <label for="clean-filter">Filter files</label>
+      <input id="clean-filter" type="search" placeholder="Path, min:100, older:30d, ext:zip" aria-describedby="clean-filter-help">
+      <label for="clean-filter-kind">Quick filter</label>
+      <select id="clean-filter-kind">
+        <option value="">All items</option>
+        <option value="kind:screenshots">Screenshots</option>
+        <option value="kind:screen-recordings">Screen recordings</option>
+        <option value="kind:old-downloads">Old downloads (30+ days)</option>
+        <option value="kind:recent-downloads">Recent downloads (under 30 days)</option>
+      </select>
+      <button type="submit">Apply filter</button>
+    </form>
+    <p id="clean-filter-help" class="muted">Screenshot and recording filters use filenames and folders. Download age uses last modification time. Managed data is read-only.</p>
     <div id="problems-clean" class="problems" hidden></div>
     <p id="totals" class="muted"></p>
     <div class="split">
@@ -42,6 +56,7 @@
           <thead><tr>
             <th scope="col"><span class="visually-hidden">Select</span></th>
             <th scope="col">Path</th>
+            <th scope="col">Category</th>
             <th scope="col" class="num">Size</th>
             <th scope="col">Risk</th>
             <th scope="col">Action</th>

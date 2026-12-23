@@ -42,6 +42,7 @@ const CONFIRM_GRACE: Duration = Duration::from_millis(300);
 /// What the user passed on the command line.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub filter: String,
     pub roots: Vec<PathBuf>,
     pub min_bytes: u64,
     pub rules: Option<HashSet<String>>,
@@ -97,6 +98,7 @@ pub fn run(session: Session, options: &Options) -> Result<(), TuiError> {
         overrides: styling.theme,
     };
     let mut app = App::new(session, now());
+    app.filter.clone_from(&options.filter);
     app.keymap = keys;
     if !warnings.is_empty() {
         app.modal = Some(Modal::Notice {

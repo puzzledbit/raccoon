@@ -14,6 +14,9 @@ pub const FILE_CATEGORIES: &[Category] = &[
     Category::Documents,
     Category::DiskImages,
     Category::OtherLargeFiles,
+    Category::Backups,
+    Category::IncompleteDownloads,
+    Category::Logs,
 ];
 
 pub fn category(path: &Path) -> Category {
@@ -23,6 +26,11 @@ pub fn category(path: &Path) -> Category {
         .unwrap_or("")
         .to_ascii_lowercase();
     match extension.as_str() {
+        "part" | "partial" | "crdownload" | "download" | "filepart" => {
+            Category::IncompleteDownloads
+        }
+        "bak" | "backup" | "old" | "orig" => Category::Backups,
+        "log" | "ips" | "crash" | "dmp" | "core" => Category::Logs,
         "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "mpg" | "mpeg" | "mts"
         | "m2ts" | "3gp" | "flv" => Category::Videos,
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "avif" | "tif" | "tiff"
@@ -40,6 +48,12 @@ pub fn category(path: &Path) -> Category {
         | "azw3" => Category::Documents,
         "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow" | "qcow2" | "sparseimage" => {
             Category::DiskImages
+        }
+        _ if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with('~')) =>
+        {
+            Category::Backups
         }
         _ => Category::OtherLargeFiles,
     }
@@ -89,6 +103,9 @@ pub fn is_bundle(path: &Path) -> bool {
                 | "fcpbundle"
                 | "fcplibrary"
                 | "pvm"
+                | "vmwarevm"
+                | "utm"
+                | "download"
         )
     })
 }
@@ -130,6 +147,9 @@ mod tests {
             ("book.epub", Category::Documents),
             ("machine.qcow2", Category::DiskImages),
             ("unknown", Category::OtherLargeFiles),
+            ("report.bak", Category::Backups),
+            ("debug.log", Category::Logs),
+            ("setup.crdownload", Category::IncompleteDownloads),
         ];
         for (name, expected) in examples {
             let path = env.home.join("Downloads").join(name);

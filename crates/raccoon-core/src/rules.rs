@@ -60,12 +60,25 @@ pub enum Category {
     Documents,
     DiskImages,
     OtherLargeFiles,
+    Backups,
+    IncompleteDownloads,
+    Logs,
+    Games,
+    GameCaches,
+    AppLeftovers,
+    OfflineContent,
+    Applications,
+    PhoneBackups,
+    PhotoLibraries,
+    VirtualMachines,
     Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Matcher {
+    /// App-managed data: measured and explained, never removed by Raccoon.
+    Inventory {},
     /// Visible regular files inside home, classified by extension. Always
     /// review-risk, regardless of a custom rule's configured risk.
     PersonalFiles {},
@@ -117,10 +130,15 @@ impl Rule {
         matches!(self.matcher, Matcher::PersonalFiles {})
     }
 
+    pub fn is_inventory(&self) -> bool {
+        matches!(self.matcher, Matcher::Inventory {})
+    }
+
     /// Checks whether `path` is something this rule produces, re-reading the
     /// parent directory for markers. Used to re-validate plans at apply time.
     pub fn matches_path(&self, env: &Env, path: &Path) -> bool {
         match &self.matcher {
+            Matcher::Inventory {} => crate::inventory::matches(env, self.category, path),
             Matcher::PersonalFiles {} => {
                 crate::personal::in_scope(env, path)
                     && self.category.is_personal()
@@ -181,6 +199,9 @@ impl Catalog {
             .filter(|r| r.applies_to(platform))
             .collect();
         for rule in &mut rules {
+            if rule.is_inventory() {
+                rule.risk = Risk::Protected;
+            }
             if rule.is_personal_file() {
                 rule.risk = rule.risk.max(Risk::Review);
             }
@@ -204,7 +225,9 @@ impl Catalog {
     pub fn known_paths(&self) -> impl Iterator<Item = (&Rule, &str)> {
         self.rules.iter().filter_map(|r| match &r.matcher {
             Matcher::KnownPath { path } => Some((r, path.as_str())),
-            Matcher::ProjectArtifact { .. } | Matcher::PersonalFiles {} => None,
+            Matcher::ProjectArtifact { .. } | Matcher::PersonalFiles {} | Matcher::Inventory {} => {
+                None
+            }
         })
     }
 
@@ -213,7 +236,7 @@ impl Catalog {
             Matcher::ProjectArtifact { dir_name, markers } => {
                 Some((r, dir_name.as_str(), markers.as_slice()))
             }
-            Matcher::KnownPath { .. } | Matcher::PersonalFiles {} => None,
+            Matcher::KnownPath { .. } | Matcher::PersonalFiles {} | Matcher::Inventory {} => None,
         })
     }
 }
@@ -267,6 +290,19 @@ fn artifact(
     }
 }
 
+fn inventory(id: &str, category: Category) -> Rule {
+    Rule {
+        id: id.to_owned(),
+        category,
+        risk: Risk::Protected,
+        description: crate::inventory::guidance(category).to_owned(),
+        platforms: BOTH.to_vec(),
+        matcher: Matcher::Inventory {},
+        managed_git: &[],
+        group: false,
+    }
+}
+
 fn personal(id: &str, category: Category, description: &str) -> Rule {
     Rule {
         id: id.to_owned(),
@@ -296,6 +332,46 @@ pub fn builtin() -> Vec<Rule> {
     const PY_MARKERS: &[&str] = &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"];
 
     vec![
+        personal(
+            "personal-backups",
+            C::Backups,
+            "Backup copies; review before moving to Trash",
+        ),
+        personal(
+            "personal-incomplete-downloads",
+            C::IncompleteDownloads,
+            "Downloads unchanged for at least seven days; confirm they are abandoned before moving to Trash",
+        ),
+        personal(
+            "personal-logs",
+            C::Logs,
+            "Logs, crash reports and diagnostic dumps; review before moving to Trash",
+        ),
+        inventory("inventory-games", C::Games),
+        inventory("inventory-offline-content", C::OfflineContent),
+        inventory("inventory-app-leftovers", C::AppLeftovers),
+        inventory("inventory-applications", C::Applications),
+        inventory("inventory-phone-backups", C::PhoneBackups),
+        inventory("inventory-photo-libraries", C::PhotoLibraries),
+        inventory("inventory-virtual-machines", C::VirtualMachines),
+        inventory("inventory-app-logs", C::Logs),
+        inventory("inventory-download-bundles", C::IncompleteDownloads),
+        known(
+            "steam-shader-cache-macos",
+            C::GameCaches,
+            Regen,
+            MAC,
+            "~/Library/Application Support/Steam/steamapps/shadercache",
+            "Steam shader cache; rebuilt by the game or Steam",
+        ),
+        known(
+            "steam-shader-cache-linux",
+            C::GameCaches,
+            Regen,
+            LINUX,
+            "~/.local/share/Steam/steamapps/shadercache",
+            "Steam shader cache; rebuilt by the game or Steam",
+        ),
         personal(
             "personal-videos",
             C::Videos,
@@ -949,11 +1025,15 @@ mod tests {
     }
 
     #[test]
-    fn builtin_ids_are_unique_and_never_protected() {
+    fn builtin_ids_are_unique_and_only_inventory_rules_are_protected() {
         let rules = builtin();
         let ids: HashSet<_> = rules.iter().map(|r| &r.id).collect();
         assert_eq!(ids.len(), rules.len());
-        assert!(rules.iter().all(|r| r.risk != Risk::Protected));
+        assert!(
+            rules
+                .iter()
+                .all(|r| (r.risk == Risk::Protected) == r.is_inventory())
+        );
     }
 
     #[test]

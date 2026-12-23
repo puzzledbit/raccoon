@@ -190,8 +190,72 @@ fn general_file_scan_and_explain_use_review_rules_and_valid_json() {
         .iter()
         .filter(|rule| rule["matcher"]["kind"] == "personal-files")
         .collect::<Vec<_>>();
-    assert_eq!(general.len(), 8);
+    assert_eq!(general.len(), 11);
     assert!(general.iter().all(|rule| rule["risk"] == "review"));
+}
+
+#[test]
+fn scan_filters_captures_and_home_download_age_with_valid_json() {
+    use std::time::{Duration, SystemTime};
+    let home = Home::new();
+    for name in [
+        "Desktop/Screenshot.png",
+        "Movies/Screen Recording.mov",
+        "Downloads/old.zip",
+        "Downloads/recent.zip",
+        "Documents/old.zip",
+    ] {
+        home.file(name);
+    }
+    for name in ["Downloads/old.zip", "Documents/old.zip"] {
+        fs::File::open(home.path().join(name))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(45 * 86_400))
+            .unwrap();
+    }
+    for (filter, suffix) in [
+        ("kind:screenshots", "Screenshot.png"),
+        ("kind:screen-recordings", "Screen Recording.mov"),
+        ("kind:old-downloads", "Downloads/old.zip"),
+        ("kind:recent-downloads", "Downloads/recent.zip"),
+    ] {
+        let (doc, code) = home.json(&["scan", "--filter", filter]);
+        assert_eq!(code, 0, "{doc}");
+        let items = doc["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{filter}: {doc}");
+        assert!(items[0]["item"]["path"].as_str().unwrap().ends_with(suffix));
+    }
+    let (doc, code) = home.json(&["scan", "--filter", "kind:unknown"]);
+    assert_eq!(code, 2, "{doc}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recording_an_app_makes_its_exact_leftovers_visible_as_protected_data() {
+    let home = Home::new();
+    let bundle = home.path().join("Applications/Recorded.app");
+    fs::create_dir_all(bundle.join("Contents")).unwrap();
+    fs::write(bundle.join("Contents/Info.plist"), br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.Recorded</string></dict></plist>"#).unwrap();
+    let record = home.path().join("record.json");
+    home.cmd()
+        .args([
+            "leftovers",
+            "record",
+            bundle.to_str().unwrap(),
+            "--output",
+            record.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    fs::remove_dir_all(&bundle).unwrap();
+    home.file("Library/Caches/com.example.Recorded/cache.bin");
+    let (doc, code) = home.json(&["scan"]);
+    assert_eq!(code, 0, "{doc}");
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{doc}");
+    assert_eq!(items[0]["item"]["category"], "app-leftovers");
+    assert_eq!(items[0]["item"]["risk"], "protected");
+    assert_eq!(items[0]["action"], "never");
 }
 
 #[test]

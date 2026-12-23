@@ -824,10 +824,40 @@ fn cursor_symbol(theme: Theme, focused: bool) -> Span<'static> {
     }
 }
 
+fn category_name(category: raccoon_core::Category) -> String {
+    if category == raccoon_core::Category::Logs {
+        "logs & crashes".to_owned()
+    } else {
+        serde_name(&category).replace('-', " ")
+    }
+}
+
+fn category_width(app: &App, wide: bool) -> u16 {
+    let (base, maximum) = if wide { (26, 36) } else { (24, 32) };
+    let length = app
+        .categories()
+        .iter()
+        .filter_map(|entry| entry.category)
+        .filter(|category| {
+            category.is_personal()
+                || category.is_managed()
+                || *category == raccoon_core::Category::GameCaches
+        })
+        .map(|category| category_name(category).width() + 15)
+        .max()
+        .unwrap_or(0);
+    u16::try_from(length)
+        .unwrap_or(maximum)
+        .clamp(base, maximum)
+}
+
 fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     if app.hidden_details.contains(&View::Clean) {
-        let [categories, items] =
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).areas(area);
+        let [categories, items] = Layout::horizontal([
+            Constraint::Length(category_width(app, false)),
+            Constraint::Min(30),
+        ])
+        .areas(area);
         render_categories(frame, categories, app, theme);
         render_items(frame, items, app, theme);
         return;
@@ -835,7 +865,7 @@ fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let wide = area.width >= 120;
     let (left, middle, details) = if wide {
         let [l, m, d] = Layout::horizontal([
-            Constraint::Length(26),
+            Constraint::Length(category_width(app, true)),
             Constraint::Min(40),
             Constraint::Length(44),
         ])
@@ -852,7 +882,11 @@ fn render_clean(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             .min(area.height.saturating_sub(6));
         let [top, d] =
             Layout::vertical([Constraint::Min(6), Constraint::Length(details_height)]).areas(area);
-        let [l, m] = Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).areas(top);
+        let [l, m] = Layout::horizontal([
+            Constraint::Length(category_width(app, false)),
+            Constraint::Min(30),
+        ])
+        .areas(top);
         (l, m, d)
     };
     render_categories(frame, left, app, theme);
@@ -868,16 +902,7 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .categories()
         .iter()
         .map(|c| {
-            let name = c.category.map_or_else(
-                || "All".to_owned(),
-                |cat| {
-                    if cat.is_personal() {
-                        serde_name(&cat).replace('-', " ")
-                    } else {
-                        serde_name(&cat)
-                    }
-                },
-            );
+            let name = c.category.map_or_else(|| "All".to_owned(), category_name);
             TableRow::new(vec![
                 Cell::from(head(&name, name_width)),
                 right(human_bytes(c.bytes)),
@@ -1223,6 +1248,18 @@ fn action_summary(
     vec![Line::from(summary)]
 }
 
+fn removal_effect(app: &App, item: &raccoon_core::scan::Item, action: Action) -> String {
+    if action == Action::Never {
+        "kept (read-only or protected)".to_owned()
+    } else {
+        let mode = match app.session.config.remove_mode_for(item) {
+            RemoveMode::Delete => "deleted permanently",
+            RemoveMode::Trash => "moved to Trash",
+        };
+        format!("would be {mode}")
+    }
+}
+
 fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow: bool) {
     if let Some(group) = app.current_group() {
         frame.render_widget(
@@ -1244,10 +1281,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
     };
     let item = &row.item;
     let rule = app.session.catalog.get(&item.rule_id);
-    let mode = match app.session.config.remove_mode_for(item) {
-        RemoveMode::Delete => "deleted permanently",
-        RemoveMode::Trash => "moved to Trash",
-    };
+    let effect = removal_effect(app, item, row.action);
     let details_block = block("Details", false, theme);
     let width = usize::from(details_block.inner(area).width);
     // The selected trace can be newer than the action cached in the list.
@@ -1289,7 +1323,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
     }
     lines.extend([
         Line::from(format!(
-            "{} · {} · {} · would be {mode}",
+            "{} · {} · {} · {effect}",
             human_bytes(item.bytes),
             count_word(usize::try_from(item.files).unwrap_or(usize::MAX), "file"),
             age_text(app.now, item.newest_mtime)
@@ -1940,15 +1974,19 @@ fn modal_content<'a>(
                         .as_deref()
                         .unwrap_or("Path terms · min:100 (MiB) · older:30d · ext:zip"),
                 ),
+                Line::from("kind:screenshots · kind:screen-recordings"),
+                Line::from("kind:old-downloads · kind:recent-downloads (30 days)"),
             ],
             "enter to apply, esc to cancel",
         ),
         Modal::Filter(text) => (
             "Filter list".to_owned(),
-            vec![Line::from(tail(
-                &format!("{}▏", sanitize_display(text)),
-                inner,
-            ))],
+            vec![
+                Line::from(tail(&format!("{}▏", sanitize_display(text)), inner)),
+                Line::from("Clean: min:100 · older:30d · ext:zip"),
+                Line::from("kind:screenshots · kind:screen-recordings"),
+                Line::from("kind:old-downloads · kind:recent-downloads (30 days)"),
+            ],
             "enter to apply, esc to cancel",
         ),
         Modal::Confirm(c) => (

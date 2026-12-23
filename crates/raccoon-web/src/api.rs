@@ -263,7 +263,7 @@ impl Api {
             ("GET", "/api/status") => Ok(self.status()),
             ("POST", "/api/scan/start") => parse::<Empty>(body).map(|_| self.start_scan()),
             ("POST", "/api/scan/cancel") => parse::<Empty>(body).map(|_| self.cancel_scan()),
-            ("GET", "/api/scan") => self.scan(),
+            ("GET", "/api/scan") => self.scan(query(path, "filter")),
             ("GET", "/api/explore") => self.explore(
                 query(path, "path"),
                 query(path, "files_only").as_deref() == Some("true"),
@@ -380,14 +380,28 @@ impl Api {
 
     /// The last scan (`null` before the first), with how each item would
     /// be removed.
-    fn scan(&self) -> Result<Reply, Reply> {
+    fn scan(&self, text: Option<String>) -> Result<Reply, Reply> {
         let session = self.session()?;
+        let filter = raccoon_core::filter::Filter::parse(text.unwrap_or_default(), now())
+            .map_err(|message| error(400, "usage", &message))?
+            .in_home(&session.env.home);
         let policy = session.policy().map_err(|e| internal(&e))?;
         self.with_state(|s| {
             let Some((report, docker)) = &s.scan else {
                 return Ok((200, json!({ "scan": null })));
             };
-            let doc = ScanDocument::new(report, &policy, now(), docker.clone());
+            let mut report = report.clone();
+            report.retain_filter(&filter);
+            let doc = ScanDocument::new(
+                &report,
+                &policy,
+                now(),
+                if filter.text.trim().is_empty() {
+                    docker.clone()
+                } else {
+                    None
+                },
+            );
             let modes: BTreeMap<&str, RemoveMode> = report
                 .items
                 .iter()

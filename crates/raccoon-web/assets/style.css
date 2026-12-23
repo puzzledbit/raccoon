@@ -89,6 +89,8 @@ button {
 }
 
 button:disabled { opacity: 0.5; cursor: default; }
+input[type="search"], select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--fg); background: var(--panel); max-width: 100%; }
+input[type="search"] { width: 26rem; }
 button.danger { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }
 button.link { border: none; background: none; padding: 0; color: var(--accent); text-decoration: underline; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 
@@ -125,6 +127,7 @@ tbody tr[aria-current="true"] td.path { font-weight: 700; }
 .risk-regenerable { color: var(--regen); }
 .risk-redownloadable { color: var(--redown); }
 .risk-review { color: var(--review); }
+.risk-protected { color: var(--muted); }
 .action-never { color: var(--muted); }
 .ai-clean { color: var(--regen); }
 .ai-review { color: var(--redown); }
