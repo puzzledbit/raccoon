@@ -15,7 +15,7 @@ const MAX_CANDIDATES: usize = 25_000;
 const READ_BUDGET: u64 = 8 * 1024 * 1024 * 1024;
 const CHUNK: usize = 8192;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Group {
     pub logical_bytes: u64,
     pub paths: Vec<PathBuf>,
@@ -26,7 +26,7 @@ pub struct Group {
     pub extra_allocated_bytes: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Report {
     pub groups: Vec<Group>,
     pub considered: usize,
@@ -34,6 +34,42 @@ pub struct Report {
     pub candidate_limit: bool,
     pub read_limit: bool,
     pub unavailable: bool,
+}
+
+/// Verify two distinct regular files using fresh no-follow descriptors and
+/// full timestamp checks. Used only after explicit human duplicate/archive review.
+pub fn verify_copy(
+    left: &Path,
+    expected_left: &crate::scan::Identity,
+    right: &Path,
+    expected_right: &crate::scan::Identity,
+) -> io::Result<()> {
+    if crate::scan::Identity::of(left)? != *expected_left
+        || crate::scan::Identity::of(right)? != *expected_right
+        || expected_left.same_object(expected_right)
+    {
+        return Err(io::Error::other(
+            "Copy or keeper changed, or both names identify the same file",
+        ));
+    }
+    let a = inspect(left, expected_left.dev)?;
+    let b = inspect(right, expected_right.dev)?;
+    let cancel = AtomicBool::new(false);
+    let mut reader = Reader {
+        remaining: u64::MAX,
+        cancel: &cancel,
+        bytes_read: 0,
+        limit_hit: false,
+    };
+    if a.stamp.length != b.stamp.length || !reader.equal(&a, &b)? {
+        return Err(io::Error::other("Files are no longer byte-identical"));
+    }
+    let left_file = a.open()?;
+    let right_file = b.open()?;
+    crate::file_copy::verify_metadata(&left_file, &right_file)?;
+    a.verify(&left_file)?;
+    b.verify(&right_file)?;
+    Ok(())
 }
 
 impl Report {

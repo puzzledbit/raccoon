@@ -761,14 +761,26 @@
           "oneOf": [
             {
               "type": "object",
-              "properties": { "kind": { "const": "inventory" } },
-              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "const": "inventory"
+                }
+              },
+              "required": [
+                "kind"
+              ],
               "additionalProperties": false
             },
             {
               "type": "object",
-              "properties": { "kind": { "const": "personal-files" } },
-              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "const": "personal-files"
+                }
+              },
+              "required": [
+                "kind"
+              ],
               "additionalProperties": false
             },
             {
@@ -962,6 +974,9 @@
             "human_command",
             "note"
           ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceChange"
         }
       },
       "required": [
@@ -1219,6 +1234,9 @@
             "human_command",
             "note"
           ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceChange"
         }
       },
       "required": [
@@ -1636,6 +1654,40 @@
         }
       ],
       "description": "Docker's reclaimable space as `docker system df` estimates it. raccoon never runs docker; `command` is for the user."
+    },
+    "SpaceChange": {
+      "type": "object",
+      "properties": {
+        "deleted_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "trashed_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available_before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "available_after": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "deleted_bytes",
+        "trashed_bytes",
+        "available_before",
+        "available_after"
+      ],
+      "additionalProperties": false
     }
   }
 }

@@ -277,6 +277,24 @@ fn run_and_drain(app: &mut App, op: app::Op, input: &mut impl Input) -> io::Resu
     Ok(next)
 }
 
+fn desktop_effect(effect: &Effect, app: &mut App, jobs: &mut Jobs) -> bool {
+    match effect {
+        Effect::PreviewPath(path, identity) => app.preview(path, identity),
+        Effect::CopyPath(path) if jobs.desktop.is_none() => {
+            jobs.desktop = Some(explore_desktop::start(path.clone(), true));
+        }
+        Effect::RevealPath(path) if jobs.desktop.is_none() => {
+            jobs.desktop = Some(explore_desktop::start(path.clone(), false));
+        }
+        Effect::CopyDuplicateExport(text) => {
+            jobs.desktop
+                .get_or_insert_with(|| explore_desktop::copy_export(text.clone()));
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     mut app: App,
@@ -292,18 +310,16 @@ fn event_loop(
         terminal.draw(|frame| ui::render(frame, &app, theme))?;
 
         let effect = next_effect(&mut app, &mut input, &mut confirm_opened, Instant::now, now)?;
+        if desktop_effect(&effect, &mut app, &mut jobs) {
+            continue;
+        }
         match effect {
-            Effect::CopyPath(path) if jobs.desktop.is_none() => {
-                jobs.desktop = Some(explore_desktop::start(path, true));
-            }
-            Effect::CopyDuplicateExport(text) => {
-                jobs.desktop
-                    .get_or_insert_with(|| explore_desktop::copy_export(text));
-            }
-            Effect::RevealPath(path) if jobs.desktop.is_none() => {
-                jobs.desktop = Some(explore_desktop::start(path, false));
-            }
-            Effect::None | Effect::Explore(_) | Effect::CopyPath(_) | Effect::RevealPath(_) => {}
+            Effect::None
+            | Effect::Explore(_)
+            | Effect::CopyPath(_)
+            | Effect::RevealPath(_)
+            | Effect::CopyDuplicateExport(_)
+            | Effect::PreviewPath(..) => {}
             Effect::JumpPath(path) => {
                 let origin = app.explore.path.clone();
                 let home = app.session.env.home.clone();
@@ -372,6 +388,7 @@ fn event_loop(
                     app::Op::Reject(_) => "Rejecting items…",
                     app::Op::Restore(_) => "Putting items back…",
                     app::Op::ForgetHistory(_) => "Updating history…",
+                    app::Op::TrashCopies(_) => "Verifying and moving copies to Trash…",
                 };
                 app.modal = Some(Modal::Notice {
                     title: doing.to_owned(),

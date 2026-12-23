@@ -63,6 +63,17 @@ The formal JSON Schema (draft 2020-12) is [crates/raccoon-core/schemas/raccoon.v
 
 ## Exit codes
 
+`freed_bytes` is a legacy **processed allocation estimate**, including files moved
+to Trash. It is not an amount of disk space recovered. New apply reports include
+`space: {deleted_bytes, trashed_bytes, available_before, available_after}`.
+The first two fields describe allocation measured immediately before removal;
+they remain estimates because of shared blocks and snapshots. Available readings
+describe the home filesystem only and are `null` when unavailable (also in dry
+runs). Their signed difference is an observed filesystem change; concurrent
+activity can affect it, and files on another volume do not necessarily affect
+the home reading. History retains the legacy field for v1 compatibility and
+human interfaces label it **Processed**.
+
 | code | meaning |
 |---|---|
 | 0 | ok |

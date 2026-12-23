@@ -116,7 +116,10 @@ pub enum Command {
     /// Serve the MCP tools on stdin/stdout for an AI agent (always agent
     /// authority; nothing can be approved through it).
     Mcp,
-    /// Open the views of the TUI in your browser, served on 127.0.0.1 only
+    /// Open the desktop experience after a native confirmation.
+    #[cfg(feature = "web")]
+    Desktop,
+    /// Open the views in your browser, served on 127.0.0.1 only
     /// (acts as you; needs an interactive terminal to start).
     #[cfg(feature = "web")]
     Web {

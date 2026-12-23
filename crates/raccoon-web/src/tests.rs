@@ -328,9 +328,15 @@ fn the_page_is_self_contained_with_a_strict_policy() {
     for path in ["/", "/app.js", "/style.css"] {
         let (_, body) = crate::asset(path).unwrap();
         let text = String::from_utf8_lossy(body);
+        // A deliberate user click may open the fixed releases page. No
+        // remote resources, fetches or arbitrary destinations are allowed.
+        let resources = text.replace(
+            "href=\"https://github.com/puzzledbit/raccoon/releases\"",
+            "href=\"manual-updates\"",
+        );
         assert!(
-            !text.contains("http://") && !text.contains("https://"),
-            "{path}: no external URLs"
+            !resources.contains("http://") && !resources.contains("https://"),
+            "{path}: no external resource URLs beyond the manual releases link"
         );
         assert!(!text.contains("innerHTML"), "{path}: data goes in as text");
         // Invisible characters (bidirectional controls in particular) could

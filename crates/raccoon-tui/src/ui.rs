@@ -1671,7 +1671,7 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         Cell::from("OPERATION"),
         Cell::from("WHEN (UTC)"),
         Cell::from("ACTOR"),
-        right("FREED".to_owned()),
+        right("PROCESSED".to_owned()),
         Cell::from("OUTCOMES"),
     ]))
     .column_spacing(spacing)
@@ -1867,6 +1867,9 @@ fn help_search(query: &str, width: usize, keymap: &crate::keymap::Keymap) -> Vec
     lines.extend(
         HELP.iter()
             .chain(&[
+                ("0", "Home: disk space and review overview"),
+                ("p K z", "Clean: local preview, Keep, Snooze 30 days"),
+                ("d", "Duplicates: review copies after choosing a keeper"),
                 ("Shift ↑/↓", "Extend visible selection in Clean and Pending"),
                 ("S I", "Review selection; toggle details"),
                 ("V", "Explore: volume usage"),

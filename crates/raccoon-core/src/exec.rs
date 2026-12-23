@@ -41,8 +41,40 @@ pub struct ApplyReport {
     pub actor: Actor,
     pub dry_run: bool,
     pub results: Vec<ItemResult>,
+    /// Legacy processed-byte estimate, including Trash. Not disk space freed.
     pub freed_bytes: u64,
+    #[serde(default)]
+    pub space: SpaceChange,
     pub counts: BTreeMap<OutcomeKind, usize>,
+}
+
+/// File allocation estimates and an independent reading of the home volume.
+/// Concurrent activity, snapshots, clones and other volumes affect readings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceChange {
+    pub deleted_bytes: u64,
+    pub trashed_bytes: u64,
+    pub available_before: Option<u64>,
+    pub available_after: Option<u64>,
+}
+
+impl SpaceChange {
+    pub fn from_results(results: &[ItemResult], before: Option<u64>, after: Option<u64>) -> Self {
+        Self {
+            deleted_bytes: results
+                .iter()
+                .filter(|r| matches!(r.outcome, Outcome::Deleted))
+                .map(|r| r.bytes)
+                .sum(),
+            trashed_bytes: results
+                .iter()
+                .filter(|r| matches!(r.outcome, Outcome::Trashed { .. }))
+                .map(|r| r.bytes)
+                .sum(),
+            available_before: before,
+            available_after: after,
+        }
+    }
 }
 
 impl ApplyReport {
@@ -138,15 +170,22 @@ impl Applier<'_> {
         dry_run: bool,
     ) -> Result<ApplyReport, ApplyError> {
         let op_id = op_id(&plan.hash, self.now);
+        let available_before = (!dry_run)
+            .then(|| {
+                crate::explore::volume_usage(&self.env.home)
+                    .ok()
+                    .map(|v| v.available)
+            })
+            .flatten();
         let mut results = Vec::with_capacity(plan.items.len());
         let mut queued = Vec::new();
 
         for planned in &plan.items {
             let item = &planned.item;
-            let outcome = match self.authorize(planned, actor) {
-                Err(outcome) => outcome,
-                Ok((_, mode, _target)) if dry_run => Outcome::DryRun { mode },
-                Ok((fresh, mode, _target)) => self.remove(&fresh, mode),
+            let (outcome, measured_bytes) = match self.authorize(planned, actor) {
+                Err(outcome) => (outcome, item.bytes),
+                Ok((fresh, mode, _target)) if dry_run => (Outcome::DryRun { mode }, fresh.bytes),
+                Ok((fresh, mode, _target)) => (self.remove(&fresh, mode), fresh.bytes),
             };
             if let Outcome::NeedsApproval { reason } = &outcome {
                 queued.push(PendingEntry {
@@ -171,7 +210,7 @@ impl Applier<'_> {
                         path: item.path.clone(),
                         rule_id: item.rule_id.clone(),
                         risk: item.risk,
-                        bytes: item.bytes,
+                        bytes: measured_bytes,
                         outcome: outcome.clone(),
                     })
                     .map_err(ApplyError::Journal)?;
@@ -180,7 +219,7 @@ impl Applier<'_> {
                 item_id: item.id.clone(),
                 path: item.path.clone(),
                 rule_id: item.rule_id.clone(),
-                bytes: item.bytes,
+                bytes: measured_bytes,
                 outcome,
             });
         }
@@ -198,6 +237,17 @@ impl Applier<'_> {
             plan_id: plan.id.clone(),
             actor: actor.clone(),
             dry_run,
+            space: SpaceChange::from_results(
+                &results,
+                available_before,
+                (!dry_run)
+                    .then(|| {
+                        crate::explore::volume_usage(&self.env.home)
+                            .ok()
+                            .map(|v| v.available)
+                    })
+                    .flatten(),
+            ),
             freed_bytes: results
                 .iter()
                 .filter(|r| r.outcome.removed())

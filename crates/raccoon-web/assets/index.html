@@ -11,8 +11,11 @@
 <header class="top">
   <h1>raccoon</h1>
   <nav aria-label="Views">
-    <button type="button" class="tab" data-view="clean" aria-current="page">Clean</button>
+    <button type="button" class="tab" data-view="home" aria-current="page">Home</button>
+    <button type="button" class="tab" data-view="clean">Clean</button>
     <button type="button" class="tab" data-view="explore">Explore</button>
+    <button type="button" class="tab" data-view="duplicates">Duplicates</button>
+    <button type="button" class="tab" data-view="settings">Preferences</button>
     <button type="button" class="tab" data-view="pending">Pending</button>
     <button type="button" class="tab" data-view="history">History</button>
   </nav>
@@ -22,8 +25,25 @@
 <main>
   <p id="no-token" class="notice" hidden>This page needs the link that <code>raccoon web</code> printed in your terminal; it contains a token that works until that server stops. Paste the link into this tab, or run <code>raccoon web</code> again for a new one.</p>
   <p id="alert" class="alert" role="alert" hidden></p>
+  <div id="undo" class="notice" role="status" hidden></div>
+  <p id="review-reminder" class="notice" role="status" hidden></p>
 
-  <section id="view-clean" class="view" aria-labelledby="h-clean">
+  <section id="view-home" class="view" aria-labelledby="h-home">
+    <div class="dashboard-heading"><div><h2 id="h-home">Your storage</h2><p class="muted">Understand your disk. Review what you no longer need.</p></div><button type="button" id="home-scan">Scan again</button></div>
+    <div id="dashboard" aria-live="polite"><p class="muted">Reading disk space&#8230;</p></div>
+    <h3>Where the scanned space goes</h3><p class="muted">Select a category to review its files. This map covers discovered items, not the entire disk.</p>
+    <div id="usage-map" class="usage-map"></div>
+    <div id="home-features"></div>
+    <h3>What changed</h3><div id="growth"><p class="muted">Two complete scans with the same coverage are needed to compare usage.</p></div>
+    <h3>Start a guided review</h3>
+    <p class="muted">Choose a collection. Review one file at a time; nothing is selected for removal automatically.</p>
+    <div class="toolbar" id="guided-presets"></div>
+    <form id="goal-form" class="toolbar"><label for="space-goal">Space goal (GiB)</label><input id="space-goal" type="number" min="1" max="100000" value="10"><button type="submit">Review largest files for this goal</button></form>
+    <p id="goal-note" class="muted"></p>
+    <div id="guided-review" class="details" hidden></div>
+  </section>
+
+  <section id="view-clean" class="view" aria-labelledby="h-clean" hidden>
     <h2 id="h-clean" class="visually-hidden">Clean</h2>
     <div class="toolbar">
       <button type="button" id="scan">Scan</button>
@@ -32,6 +52,7 @@
       <button type="button" id="clear-selection">Clear selection</button>
       <button type="button" id="ask-ai">Ask AI</button>
       <button type="button" id="remove" class="danger" disabled>Remove selected</button>
+      <button type="button" id="archive">Archive selected to a drive</button>
     </div>
     <form id="clean-filter-form" class="toolbar">
       <label for="clean-filter">Filter files</label>
@@ -49,6 +70,7 @@
     <p id="clean-filter-help" class="muted">Screenshot and recording filters use filenames and folders. Download age uses last modification time. Managed data is read-only.</p>
     <div id="problems-clean" class="problems" hidden></div>
     <p id="totals" class="muted"></p>
+    <p id="category-note" class="notice" hidden></p>
     <div class="split">
       <div class="table-wrap">
         <table id="items">
@@ -89,6 +111,19 @@
     </div>
   </section>
 
+  <section id="view-duplicates" class="view" aria-labelledby="h-duplicates" hidden>
+    <h2 id="h-duplicates">Review exact duplicates</h2>
+    <p class="muted">An explicit scan reads local file contents to compare them. Choose a keeper for a group before reviewing the other copies. Only eligible personal files can be moved to Trash; protected and managed data stay protected.</p>
+    <form id="duplicates-form" class="toolbar"><label for="duplicates-root">Folder</label><input id="duplicates-root" type="text" value="~/Downloads" required><button id="duplicates-scan" type="submit">Find exact duplicates</button></form>
+    <p id="duplicates-status" role="status"></p><div id="duplicate-groups"></div>
+  </section>
+  <section id="view-settings" class="view" aria-labelledby="h-settings" hidden>
+    <h2 id="h-settings">Preferences</h2>
+    <h3>Keep, ignored folders and snoozed files</h3><p class="muted">Keep applies until you remove it here. Snooze lasts 30 days and ends early if the file changes.</p><div id="preferences-list"></div>
+    <h3>Optional alerts</h3><p class="muted">Alerts appear while Raccoon is open. They never remove files or send data elsewhere.</p>
+    <form id="alerts-form"><p><label><input id="alerts-enabled" type="checkbox"> Show low-space alerts and review reminders</label></p><p><label for="alert-space">Alert below available space (GiB)</label> <input id="alert-space" type="number" min="1" max="100000" value="10" required></p><p><label for="alert-days">Remind me after days without a complete scan</label> <input id="alert-days" type="number" min="1" max="365" value="30" required></p><button type="submit">Save alert preferences</button></form>
+    <h3>Desktop and updates</h3><p>Launch the packaged Raccoon app or run <code>raccoon desktop</code>. A native confirmation opens this local experience.</p><p><a href="https://github.com/puzzledbit/raccoon/releases" target="_blank" rel="noopener noreferrer">Check releases and installation instructions</a></p>
+  </section>
   <section id="view-pending" class="view" aria-labelledby="h-pending" hidden>
     <h2 id="h-pending" class="visually-hidden">Pending</h2>
     <p class="muted">Items an agent wanted to remove but your policy asks you about.</p>

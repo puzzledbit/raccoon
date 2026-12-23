@@ -104,6 +104,7 @@ pub struct Policy<'a> {
     config: &'a Config,
     decisions: &'a Decisions,
     overrides: Vec<(GlobMatcher, &'a str, Action)>,
+    preferences: crate::insights::Preferences,
 }
 
 impl<'a> Policy<'a> {
@@ -135,6 +136,8 @@ impl<'a> Policy<'a> {
             config,
             decisions,
             overrides,
+            preferences: crate::insights::Preferences::load(env)
+                .map_err(|e| ConfigError::Invalid(format!("review preferences: {e}")))?,
         })
     }
 
@@ -185,6 +188,10 @@ impl<'a> Policy<'a> {
         }
 
         let profile = self.config.policy.profile;
+        if let Some(reason) = self.preferences.reason(item, now) {
+            d.push(Source::Remembered, Action::Never, reason);
+            return d;
+        }
         let base = match (profile, item.risk) {
             (Profile::Auto, Risk::Regenerable) => Action::Auto,
             (_, Risk::Protected) => Action::Never,

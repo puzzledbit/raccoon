@@ -139,6 +139,20 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         Command::Policy { action } => policy_cmd(&mut ctx, action),
         Command::Rules => rules_cmd(&ctx),
         #[cfg(feature = "web")]
+        Command::Desktop => {
+            if raccoon_core::desktop::confirm_launch()? {
+                raccoon_web::serve(
+                    ctx.session.env.clone(),
+                    &raccoon_web::Options {
+                        port: 0,
+                        open: true,
+                        idle: Duration::from_secs(1800),
+                    },
+                )?;
+            }
+            Ok(Exit::Ok)
+        }
+        #[cfg(feature = "web")]
         Command::Web {
             port,
             no_open,
@@ -820,16 +834,26 @@ fn print_apply(ctx: &Ctx, report: &ApplyReport) -> anyhow::Result<()> {
             .map(|r| r.bytes)
             .sum();
         println!(
-            "\nDry run: would free {}. Nothing was changed.",
+            "\nDry run: would process {}. Nothing was changed.",
             human_bytes(would)
         );
         return Ok(());
     }
     let op = report.op_id.as_deref().unwrap_or_default();
     println!(
-        "\nFreed {} (operation {op}).",
-        human_bytes(report.freed_bytes)
+        "\nDeleted {}; moved {} to Trash (still uses space). Operation {op}.",
+        human_bytes(report.space.deleted_bytes),
+        human_bytes(report.space.trashed_bytes)
     );
+    if let (Some(before), Some(after)) =
+        (report.space.available_before, report.space.available_after)
+    {
+        println!(
+            "Available on home filesystem: {} -> {} (observed; other activity and snapshots may affect it).",
+            human_bytes(before),
+            human_bytes(after)
+        );
+    }
     if !queued.is_empty() {
         if report.actor.is_human() {
             println!("{} item(s) were queued for approval.", queued.len());
@@ -980,7 +1004,7 @@ fn history_cmd(ctx: &Ctx, limit: usize) -> anyhow::Result<Exit> {
         return Ok(Exit::Ok);
     }
     let mut table =
-        Table::new(&["OP", "WHEN", "ACTOR", "ITEMS", "FREED", "OUTCOMES"]).right_align(&[3, 4]);
+        Table::new(&["OP", "WHEN", "ACTOR", "ITEMS", "PROCESSED", "OUTCOMES"]).right_align(&[3, 4]);
     for op in ops.iter().rev() {
         let when = raccoon_core::time::format_utc(op.at);
         let outcomes: Vec<String> = op

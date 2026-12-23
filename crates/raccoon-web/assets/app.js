@@ -147,7 +147,13 @@ function problem(outcome) {
 function outcome(report) {
   const counts = report.counts || {};
   const parts = Object.entries(counts).map(([k, v]) => `${k.replace(/_/g, " ")} ${v}`);
-  return `Freed ${bytes(report.freed_bytes || 0)}${parts.length ? ` (${parts.join(", ")})` : ""}.`;
+  const space = report.space || {};
+  let observed = "";
+  if (space.available_before !== null && space.available_before !== undefined && space.available_after !== null && space.available_after !== undefined) {
+    const change=space.available_after-space.available_before;
+    observed=` Observed home-volume available-space change: ${change>=0?"+":"\u2212"}${bytes(Math.abs(change))}; other activity and snapshots can affect this.`;
+  }
+  return `Deleted ${bytes(space.deleted_bytes || 0)}; moved ${bytes(space.trashed_bytes || 0)} to Trash (still uses space)${parts.length ? ` (${parts.join(", ")})` : ""}.${observed}`;
 }
 
 // --------------------------------------------------------------- views ---
@@ -161,6 +167,8 @@ function show(view) {
     section.hidden = section.id !== `view-${view}`;
   }
   clearAlert();
+  if (view === "home") loadDashboard();
+  if (view === "settings") loadInsights(true);
   if (view === "explore") loadExplore(explorePath);
   if (view === "pending") loadPending();
   if (view === "history") loadHistory();
@@ -168,6 +176,7 @@ function show(view) {
 
 // --------------------------------------------------------------- clean ---
 
+let categoryFocus = null;
 let scan = null;          // the scan document
 let modes = {};           // item id -> "delete" | "trash"
 let advice = {};          // item id -> suggest row
@@ -214,6 +223,8 @@ async function loadScan() {
   for (const id of [...selected]) if (!ids.has(id)) selected.delete(id);
   if (focusedId && !ids.has(focusedId)) focusedId = null;
   renderClean();
+  loadDashboard();
+  if (reviewActive) await refreshReview();
   if (!scan) return status("No scan yet.");
   // A removal's result stays visible over the rescan that follows it.
   status(lastOutcome ? `${lastOutcome} Scanned again.` : `Scanned in ${(scan.elapsed_ms / 1000).toFixed(1)} s.`);
@@ -260,7 +271,7 @@ function age(mtime) {
 function renderClean() {
   const tbody = $("items").tBodies[0];
   tbody.replaceChildren();
-  const items = scan ? scan.items : [];
+  const items = scan ? scan.items.filter(d => !categoryFocus || d.item.category === categoryFocus) : [];
   $("empty-clean").hidden = items.length > 0;
   $("empty-clean").textContent = scan ? "Nothing to clean." : "Press Scan to look for reclaimable space.";
   const focusRow = (row, show) => {
@@ -300,9 +311,11 @@ function renderClean() {
     const pick = el("td");
     pick.append(box);
     const ai = advice[d.item.id];
+    const pathCell=el("td",display(d.item.path),"path");
+    pathCell.append(el("span",`${bytes(d.item.bytes)} \u00b7 ${d.item.category.replaceAll("-"," ")} \u00b7 ${d.item.risk} \u00b7 ${d.action}${ai?` \u00b7 AI: ${ai.verdict || "no answer"}`:""}`,"mobile-summary"));
     row.append(
       pick,
-      el("td", display(d.item.path), "path"),
+      pathCell,
       el("td", d.item.category.replaceAll("-", " ")),
       el("td", bytes(d.item.bytes), "num"),
       el("td", d.item.risk, `risk risk-${d.item.risk}`),
@@ -426,6 +439,13 @@ function renderDetails(d) {
     lines.push(el("p", `AI (${aiBackend}${aiExperimental ? ", experimental" : ""}): ${ai.verdict || "no answer"}${ai.reason ? ` \u2014 ${ai.reason}` : ""}. Advice only; it does not change the action.`));
   }
   $("details").replaceChildren(...lines);
+  const actions = el("div", "", "toolbar");
+  if (d.item.category && ["videos", "images", "audio", "documents"].includes(d.item.category)) actions.append(actionButton("Preview locally", () => openDesktop(d, true)));
+  actions.append(actionButton(d.action === "never" ? "Manage in file manager" : "Show in file manager", () => openDesktop(d, false)));
+  $("details").append(actions);
+  if (d.action !== "never") {
+    for (const [label, kind] of [["Keep", "keep"], ["Snooze 30 days", "snooze"], ["Ignore this folder", "ignore"]]) actions.append(actionButton(label, () => savePreference(d, kind)));
+  }
 }
 
 function chosen() {
@@ -440,6 +460,8 @@ function updateTotals() {
     : "";
   $("remove").disabled = serverGone || picks.length === 0;
   $("remove").textContent = picks.length ? `Remove ${plural(picks.length, "item")} (${bytes(size)})` : "Remove selected";
+  const note=$("category-note");note.hidden=!categoryFocus;
+  if(categoryFocus)note.replaceChildren(el("span",`Showing ${categoryFocus.replaceAll("-"," ")}. `),actionButton("Show all categories",()=>{categoryFocus=null;renderClean();}));
 }
 
 /// The confirm dialog body: items grouped by how they will be removed.
@@ -472,6 +494,7 @@ async function removeSelected() {
   selected.clear();
   showProblems("clean", data.results.filter((r) => problem(r.outcome)).map((r) => [r.path, problem(r.outcome)]));
   lastOutcome = outcome(data);
+  offerUndo(data);
   status(lastOutcome);
   startScan();
 }
@@ -658,7 +681,7 @@ async function loadHistory() {
     const item = el("li");
     const when = new Date(op.at * 1000).toLocaleString();
     const counts = Object.entries(op.counts).map(([k, v]) => `${k.replace(/_/g, " ")} ${v}`).join(", ");
-    item.append(el("p", `${when} \u00b7 ${op.actor} \u00b7 freed ${bytes(op.freed_bytes)} \u00b7 ${counts}`, "strong"));
+    item.append(el("p", `${when} \u00b7 ${op.actor} \u00b7 processed ${bytes(op.freed_bytes)} \u00b7 ${counts}`, "strong"));
     const entries = el("ul");
     for (const e of op.entries) entries.append(el("li", `${e.outcome.status.replace(/_/g, " ")}  ${bytes(e.bytes)}  ${display(e.path)}`));
     item.append(entries);
@@ -693,6 +716,186 @@ async function restoreOp(op, trashed) {
   status(`Put back ${done} of ${plural(results.length, "item")}.`);
 }
 
+async function loadDashboard() {
+  const { status: code, data } = await api("GET", "/api/dashboard");
+  if (code !== 200) return showError(data, "could not read storage");
+  const box = $("dashboard");
+  const cards = el("div", "", "storage-cards");
+  const card = (label, value, note) => {
+    const node = el("div", "", "storage-card");
+    node.append(el("h3", label), el("p", value, "storage-number"), el("p", note, "muted"));
+    cards.append(node);
+  };
+  if (data.volume) {
+    card("Available on disk", bytes(data.volume.available), `${bytes(data.volume.used)} used of ${bytes(data.volume.capacity)}. Home filesystem; reserved space can make totals differ.`);
+  } else card("Available on disk", "Unavailable", data.volume_error || "Could not read this filesystem.");
+  card("Ready to clean", data.has_scan ? bytes(data.ready.bytes) : "Scan needed", `${plural(data.ready.count,"item")} allowed by your policy. Allocation estimate; review before removal.`);
+  card("Needs review", data.has_scan ? bytes(data.review.bytes) : "Scan needed", `${plural(data.review.count,"item")} awaiting your decision. Personal files go to Trash.`);
+  card("Managed in another app", data.has_scan ? bytes(data.managed.bytes) : "Scan needed", `${plural(data.managed.count,"managed item")}: apps, libraries or backups. Use their owning app to manage them.`);
+  box.replaceChildren(cards, el("p", "Moving files to Trash does not free their space. Empty Trash in your file manager when you are sure. Snapshots, shared blocks and other activity affect available space.", "notice"));
+  if (data.partial) box.append(el("p", "Partial scan: some locations were unavailable. Totals cover only the items found.", "problems"));
+  if(data.kept.count)box.append(el("p",`${plural(data.kept.count,"item")} (${bytes(data.kept.bytes)}) kept by your policy or review preferences.`,"muted"));
+  const map = $("usage-map"); map.replaceChildren();
+  const categories = Object.entries(data.categories).sort((a,b) => b[1].bytes-a[1].bytes);
+  const total = categories.reduce((sum, [,v]) => sum+v.bytes,0);
+  for (const [category, bucket] of categories) {
+    const label=`${category.replaceAll("-", " ")} \u00b7 ${bytes(bucket.bytes)} \u00b7 ${plural(bucket.count,"item")}`;
+    const button = el("button", label, "usage-category");button.setAttribute("aria-label",label);
+    const meter = el("progress"); meter.max = 100; meter.value = total ? bucket.bytes/total*100 : 0; meter.setAttribute("aria-hidden", "true"); button.append(meter);
+    button.addEventListener("click", async () => { $("clean-filter").value = ""; selected.clear(); await loadScan(); categoryFocus = category; renderClean(); show("clean"); });
+    map.append(button);
+  }
+  if (!categories.length) map.append(el("p", "Scan to discover files and categories.", "muted"));
+  loadInsights(false, data.volume);
+}
+
+function actionButton(label, run) {
+  const button = el("button", label); button.type = "button";
+  button.addEventListener("click", () => Promise.resolve().then(run).catch(error => alertText(error.message)));
+  return button;
+}
+
+async function openDesktop(d, preview) {
+  const {status:code, data} = await api("POST", preview ? "/api/preview" : "/api/reveal", {ids:[d.item.id]});
+  if (code !== 200) showError(data, "could not open the local viewer");
+  else status(preview ? "Opened in your local preview app." : "Opened the file manager. Use the owning app or OS settings to manage protected data.");
+}
+
+function offerUndo(report) {
+  const box = $("undo");
+  const trashed = (report.results || []).filter(r => r.outcome.status === "trashed");
+  box.hidden = false;
+  box.replaceChildren(el("p",outcome(report)));
+  if (!report.op_id || !trashed.length) return;
+  box.append(el("span", `Moved ${plural(trashed.length, "item")} to Trash. `), actionButton("Undo", async () => {
+    const {status:code, data} = await api("POST", "/api/restore", {op_id:report.op_id});
+    if (code !== 200) return showError(data, "could not undo");
+    const failures = data.results.filter(r => r.outcome.status !== "restored");
+    box.replaceChildren(el("p", failures.length ? "Some items could not be restored. Open History for details." : "Items restored."));
+    startScan();
+  }));
+}
+
+let reviewQueue = [];
+let reviewModes = {};
+let reviewActive = false;
+let reviewBusy = false;
+function beginReview(items, goal, removeModes) {
+  reviewActive = true; reviewBusy = false; reviewModes = removeModes || {};
+  reviewQueue = items.filter(d => d.action !== "never").sort((a,b) => b.item.bytes-a.item.bytes);
+  $("goal-note").textContent = goal ? `Goal ${bytes(goal)}. This collection contains ${bytes(reviewQueue.reduce((n,d)=>n+d.item.bytes,0))} of estimated allocation. Trash still uses space; no immediate savings are promised.` : "";
+  renderReview();
+}
+function renderReview() {
+  const box = $("guided-review"); box.hidden = false; box.replaceChildren();
+  if(reviewBusy){box.append(el("p","Refreshing the scan before the next file\u2026"));return;}
+  const d = reviewQueue[0];
+  if (!d) { reviewActive=false;box.append(el("p", "Review complete. Files kept this time remain available in future reviews.")); return; }
+  box.append(el("h3", `${reviewQueue.length} remaining`), el("p", display(d.item.path), "path"), el("p", `${bytes(d.item.bytes)} \u00b7 ${age(d.item.newest_mtime)} \u00b7 ${d.reason}`));
+  if (["videos","images","audio","documents"].includes(d.item.category)) box.append(actionButton("Preview locally", () => openDesktop(d,true)));
+  box.append(actionButton("Keep this time", () => {reviewQueue.shift();renderReview();}), actionButton("Review removal", async () => {
+    if(!reviewModes[d.item.id])return alertText("Scan again before reviewing removal.");
+    const ok = await confirmDialog("Remove this file?", removalBody([{path:d.item.path,bytes:d.item.bytes,mode:reviewModes[d.item.id]}]), reviewModes[d.item.id] === "delete" ? "Delete permanently" : "Move to Trash");
+    if (!ok) return;
+    const {status:code,data} = await api("POST","/api/remove",{ids:[d.item.id]});
+    if(code !== 200) return showError(data,"could not remove");
+    offerUndo(data); status(outcome(data));
+    const failed=data.results.filter(r=>problem(r.outcome));if(failed.length)alertText(failed.map(r=>problem(r.outcome)).join("; "));
+    reviewQueue.shift();reviewBusy=true;renderReview();startScan();
+  }));
+  box.append(actionButton("Keep", async () => {if(await savePreference(d,"keep")){reviewQueue.shift();reviewBusy=true;renderReview();}}),actionButton("Snooze 30 days", async () => {if(await savePreference(d,"snooze")){reviewQueue.shift();reviewBusy=true;renderReview();}}));
+}
+
+async function refreshReview(){
+  const {status:code,data}=await api("GET","/api/scan");if(code!==200||!data.scan)return;
+  const remaining=new Set(reviewQueue.map(d=>d.item.id));reviewQueue=data.scan.items.filter(d=>remaining.has(d.item.id)&&d.action!=="never").sort((a,b)=>b.item.bytes-a.item.bytes);
+  reviewModes=data.remove_modes||{};reviewBusy=false;renderReview();
+}
+
+async function savePreference(d, kind) {
+  if (kind === "ignore" && !await confirmDialog("Ignore this folder?", [el("p", display(d.item.path.replace(/\/[^/]+$/, ""))),el("p", "All cleanup candidates in this folder will be kept until you remove this preference.")], "Ignore folder", false)) return false;
+  const {status:code, data} = await api("POST","/api/preferences",{id:d.item.id,kind});
+  if (code !== 200) {showError(data,"could not save preference");return false;}
+  status(kind === "snooze" ? "Snoozed for 30 days." : "Preference saved."); startScan(); return true;
+}
+
+async function loadInsights(settings, volume) {
+  const {status:code,data} = await api("GET","/api/insights");
+  if(code !== 200) return showError(data,"could not read saved preferences or usage history");
+  const growth = data.growth;
+  const box = $("growth"); box.replaceChildren();
+  if (growth.allocation_change === null) box.append(el("p", "Two complete scans with the same coverage are needed to compare usage.", "muted"));
+  else {
+    const sign = growth.allocation_change >= 0 ? "+" : "\u2212";
+    box.append(el("p", `${sign}${bytes(Math.abs(growth.allocation_change))} in discovered items since ${new Date(growth.baseline*1000).toLocaleString()}.`, "strong"),el("p", "This compares scan allocations, not whole-disk usage. File changes, deletion, shared blocks and scan limits affect comparisons. Up to 60 local baselines are retained.", "muted"));
+    const list=el("ul");for(const change of growth.changes)list.append(el("li",`${change.bytes>=0?"+":"\u2212"}${bytes(Math.abs(change.bytes))}  ${display(change.path)}`));box.append(list);
+  }
+  const prefs = data.preferences;
+  const reminder=$("review-reminder");const alerts=prefs.alerts;
+  const low=volume && volume.available < alerts.low_space_gib*1024**3;
+  const due=!growth.latest || Date.now()/1000-growth.latest > alerts.reminder_days*86400;
+  reminder.hidden=!(alerts.enabled && (low||due));
+  reminder.textContent=low ? `Low disk space: ${bytes(volume.available)} available. Review files to decide what you can remove.` : "It is time to review your storage. Run a complete scan to refresh the overview.";
+  if(!settings)return;
+  $("alerts-enabled").checked=alerts.enabled;$("alert-space").value=alerts.low_space_gib;$("alert-days").value=alerts.reminder_days;
+  const list=$("preferences-list");list.replaceChildren();
+  for(const preference of prefs.exclusions){
+    const row=el("p");row.append(el("span",`${preference.kind} \u00b7 ${display(preference.path)}${preference.until?` \u00b7 until ${new Date(preference.until*1000).toLocaleDateString()}`:""} `),actionButton("Remove preference",async()=>{
+      const {status:code,data}=await api("POST","/api/preferences",{path:preference.path});
+      if(code!==200)return showError(data,"could not remove preference");loadInsights(true);startScan();
+    }));list.append(row);
+  }
+  if(!prefs.exclusions.length)list.append(el("p","No saved Keep, Ignore or Snooze preferences.","muted"));
+}
+
+async function findDuplicates(event){
+  event.preventDefault();$("duplicates-scan").disabled=true;$("duplicates-status").textContent="Comparing files locally\u2026 Large folders can take a while. Limits: 25,000 files and 8 GiB of reads.";
+  try {
+    const {status:code,data}=await api("POST","/api/duplicates/scan",{path:$("duplicates-root").value});
+    if(code!==200)return showError(data,"duplicate scan failed");
+    $("duplicates-status").textContent=`${data.report.groups.length} groups found. ${data.partial?"Partial coverage: some files changed, were unavailable, or a scan limit was reached. Choose a smaller folder for another scan.":"Completed."} Files under 1 MiB and hard links are excluded.`;
+    const box=$("duplicate-groups");box.replaceChildren();
+    data.report.groups.forEach((group,index)=>{
+      const section=el("section","","details duplicate-group");section.append(el("h3",`${group.paths.length} copies \u00b7 ${bytes(group.logical_bytes)} each`));
+      let keeper=null; const copies=new Set(); const inputs=[];
+      for(const path of group.paths){
+        const row=el("div","","duplicate-row");const label=el("label");const radio=el("input");radio.type="radio";radio.name=`keeper-${index}`;
+        label.append(radio,document.createTextNode(` Keep ${display(path)}`));
+        const copyLabel=el("label");const copy=el("input");copy.type="checkbox";copy.disabled=true;copyLabel.append(copy,document.createTextNode(" Move this copy to Trash"));
+        copy.addEventListener("change",()=>{if(copy.checked)copies.add(path);else copies.delete(path);remove.disabled=!copies.size;});
+        radio.addEventListener("change",()=>{keeper=path;copies.clear();for(const [p,input] of inputs){input.disabled=p===keeper;input.checked=p!==keeper;if(input.checked)copies.add(p);}remove.disabled=!copies.size;});
+        inputs.push([path,copy]);row.append(label,copyLabel);section.append(row);
+      }
+      const remove=actionButton("Review selected copies",async()=>{
+        if(!keeper||!copies.size)return;
+        const list=el("ul");for(const path of copies)list.append(el("li",display(path)));
+        if(!await confirmDialog("Move duplicate copies to Trash?",[el("p",`Keeper: ${display(keeper)}`),list,el("p","Contents are verified again. Protected, changed or kept files are refused. Trash still occupies disk space.")],"Move copies to Trash"))return;
+        const {status:code,data}=await api("POST","/api/duplicates/remove",{keeper,copies:[...copies]});
+        if(code!==200)return showError(data,"could not remove duplicates");offerUndo(data);status(outcome(data));
+        const failures=data.results.filter(r=>problem(r.outcome));if(failures.length)alertText(failures.map(r=>`${display(r.path)}: ${problem(r.outcome)}`).join("; "));
+        box.replaceChildren(el("p","Review finished. Scan again before choosing another group."));startScan();
+      });remove.disabled=true;section.append(remove);box.append(section);
+    });
+  } finally {$("duplicates-scan").disabled=false;}
+}
+
+async function archiveSelected(){
+  const picks=chosen();if(!picks.length)return status("Select personal files in Clean first.");
+  if(picks.some(d=>!["videos","images","audio","installers","archives","documents","disk-images","other-large-files","backups","logs","incomplete-downloads"].includes(d.item.category)))return alertText("Archive supports personal files. Select them without caches, apps or managed libraries.");
+  const label=el("label","Existing destination folder on your drive");const input=el("input");input.type="text";input.id="archive-destination";input.placeholder="/Volumes/External/Archive";label.htmlFor=input.id;
+  const list=el("ul");for(const d of picks)list.append(el("li",display(d.item.path)));
+  if(!await confirmDialog("Copy files to your archive drive?",[label,input,list,el("p","Copies are verified byte for byte. Originals stay in place. No existing files are overwritten. If copying fails, partial copies may remain; originals stay untouched.")],"Copy and verify",false))return;
+  const {status:code,data}=await api("POST","/api/archive/copy",{ids:picks.map(d=>d.item.id),destination:input.value});
+  if(code!==200)return showError(data,"copy or verification failed; originals were not removed");
+  const box=$("undo");box.hidden=false;box.replaceChildren(el("p",`Verified ${data.copies.length} copies in ${data.directory}. ${data.same_filesystem?"This destination is on the same filesystem; archiving here will not recover space on that filesystem.":"Originals are still in place."}`));
+  box.append(actionButton("Review moving originals to Trash",async()=>{
+    const list=el("ul");for(const copy of data.copies)list.append(el("li",display(copy.source)));
+    if(!await confirmDialog("Move archived originals to Trash?",[el("p",`Verified archive: ${data.directory}`),list,el("p","Every copy is verified again. Disconnecting the drive or changing any file stops removal. Trash still occupies space until you empty it in your file manager.")],"Move originals to Trash"))return;
+    const {status:code,data:report}=await api("POST","/api/archive/trash",{path:data.directory});
+    if(code!==200)return showError(report,"could not verify or remove originals");offerUndo(report);status(outcome(report));startScan();
+  }));
+}
+
 // ---------------------------------------------------------------- init ---
 
 async function init() {
@@ -703,10 +906,31 @@ async function init() {
   }
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => show(tab.dataset.view));
   $("scan").addEventListener("click", startScan);
+  $("home-scan").addEventListener("click", startScan);
+  $("duplicates-form").addEventListener("submit",findDuplicates);
+  $("archive").addEventListener("click",archiveSelected);
+  $("alerts-form").addEventListener("submit",async event=>{
+    event.preventDefault();const {status:code,data}=await api("POST","/api/alerts",{enabled:$("alerts-enabled").checked,low_space_gib:Number($("alert-space").value),reminder_days:Number($("alert-days").value)});
+    if(code!==200)return showError(data,"could not save alerts");status("Alert preferences saved. Alerts appear while Raccoon is open.");loadDashboard();
+  });
+  setInterval(()=>{if(!serverGone)loadDashboard();},60000);
+  for (const [label, filter] of [["Old downloads","kind:old-downloads"],["Screenshots","kind:screenshots"],["Screen recordings","kind:screen-recordings"],["Large files","min:100"]]) {
+    $("guided-presets").append(actionButton(label, async () => {
+      const {status:code,data} = await api("GET",`/api/scan?filter=${encodeURIComponent(filter)}`);
+      if(code !== 200) return showError(data,"could not load review");
+      beginReview(data.scan ? data.scan.items : [],null,data.remove_modes);
+    }));
+  }
+  $("goal-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const {status:code,data} = await api("GET","/api/scan");
+    if(code === 200) beginReview(data.scan ? data.scan.items : [], Number($("space-goal").value)*1024**3,data.remove_modes);
+  });
   $("cancel-scan").addEventListener("click", () => api("POST", "/api/scan/cancel", {}));
   $("clean-filter-form").addEventListener("submit", (event) => {
     event.preventDefault();
     selected.clear();
+    categoryFocus = null;
     focusedId = null;
     loadScan();
   });
@@ -715,7 +939,7 @@ async function init() {
     $("clean-filter-form").requestSubmit();
   });
   $("select-auto").addEventListener("click", () => {
-    for (const d of scan ? scan.items : []) if (d.action === "auto") selected.add(d.item.id);
+    for (const d of scan ? scan.items : []) if (d.action === "auto" && (!categoryFocus || d.item.category === categoryFocus)) selected.add(d.item.id);
     renderClean();
   });
   $("clear-selection").addEventListener("click", () => { selected.clear(); renderClean(); });
@@ -737,6 +961,7 @@ async function init() {
   }
   if (code !== 200) return;
   home = data.home || "";
+  loadDashboard();
   // Only the very first visit scans by itself; a reload keeps what the
   // user chose (e.g. a cancelled scan stays cancelled).
   if (data.scanning) pollScan();

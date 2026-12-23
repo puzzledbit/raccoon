@@ -122,6 +122,7 @@ pub enum Op {
     Reject(Vec<String>),
     Restore(String),
     ForgetHistory(Option<String>),
+    TrashCopies(Vec<raccoon_core::workflows::CopyProof>),
 }
 
 /// What pressing `y` in a confirmation does.
@@ -200,6 +201,7 @@ pub enum Effect {
     RevealPath(PathBuf),
     JumpPath(PathBuf),
     VolumeUsage(PathBuf),
+    PreviewPath(PathBuf, raccoon_core::scan::Identity),
     /// The human confirmed an operation; the loop shows "Working…" and then
     /// calls [`App::run`].
     Run(Op),
@@ -781,6 +783,34 @@ impl App {
                 Effect::None
             }
             KeyCode::Char(c @ '1'..='5') => self.switch(View::ALL[usize::from(c as u8 - b'1')]),
+            KeyCode::Char('0') => {
+                let report = ScanReport {
+                    items: self.rows.iter().map(|row| row.item.clone()).collect(),
+                    ..ScanReport::default()
+                };
+                match raccoon_core::dashboard::Dashboard::read(
+                    &self.session,
+                    self.scanned.then_some(&report),
+                    self.now,
+                ) {
+                    Ok(dashboard) => {
+                        let volume =
+                            dashboard
+                                .volume
+                                .map_or("Disk space unavailable".to_owned(), |v| {
+                                    format!(
+                                        "Available {} · used {} of {}",
+                                        human_bytes(v.available),
+                                        human_bytes(v.used),
+                                        human_bytes(v.capacity)
+                                    )
+                                });
+                        self.notice("Your storage", &format!("{volume}\nReady to clean: {}\nNeeds review: {}\nManaged in another app: {}\nKept by policy: {}\nAllocation estimates from discovered items.\nTrash still uses disk space. Shared blocks and snapshots affect savings.\n{}",human_bytes(dashboard.ready.bytes),human_bytes(dashboard.review.bytes),human_bytes(dashboard.managed.bytes),human_bytes(dashboard.kept.bytes),if self.warnings>0 {"Partial scan: some locations were unavailable."} else if !self.scanned {"Scan needed for category totals."} else {"Preview, guided review and archive are available in raccoon web."}));
+                    }
+                    Err(e) => self.notice("Storage overview unavailable", &e.to_string()),
+                }
+                Effect::None
+            }
             _ => match self.view {
                 View::Clean => self.on_clean_key(key),
                 View::Explore => self.on_explore_key(key),
@@ -818,6 +848,42 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => state.mark_keep(),
+            KeyCode::Char('d') => {
+                let proof = state.paths().nth(state.cursor).and_then(|(group, _, _)| {
+                    let keeper = group.paths.iter().find(|path| state.kept.contains(*path))?;
+                    let copy_identity = raccoon_core::scan::Identity::of(keeper).ok()?;
+                    group
+                        .paths
+                        .iter()
+                        .filter(|path| *path != keeper)
+                        .map(|path| {
+                            Some(raccoon_core::workflows::CopyProof {
+                                source: path.clone(),
+                                source_identity: raccoon_core::scan::Identity::of(path).ok()?,
+                                copy: keeper.clone(),
+                                copy_identity,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
+                if let Some(proofs) = proof {
+                    let mut lines=vec![DialogLine::Text("Contents are verified again. Protected and changed files are refused. Trash still uses disk space.".to_owned())];
+                    for proof in &proofs {
+                        lines.push(DialogLine::Item {
+                            bytes: 0,
+                            path: proof.source.display().to_string(),
+                            note: format!("keeper: {}", proof.copy.display()),
+                        });
+                    }
+                    self.modal = Some(Modal::Confirm(Confirm {
+                        title: "Move reviewed duplicates to Trash?".to_owned(),
+                        lines,
+                        on_yes: OnYes::Run(Op::TrashCopies(proofs)),
+                    }));
+                } else {
+                    self.notice("Choose a keeper","Press Space on the copy to keep in this group, then d to review the other copies.");
+                }
+            }
             KeyCode::Char('e') => {
                 if let Some(text) = state.export() {
                     return Effect::CopyDuplicateExport(text);
@@ -1000,6 +1066,40 @@ impl App {
         }
         match key.code {
             KeyCode::Char('D') => self.show_docker(),
+            KeyCode::Char('p') if self.pane == Pane::Items => {
+                if let Some(row) = self.current() {
+                    return Effect::PreviewPath(row.item.path.clone(), row.item.identity);
+                }
+            }
+            KeyCode::Char('K' | 'z') if self.pane == Pane::Items => {
+                if let Some(row) = self.current() {
+                    let item = row.item.clone();
+                    let saved = (|| {
+                        let mut preferences =
+                            raccoon_core::insights::Preferences::load(&self.session.env)?;
+                        preferences.set(
+                            &item,
+                            if key.code == KeyCode::Char('K') {
+                                raccoon_core::insights::ExclusionKind::Keep
+                            } else {
+                                raccoon_core::insights::ExclusionKind::Snooze
+                            },
+                            self.now,
+                        );
+                        preferences.save(&self.session.env, &Actor::Human)
+                    })();
+                    match saved {
+                        Ok(()) => {
+                            self.selected.remove(&item.id);
+                            self.set_status(
+                                "Preference saved. Manage saved preferences in raccoon web.",
+                            );
+                            return Effect::Scan;
+                        }
+                        Err(e) => self.notice("Could not save preference", &e.to_string()),
+                    }
+                }
+            }
             KeyCode::Char('i' | 'y') if self.pane == Pane::Items => {
                 if let Some(row) = self.current() {
                     let path = row.item.path.clone();
@@ -1737,7 +1837,7 @@ impl App {
         });
     }
 
-    fn notice(&mut self, title: &str, text: &str) {
+    pub(crate) fn notice(&mut self, title: &str, text: &str) {
         const WIDTH: usize = 70;
         let mut lines = Vec::new();
         let mut line = String::new();
@@ -1819,11 +1919,30 @@ impl App {
 
     // ------------------------------------------------------ operations ----
 
+    pub(crate) fn preview(&mut self, path: &Path, identity: &raccoon_core::scan::Identity) {
+        if let Err(e) = raccoon_core::desktop::preview(path, identity) {
+            self.notice("Preview unavailable", &e.to_string());
+        }
+    }
+
+    fn trash_copies(
+        &mut self,
+        proofs: &[raccoon_core::workflows::CopyProof],
+    ) -> Result<(bool, Vec<DialogLine>), String> {
+        let report = self
+            .session
+            .trash_verified(proofs, &Actor::Human, self.now)
+            .map_err(|e| e.to_string())?;
+        self.duplicates.report = None;
+        Ok(self.outcome_lines(&report.results, report.freed_bytes))
+    }
+
     /// Runs a confirmed operation with human authority (the TUI only runs on
     /// an interactive terminal) and reports the result in a notice. Returns
     /// a rescan when the operation changed what is on disk elsewhere.
     pub fn run(&mut self, op: Op) -> Effect {
         let (rescan, result) = match op {
+            Op::TrashCopies(proofs) => (true,self.trash_copies(&proofs)),
             Op::Remove(ids) => (false, self.remove(&ids)),
             Op::ForgetHistory(id) => (
                 false,
@@ -1963,7 +2082,10 @@ impl App {
         results: &[raccoon_core::exec::ItemResult],
         freed: u64,
     ) -> (bool, Vec<DialogLine>) {
-        let mut lines = vec![DialogLine::Text(format!("Freed {}.", human_bytes(freed)))];
+        let mut lines = vec![DialogLine::Text(format!(
+            "Processed {}. Trash still uses disk space.",
+            human_bytes(freed)
+        ))];
         let mut ok = true;
         for r in results {
             let note = match &r.outcome {

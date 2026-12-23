@@ -128,15 +128,26 @@ impl Session {
         dry_run: bool,
         now: i64,
     ) -> Result<ApplyReport, SessionError> {
-        let policy = self.policy()?;
         let remover = self.remover();
+        self.apply_with_remover(plan, actor, dry_run, now, remover.as_ref())
+    }
+
+    pub(crate) fn apply_with_remover(
+        &self,
+        plan: &Plan,
+        actor: &Actor,
+        dry_run: bool,
+        now: i64,
+        remover: &dyn Remover,
+    ) -> Result<ApplyReport, SessionError> {
+        let policy = self.policy()?;
         let journal = self.journal();
         let pending = self.pending();
         let applier = Applier {
             env: &self.env,
             catalog: &self.catalog,
             policy: &policy,
-            remover: remover.as_ref(),
+            remover,
             journal: &journal,
             pending: &pending,
             now,

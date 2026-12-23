@@ -4,7 +4,7 @@ expression: screen
 ---
 " raccoon  1 Clean  2 Explore  3 Pending  4 History  5 Duplicates                "
 "╭ ▶ History ───────────────────────────────────────────────────────────────────╮"
-"│  OPERATION    WHEN (UTC)           ACTOR           FREED OUTCOMES            │"
+"│  OPERATION    WHEN (UTC)           ACTOR       PROCESSED OUTCOMES            │"
 "│› 0123456789a… 2027-01-15T08:00:00Z agent:cle…  512.0 KiB deleted 1, trashed 1│"
 "│  restore-000… 2027-01-15T08:00:00Z agent:cle…        0 B restored 1          │"
 "│  000000000002 2027-01-15T08:00:00Z agent:cle…  256.0 KiB trashed 1           │"

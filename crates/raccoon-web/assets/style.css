@@ -151,3 +151,25 @@ dialog ul { max-height: 40vh; overflow-y: auto; padding-left: 18px; font-family:
   position: absolute; width: 1px; height: 1px; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap;
 }
+
+nav { flex-wrap: wrap; }
+.dashboard-heading { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:16px; }
+.storage-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:16px; }
+.storage-card { border:1px solid var(--line); border-radius:8px; background:var(--panel); padding:18px; }
+.storage-card h3 { margin:0; }
+.storage-number { font-size:30px; font-weight:650; margin:10px 0; font-variant-numeric:tabular-nums; }
+.usage-map { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:10px; }
+.usage-category { text-align:left; padding:12px; }
+.usage-category progress { display:block; width:100%; height:8px; margin-top:10px; accent-color:var(--accent); }
+.mobile-summary { display:none; }
+.details p, .duplicate-row, #preferences-list p, #undo { overflow-wrap:anywhere; }
+.duplicate-group { margin-bottom:12px; }
+.duplicate-row { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px 20px; margin:12px 0; }
+@media (max-width:640px) {
+  #items th:nth-child(n+3), #items td:nth-child(n+3) { display:none; }
+  #items td.path { white-space:normal; overflow-wrap:anywhere; }
+  .mobile-summary { display:block; font-family:system-ui,sans-serif; font-size:13px; font-weight:400; color:var(--muted); margin-top:4px; }
+  .dashboard-heading { align-items:start; }
+  .dashboard-heading button { flex-shrink:0; }
+}
+input[type=number],input[type=text] { font:inherit; color:var(--fg); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 8px; max-width:100%; }

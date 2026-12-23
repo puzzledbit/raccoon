@@ -9,16 +9,20 @@ compile_error!("raccoon currently supports Unix-like systems (macOS and Linux) o
 
 pub mod app_record;
 pub mod config;
+pub mod dashboard;
+pub mod desktop;
 pub mod docker;
 pub mod document;
 pub mod duplicates;
 pub mod env;
 pub mod exec;
 pub mod explore;
+mod file_copy;
 pub mod filter;
 pub mod fsat;
 pub mod git;
 pub mod group;
+pub mod insights;
 pub mod inventory;
 pub mod journal;
 pub mod pending;
@@ -37,6 +41,7 @@ pub mod size;
 pub mod snapshot;
 pub mod time;
 pub mod util;
+pub mod workflows;
 
 pub use config::Config;
 pub use env::Env;

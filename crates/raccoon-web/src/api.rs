@@ -26,6 +26,9 @@ use raccoon_core::{Env, Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[path = "features.rs"]
+mod features;
+
 /// A response: HTTP status and JSON body.
 pub type Reply = (u16, Value);
 
@@ -35,6 +38,16 @@ const HISTORY_LIMIT: usize = 50;
 /// Every route, so a known path with the wrong method gets 405, not 404.
 const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/status"),
+    ("GET", "/api/dashboard"),
+    ("POST", "/api/preview"),
+    ("POST", "/api/reveal"),
+    ("POST", "/api/duplicates/scan"),
+    ("POST", "/api/duplicates/remove"),
+    ("POST", "/api/archive/copy"),
+    ("POST", "/api/archive/trash"),
+    ("GET", "/api/insights"),
+    ("POST", "/api/preferences"),
+    ("POST", "/api/alerts"),
     ("POST", "/api/scan/start"),
     ("POST", "/api/scan/cancel"),
     ("GET", "/api/scan"),
@@ -50,6 +63,7 @@ const ROUTES: &[(&str, &str)] = &[
 
 #[derive(Debug, Default)]
 struct State {
+    features: features::State,
     /// The latest completed scan, with Docker's report taken alongside.
     scan: Option<(ScanReport, Option<DockerUsage>)>,
     /// The scan in progress, if any.
@@ -261,6 +275,16 @@ impl Api {
         let route = path.split('?').next().unwrap_or_default();
         let result = match (method, route) {
             ("GET", "/api/status") => Ok(self.status()),
+            ("GET", "/api/dashboard") => self.dashboard(),
+            ("POST", "/api/preview") => parse::<Ids>(body).and_then(|i| self.desktop(&i.ids, true)),
+            ("POST", "/api/reveal") => parse::<Ids>(body).and_then(|i| self.desktop(&i.ids, false)),
+            ("POST", "/api/duplicates/scan") => self.duplicates_scan(body),
+            ("POST", "/api/duplicates/remove") => self.duplicates_remove(body),
+            ("POST", "/api/archive/copy") => self.archive_copy(body),
+            ("POST", "/api/archive/trash") => self.archive_trash(body),
+            ("GET", "/api/insights") => self.insights(),
+            ("POST", "/api/preferences") => self.preferences(body),
+            ("POST", "/api/alerts") => self.alerts(body),
             ("POST", "/api/scan/start") => parse::<Empty>(body).map(|_| self.start_scan()),
             ("POST", "/api/scan/cancel") => parse::<Empty>(body).map(|_| self.cancel_scan()),
             ("GET", "/api/scan") => self.scan(query(path, "filter")),
@@ -313,6 +337,39 @@ impl Api {
         })
     }
 
+    fn dashboard(&self) -> Result<Reply, Reply> {
+        let session = self.session()?;
+        let report = self.with_state(|s| s.scan.as_ref().map(|(report, _)| report.clone()));
+        let dashboard = raccoon_core::dashboard::Dashboard::read(&session, report.as_ref(), now())
+            .map_err(|e| internal(&e))?;
+        Ok((200, json!(dashboard)))
+    }
+
+    fn desktop(&self, ids: &[String], preview: bool) -> Result<Reply, Reply> {
+        if ids.len() != 1 {
+            return Err(error(400, "usage", "Choose one item"));
+        }
+        let item = self
+            .with_state(|s| {
+                s.scan
+                    .as_ref()
+                    .and_then(|(scan, _)| scan.items.iter().find(|i| i.id == ids[0]).cloned())
+            })
+            .ok_or_else(|| error(409, "usage", "Scan again before opening this item"))?;
+        let session = self.session()?;
+        if preview {
+            if !item.category.is_personal()
+                || !raccoon_core::personal::in_scope(&session.env, &item.path)
+            {
+                return Err(error(400, "usage", "Choose a personal media file or PDF"));
+            }
+            raccoon_core::desktop::preview(&item.path, &item.identity).map_err(|e| internal(&e))?;
+        } else {
+            raccoon_core::desktop::reveal(&item.path, &item.identity).map_err(|e| internal(&e))?;
+        }
+        Ok((200, json!({"opened":true})))
+    }
+
     /// Starts a full scan in the background; the page polls `status`.
     fn start_scan(&self) -> Reply {
         let session = match self.session() {
@@ -359,6 +416,11 @@ impl Api {
             // neither replaces what the page shows.
             let cancelled = report.cancelled || job.cancel.load(Ordering::Relaxed);
             if !cancelled && s.generation == generation {
+                // History failures do not discard a valid scan. The insights
+                // endpoint reports unreadable state rather than inventing data.
+                if let Err(e) = raccoon_core::insights::History::record(&session, &report, now()) {
+                    eprintln!("could not save usage history: {e}");
+                }
                 s.scan = Some((report, usage));
             }
         });

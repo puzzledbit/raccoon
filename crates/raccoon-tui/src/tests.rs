@@ -20,6 +20,52 @@ use crate::ui::{self, Theme};
 /// Fixed clock (2027-01-15) so ages and history timestamps are stable.
 const NOW: i64 = 1_800_000_000;
 
+#[test]
+fn storage_overview_is_available_at_both_terminal_sizes() {
+    let mut f = fixture();
+    key(&mut f.app, KeyCode::Char('0'));
+    for (width, height) in [(80, 24), (160, 48)] {
+        let screen = render(&f.app, width, height);
+        assert!(screen.contains("Your storage"));
+        assert!(screen.contains("Trash"));
+    }
+    key(&mut f.app, KeyCode::Esc);
+    assert!(f.app.modal.is_none());
+}
+
+#[test]
+fn personal_preview_dispatch_and_keep_do_not_remove_files() {
+    let mut f = fixture_with(&[("Downloads/holiday.mp4", 1_100_000)]);
+    let index = f
+        .app
+        .rows
+        .iter()
+        .position(|r| r.item.path.ends_with("holiday.mp4"))
+        .unwrap();
+    f.app.pane = Pane::Items;
+    f.app.cursor = f
+        .app
+        .visible()
+        .iter()
+        .position(|line| matches!(line,Line::Item(i) if *i==index))
+        .unwrap();
+    let item = f.app.rows[index].item.clone();
+    assert_eq!(
+        key(&mut f.app, KeyCode::Char('p')),
+        Effect::PreviewPath(item.path.clone(), item.identity)
+    );
+    assert_eq!(key(&mut f.app, KeyCode::Char('K')), Effect::Scan);
+    assert!(item.path.exists());
+    rescan(&mut f.app);
+    let row = f
+        .app
+        .rows
+        .iter()
+        .find(|r| r.item.path == item.path)
+        .unwrap();
+    assert_eq!(row.action, raccoon_core::config::Action::Never);
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     app: App,

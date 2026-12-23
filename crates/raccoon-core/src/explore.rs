@@ -83,7 +83,7 @@ pub fn validate_directory(path: &Path, expected: Option<DirectoryId>) -> io::Res
     open_directory(path, expected).map(|_| ())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeUsage {
     pub capacity: u64,
     pub used: u64,
