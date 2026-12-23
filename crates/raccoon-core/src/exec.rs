@@ -234,7 +234,7 @@ impl Applier<'_> {
             .catalog
             .get(&item.rule_id)
             .ok_or_else(|| refused(format!("unknown rule {}", item.rule_id)))?;
-        match protect::check(self.env, &item.path, rule.is_project_artifact()) {
+        match protect::check_rule(self.env, &item.path, rule) {
             Ok(()) => {}
             Err(Refusal::Missing) => return Err(changed("path no longer exists")),
             Err(r) => return Err(refused(r.to_string())),
@@ -244,7 +244,13 @@ impl Applier<'_> {
         }
         let (target, meta) =
             fsat::Target::open_with_metadata(&item.path, &item.identity).map_err(measure_error)?;
+        if rule.is_personal_file() != meta.is_file() {
+            return Err(changed("item type no longer matches its rule"));
+        }
         let identity = Identity::from_metadata(&meta);
+        if rule.is_personal_file() && item.identity != identity {
+            return Err(changed("file was replaced or modified after the scan"));
+        }
         if !item.identity.same_as(&identity, MTIME_TOLERANCE) {
             return Err(changed("directory was replaced or modified after the scan"));
         }
@@ -252,6 +258,9 @@ impl Applier<'_> {
         // Everything the decision depends on is measured again here, so a
         // stale or edited plan cannot carry old ages, sizes or risk classes.
         let fresh = scan::inspect_open(rule, &item.path, &target, &meta).map_err(measure_error)?;
+        if rule.is_personal_file() && fresh.bytes != item.bytes {
+            return Err(changed("file size changed after the scan"));
+        }
         if !target.still_named().map_err(|e| changed(&e.to_string()))? || !target.is_at(&item.path)
         {
             return Err(changed("directory was replaced during the check"));
@@ -277,7 +286,7 @@ impl Applier<'_> {
     /// The configured mode for the item's risk; a plan can only make it
     /// safer (trash instead of delete), never the other way round.
     fn mode(&self, planned: RemoveMode, fresh: &Item) -> RemoveMode {
-        let configured = self.policy.config().remove_mode(fresh.risk);
+        let configured = self.policy.config().remove_mode_for(fresh);
         if planned == RemoveMode::Trash || configured == RemoveMode::Trash {
             RemoveMode::Trash
         } else {

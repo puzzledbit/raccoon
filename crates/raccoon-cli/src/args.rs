@@ -24,7 +24,8 @@ Exit codes: 0 ok, 1 error, 2 usage,
     name = "raccoon",
     version,
     about = "Find and clean reclaimable disk space, safely",
-    long_about = "Find and clean reclaimable disk space: build artifacts, package and tool caches.\n\n\
+    long_about = "Review large videos, images, audio, installers, archives, documents and disk images; clean caches and build artifacts.\n\n\
+        Personal files always require human review and go to Trash. \
         Every item has a risk class and passes through your policy before anything is removed. \
         Agents (MCP, --as-agent, or no terminal) can only remove items the policy marks `auto`; \
         everything else waits for a human in `raccoon pending`.",
@@ -174,9 +175,9 @@ pub struct ScanCommandArgs {
 
 #[derive(Debug, Args)]
 pub struct ScanArgs {
-    /// Directories to search for build artifacts (default: home).
+    /// Directories to search for personal files, caches and build artifacts (default: home).
     pub roots: Vec<PathBuf>,
-    /// Ignore items smaller than this, e.g. 10M or 1G (0 shows everything).
+    /// Ignore items smaller than this, e.g. 10M or 1G (personal files also have category minimums).
     #[arg(long, value_parser = parse_size, default_value = "1M")]
     pub min_size: u64,
     /// Only use these rule ids (repeatable).

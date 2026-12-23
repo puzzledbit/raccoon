@@ -391,7 +391,7 @@ impl Api {
             let modes: BTreeMap<&str, RemoveMode> = report
                 .items
                 .iter()
-                .map(|i| (i.id.as_str(), session.config.remove_mode(i.risk)))
+                .map(|i| (i.id.as_str(), session.config.remove_mode_for(i)))
                 .collect();
             let (status, scan) = document("scan", &doc);
             Ok((status, json!({ "scan": scan, "remove_modes": modes })))
@@ -509,7 +509,7 @@ impl Api {
         let modes: BTreeMap<&str, RemoveMode> = queue
             .entries
             .iter()
-            .map(|e| (e.item.id.as_str(), session.config.remove_mode(e.item.risk)))
+            .map(|e| (e.item.id.as_str(), session.config.remove_mode_for(&e.item)))
             .collect();
         let (status, pending) = document("pending", &queue);
         Ok((status, json!({ "pending": pending, "remove_modes": modes })))

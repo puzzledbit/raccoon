@@ -19,6 +19,7 @@ pub mod git;
 pub mod group;
 pub mod journal;
 pub mod pending;
+pub mod personal;
 pub mod plan;
 pub mod policy;
 pub mod process;

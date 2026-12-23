@@ -209,7 +209,8 @@ impl ExplainDocument {
             .catalog
             .rules()
             .iter()
-            .find(|r| r.matches_path(&session.env, path))
+            .filter(|r| r.matches_path(&session.env, path))
+            .min_by_key(|r| r.is_personal_file())
         else {
             return Ok(Self {
                 path: path.to_path_buf(),

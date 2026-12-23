@@ -1,6 +1,6 @@
 [package]
 name = "raccoon-cli"
-description = "Fast disk cleanup for developers, safe for humans and AI agents"
+description = "Review large files and clean disk space safely, for humans and AI agents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

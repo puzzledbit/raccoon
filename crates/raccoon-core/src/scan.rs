@@ -1,5 +1,5 @@
-//! Finding cleanup candidates: known cache locations plus build artifacts found
-//! by walking the scan roots in parallel.
+//! Finding cleanup candidates: known caches, build artifacts and personal files
+//! found by walking the scan roots in parallel.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -143,7 +143,7 @@ pub fn item_id(path: &Path, rule_id: &str) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
-    /// Directories to search for build artifacts. Empty means the home dir.
+    /// Directories to search for cleanup candidates. Empty means the home dir.
     pub roots: Vec<PathBuf>,
     /// Drop items smaller than this.
     pub min_bytes: u64,
@@ -170,7 +170,7 @@ pub struct ScanReport {
 }
 
 /// Home-relative directories never descended into while looking for
-/// artifacts: they are large, hold no projects, and are covered by
+/// artifacts or personal files: they hold application data and are covered by
 /// known-path rules where relevant.
 const WALK_SKIP: &[&str] = &[
     "Library",
@@ -188,11 +188,6 @@ const WALK_SKIP: &[&str] = &[
     ".docker",
     ".vscode/extensions",
     "go/pkg/mod",
-    // Media folders: no projects, and listing them triggers macOS privacy
-    // prompts. Pass them as explicit roots to include them.
-    "Pictures",
-    "Movies",
-    "Music",
 ];
 
 /// Removes roots nested inside other roots so nothing is walked twice.
@@ -225,11 +220,10 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
         .filter(|(_, path)| roots.iter().any(|root| path.starts_with(root)))
         .collect();
     known.sort_by(|a, b| a.1.cmp(&b.1));
-    let known_paths: HashSet<PathBuf> = known.iter().map(|(_, p)| p.clone()).collect();
+    let known_paths: HashSet<PathBuf> = catalog.known_paths().map(|(_, p)| env.expand(p)).collect();
 
     let artifacts: Vec<ArtifactRule<'_>> = catalog
         .artifacts()
-        .filter(|(rule, _, _)| wanted(rule))
         .map(|(rule, name, markers)| ArtifactRule {
             rule,
             name: OsString::from(name),
@@ -237,10 +231,16 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
         })
         .collect();
 
+    let personal: Vec<&Rule> = catalog
+        .rules()
+        .iter()
+        .filter(|r| r.is_personal_file() && wanted(r))
+        .collect();
     let walker = Walker {
         env,
         opts,
         artifacts: &artifacts,
+        personal: &personal,
         skip: WALK_SKIP
             .iter()
             .map(|rel| env.home.join(rel))
@@ -261,7 +261,17 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
         for root in &roots {
             let walker = &walker;
             s.spawn(move |_| match fs::symlink_metadata(root) {
-                Ok(meta) if meta.is_dir() => walker.walk(root, meta.dev()),
+                Ok(meta)
+                    if meta.is_dir()
+                        && !util::is_dataless(&meta)
+                        && !crate::personal::is_bundle(root)
+                        && protect::check_walk(env, root).is_ok() =>
+                {
+                    walker.walk(root, meta.dev());
+                }
+                Ok(meta) if meta.is_dir() => walker
+                    .sink
+                    .warn(root, "protected or cloud-only directory was not scanned"),
                 Ok(_) => walker.sink.warn(root, "not a directory"),
                 Err(e) => walker.sink.warn(root, &e.to_string()),
             });
@@ -291,7 +301,7 @@ pub fn scan(env: &Env, catalog: &Catalog, opts: &ScanOptions) -> ScanReport {
 /// re-check plan entries right before removal.
 pub fn inspect(rule: &Rule, path: &Path, cancel: &AtomicBool) -> std::io::Result<Item> {
     let mut item = measure_item(rule, path, &Progress::default(), cancel)?;
-    item.git = item.artifact.then(|| git::tracked_status(path));
+    item.git = (item.artifact || rule.is_personal_file()).then(|| git::tracked_status(path));
     Ok(item)
 }
 
@@ -303,9 +313,13 @@ pub(crate) fn inspect_open(
     meta: &fs::Metadata,
 ) -> std::io::Result<Item> {
     let identity = Identity::from_metadata(meta);
-    let usage = size::measure_open(target.directory(), meta, rule.managed_git)?;
+    let usage = if rule.is_personal_file() {
+        personal_usage(meta)?
+    } else {
+        size::measure_open(target.directory(), meta, rule.managed_git)?
+    };
     let mut item = measured_item(rule, path, identity, usage);
-    if item.artifact {
+    if item.artifact || rule.is_personal_file() {
         item.git = Some(git::tracked_status_open(target.parent(), path));
     }
     Ok(item)
@@ -318,9 +332,29 @@ fn measure_item(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> std::io::Result<Item> {
-    let identity = Identity::of(path)?;
-    let usage = size::measure_with(path, rule.managed_git, progress, cancel);
+    let meta = fs::symlink_metadata(path)?;
+    let identity = Identity::from_metadata(&meta);
+    let usage = if rule.is_personal_file() {
+        let usage = personal_usage(&meta)?;
+        progress.files.fetch_add(1, Ordering::Relaxed);
+        progress.bytes.fetch_add(usage.bytes, Ordering::Relaxed);
+        usage
+    } else {
+        size::measure_with(path, rule.managed_git, progress, cancel)
+    };
     Ok(measured_item(rule, path, identity, usage))
+}
+
+fn personal_usage(meta: &fs::Metadata) -> std::io::Result<size::Usage> {
+    if !meta.is_file() || util::is_dataless(meta) {
+        return Err(std::io::Error::other("not a local regular file"));
+    }
+    Ok(size::Usage {
+        bytes: meta.blocks() * 512,
+        files: 1,
+        newest_mtime: meta.mtime(),
+        ..size::Usage::default()
+    })
 }
 
 fn measured_item(rule: &Rule, path: &Path, identity: Identity, usage: size::Usage) -> Item {
@@ -330,7 +364,11 @@ fn measured_item(rule: &Rule, path: &Path, identity: Identity, usage: size::Usag
         path: path.to_path_buf(),
         rule_id: rule.id.clone(),
         category: rule.category,
-        risk: rule.risk,
+        risk: if rule.is_personal_file() {
+            rule.risk.max(Risk::Review)
+        } else {
+            rule.risk
+        },
         artifact,
         bytes: usage.bytes,
         files: usage.files,
@@ -372,6 +410,7 @@ struct Walker<'a> {
     env: &'a Env,
     opts: &'a ScanOptions,
     artifacts: &'a [ArtifactRule<'a>],
+    personal: &'a [&'a Rule],
     skip: HashSet<PathBuf>,
     sink: &'a Sink,
 }
@@ -392,18 +431,26 @@ impl Walker<'_> {
         }
         // Protections are checked again at removal; filtering here keeps
         // refused paths out of the results entirely.
-        if protect::check_static(self.env, path, rule.is_project_artifact()).is_err() {
+        if protect::check_rule_static(self.env, path, rule).is_err() {
             return;
         }
         match measure_item(rule, path, &self.opts.progress, &self.opts.cancel) {
             Ok(mut item) => {
                 // Size filtering happens before the git check so small items
                 // do not each cost a process spawn.
-                if item.bytes < self.opts.min_bytes {
+                let minimum = if rule.is_personal_file() {
+                    rule.category.personal_min_bytes()
+                } else {
+                    0
+                };
+                if item.bytes < self.opts.min_bytes.max(minimum) {
                     return;
                 }
-                if item.artifact {
+                if item.artifact || rule.is_personal_file() {
                     item.git = Some(git::tracked_status(path));
+                }
+                if rule.is_personal_file() && item.git == Some(GitStatus::Tracked) {
+                    return;
                 }
                 if item.unreadable > 0 {
                     self.sink.warn(
@@ -419,6 +466,27 @@ impl Walker<'_> {
             }
             Err(e) => self.sink.warn(path, &e.to_string()),
         }
+    }
+
+    fn add_file(&self, path: &Path, dev: u64) {
+        let category = crate::personal::category(path);
+        let Some(rule) = self.personal.iter().find(|r| r.category == category) else {
+            return;
+        };
+        if !rule.matches_path(self.env, path) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.is_file()
+            || meta.dev() != dev
+            || util::is_dataless(&meta)
+            || meta.blocks() * 512 < category.personal_min_bytes().max(self.opts.min_bytes)
+        {
+            return;
+        }
+        self.add(rule, path);
     }
 
     fn walk(&self, dir: &Path, dev: u64) {
@@ -440,15 +508,23 @@ impl Walker<'_> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             // `file_type` does not follow symlinks, so links are never walked.
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                subdirs.push(name.clone());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => subdirs.push(name.clone()),
+                Ok(t) if t.is_file() && !self.personal.is_empty() => {
+                    self.add_file(&entry.path(), dev);
+                }
+                _ => {}
             }
             names.push(name);
         }
 
         subdirs.into_par_iter().for_each(|name| {
             let path = dir.join(&name);
-            if name == ".git" || self.skip.contains(&path) {
+            if name == ".git"
+                || self.skip.contains(&path)
+                || crate::personal::is_bundle(&path)
+                || protect::check_walk(self.env, &path).is_err()
+            {
                 return;
             }
             let matched = self.artifacts.iter().find(|a| {
@@ -457,7 +533,14 @@ impl Walker<'_> {
                         || markers_present(a.markers, names.iter().map(OsString::as_os_str)))
             });
             if let Some(a) = matched {
-                self.add(a.rule, &path);
+                if self
+                    .opts
+                    .rules
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&a.rule.id))
+                {
+                    self.add(a.rule, &path);
+                }
                 return;
             }
             // Stay on one device, and never list cloud-only directories.
@@ -708,11 +791,11 @@ mod tests {
     }
 
     #[test]
-    fn media_folders_are_skipped_unless_given_as_roots() {
+    fn media_folders_are_included_by_default() {
         let (_d, env, catalog) = setup();
         write(&env.home.join("Movies/edit/package.json"), 1);
         write(&env.home.join("Movies/edit/node_modules/a"), 1);
-        assert_eq!(scan(&env, &catalog, &ScanOptions::default()).items, []);
+        assert_eq!(scan(&env, &catalog, &ScanOptions::default()).items.len(), 1);
         let opts = ScanOptions {
             roots: vec![env.home.join("Movies")],
             ..ScanOptions::default()
@@ -805,6 +888,91 @@ mod tests {
     }
 
     #[test]
+    fn general_files_are_classified_without_overlapping_cleanup_directories() {
+        let (_d, env, catalog) = setup();
+        let examples = [
+            ("Movies/movie.mp4", Category::Videos),
+            ("Pictures/photo.heic", Category::Images),
+            ("Music/song.flac", Category::Audio),
+            ("Downloads/app.dmg", Category::Installers),
+            ("Downloads/app.apk", Category::Installers),
+            ("Downloads/backup.zip", Category::Archives),
+            ("Documents/report.pdf", Category::Documents),
+            ("Desktop/system.iso", Category::DiskImages),
+            ("Downloads/large.data", Category::OtherLargeFiles),
+        ];
+        for (name, category) in examples {
+            write(
+                &env.home.join(name),
+                usize::try_from(category.personal_min_bytes()).unwrap(),
+            );
+        }
+        write(&env.home.join("Downloads/tiny.zip"), 1);
+        write(&env.home.join("Downloads/not-large.data"), 10 * 1024 * 1024);
+        write(&env.home.join("site/package.json"), 1);
+        write(
+            &env.home.join("site/node_modules/video.mp4"),
+            10 * 1024 * 1024,
+        );
+        let report = scan(&env, &catalog, &ScanOptions::default());
+        assert_eq!(report.items.len(), examples.len() + 1, "{:?}", report.items);
+        for (name, category) in examples {
+            let item = report
+                .items
+                .iter()
+                .find(|i| i.path == env.home.join(name))
+                .unwrap();
+            assert_eq!(item.category, category);
+            assert_eq!(item.risk, Risk::Review);
+            assert_eq!(item.files, 1);
+            assert!(!item.artifact);
+            assert_eq!(item.git, Some(GitStatus::Untracked));
+        }
+        let options = ScanOptions {
+            rules: Some(HashSet::from(["personal-videos".to_owned()])),
+            ..ScanOptions::default()
+        };
+        let filtered = scan(&env, &catalog, &options);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].path, env.home.join("Movies/movie.mp4"));
+        let options = ScanOptions {
+            roots: vec![env.home.join("Downloads")],
+            min_bytes: 50 * 1024 * 1024,
+            ..ScanOptions::default()
+        };
+        let filtered = scan(&env, &catalog, &options);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].category, Category::OtherLargeFiles);
+    }
+
+    #[test]
+    fn general_files_skip_protected_hidden_and_bundled_data_and_links() {
+        let (_d, env, catalog) = setup();
+        let size = 10 * 1024 * 1024;
+        for name in [
+            ".ssh/key.zip",
+            "Library/CloudStorage/provider/file.zip",
+            "Pictures/Photos.photoslibrary/original.heic",
+            "Downloads/App.app/video.mp4",
+            "Downloads/.hidden.zip",
+            ".hidden/video.mp4",
+            "Library/other.zip",
+            "Documents/Report.pages/preview.jpg",
+        ] {
+            write(&env.home.join(name), size);
+        }
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("outside.zip"), size);
+        fs::create_dir_all(env.home.join("Downloads")).unwrap();
+        symlink(
+            outside.path().join("outside.zip"),
+            env.home.join("Downloads/linked.zip"),
+        )
+        .unwrap();
+        assert_eq!(scan(&env, &catalog, &ScanOptions::default()).items, []);
+    }
+
+    #[test]
     fn scanner_finds_every_builtin_rule_fixture() {
         let (_d, env, catalog) = setup();
         let mut expected = HashSet::new();
@@ -820,6 +988,7 @@ mod tests {
                     }
                     write(&project.join(dir_name).join("f"), 1);
                 }
+                crate::rules::Matcher::PersonalFiles {} => continue, // Covered by personal-file fixtures.
             }
             expected.insert(rule.id.clone());
         }

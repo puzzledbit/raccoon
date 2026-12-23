@@ -896,7 +896,7 @@ fn confirm_pending(ctx: &Ctx, ids: &[String], verb: &str) -> anyhow::Result<bool
             "  {:>10}  {:<14}  {:<20}  {}  ({})",
             human_bytes(e.item.bytes),
             name(&e.item.risk),
-            mode_label(ctx.session.config.remove_mode(e.item.risk)),
+            mode_label(ctx.session.config.remove_mode_for(&e.item)),
             ctx.show(&e.item.path),
             sanitize_display(&e.reason)
         );
@@ -1187,6 +1187,10 @@ fn rules_cmd(ctx: &Ctx) -> anyhow::Result<Exit> {
     let mut table = Table::new(&["ID", "RISK", "CATEGORY", "MATCHES"]);
     for rule in rules {
         let target = match &rule.matcher {
+            Matcher::PersonalFiles {} => format!(
+                "personal files, at least {}",
+                human_bytes(rule.category.personal_min_bytes())
+            ),
             Matcher::KnownPath { path } => path.clone(),
             Matcher::ProjectArtifact { dir_name, markers } if markers.is_empty() => {
                 format!("{dir_name}/")

@@ -52,12 +52,23 @@ pub enum Category {
     AiModels,
     PackageManager,
     Browser,
+    Videos,
+    Images,
+    Audio,
+    Installers,
+    Archives,
+    Documents,
+    DiskImages,
+    OtherLargeFiles,
     Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Matcher {
+    /// Visible regular files inside home, classified by extension. Always
+    /// review-risk, regardless of a custom rule's configured risk.
+    PersonalFiles {},
     /// A fixed directory relative to the home directory.
     KnownPath { path: String },
     /// A directory with this name whose parent contains one of `markers`.
@@ -102,10 +113,25 @@ impl Rule {
         matches!(self.matcher, Matcher::ProjectArtifact { .. })
     }
 
+    pub fn is_personal_file(&self) -> bool {
+        matches!(self.matcher, Matcher::PersonalFiles {})
+    }
+
     /// Checks whether `path` is something this rule produces, re-reading the
     /// parent directory for markers. Used to re-validate plans at apply time.
     pub fn matches_path(&self, env: &Env, path: &Path) -> bool {
         match &self.matcher {
+            Matcher::PersonalFiles {} => {
+                crate::personal::in_scope(env, path)
+                    && self.category.is_personal()
+                    && crate::personal::category(path) == self.category
+                    // Missing paths must still match for restore. Existing
+                    // directories and symlinks never match a personal rule.
+                    && match std::fs::symlink_metadata(path) {
+                        Ok(meta) => meta.is_file(),
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    }
+            }
             Matcher::KnownPath { path: rel } => env.expand(rel) == path,
             Matcher::ProjectArtifact { dir_name, markers } => {
                 if path.file_name() != Some(OsStr::new(dir_name)) {
@@ -154,6 +180,11 @@ impl Catalog {
             .chain(user_rules.iter().cloned())
             .filter(|r| r.applies_to(platform))
             .collect();
+        for rule in &mut rules {
+            if rule.is_personal_file() {
+                rule.risk = rule.risk.max(Risk::Review);
+            }
+        }
         // Later definitions (user rules) win over built-ins with the same id.
         let mut seen = HashSet::new();
         rules.reverse();
@@ -173,7 +204,7 @@ impl Catalog {
     pub fn known_paths(&self) -> impl Iterator<Item = (&Rule, &str)> {
         self.rules.iter().filter_map(|r| match &r.matcher {
             Matcher::KnownPath { path } => Some((r, path.as_str())),
-            Matcher::ProjectArtifact { .. } => None,
+            Matcher::ProjectArtifact { .. } | Matcher::PersonalFiles {} => None,
         })
     }
 
@@ -182,7 +213,7 @@ impl Catalog {
             Matcher::ProjectArtifact { dir_name, markers } => {
                 Some((r, dir_name.as_str(), markers.as_slice()))
             }
-            Matcher::KnownPath { .. } => None,
+            Matcher::KnownPath { .. } | Matcher::PersonalFiles {} => None,
         })
     }
 }
@@ -236,6 +267,19 @@ fn artifact(
     }
 }
 
+fn personal(id: &str, category: Category, description: &str) -> Rule {
+    Rule {
+        id: id.to_owned(),
+        category,
+        risk: Risk::Review,
+        description: description.to_owned(),
+        platforms: BOTH.to_vec(),
+        matcher: Matcher::PersonalFiles {},
+        managed_git: &[],
+        group: false,
+    }
+}
+
 /// Built-in rules for all platforms.
 #[allow(clippy::too_many_lines)]
 pub fn builtin() -> Vec<Rule> {
@@ -252,6 +296,46 @@ pub fn builtin() -> Vec<Rule> {
     const PY_MARKERS: &[&str] = &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"];
 
     vec![
+        personal(
+            "personal-videos",
+            C::Videos,
+            "Videos; review before moving to Trash",
+        ),
+        personal(
+            "personal-images",
+            C::Images,
+            "Images and photos; review before moving to Trash",
+        ),
+        personal(
+            "personal-audio",
+            C::Audio,
+            "Music and audio; review before moving to Trash",
+        ),
+        personal(
+            "personal-installers",
+            C::Installers,
+            "Installers and app packages; review before moving to Trash",
+        ),
+        personal(
+            "personal-archives",
+            C::Archives,
+            "Compressed archives; review before moving to Trash",
+        ),
+        personal(
+            "personal-documents",
+            C::Documents,
+            "Documents, spreadsheets, presentations and ebooks; review before moving to Trash",
+        ),
+        personal(
+            "personal-disk-images",
+            C::DiskImages,
+            "Disk and virtual machine images; review before moving to Trash",
+        ),
+        personal(
+            "personal-other-large-files",
+            C::OtherLargeFiles,
+            "Other large files; review before moving to Trash",
+        ),
         // Project build artifacts, found by walking the scan roots.
         artifact(
             "node-modules",

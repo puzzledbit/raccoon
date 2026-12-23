@@ -6,7 +6,7 @@ See what takes up disk space and what Raccoon would delete before you clean.
 [![Rust 1.89 or newer](https://img.shields.io/badge/Rust-1.89%2B-8e4f34)](#install)
 [![GitHub releases](https://img.shields.io/badge/GitHub-Releases-44546f)](https://github.com/puzzledbit/raccoon/releases)
 
-Raccoon finds reclaimable space in build artifacts, package manager caches, and model downloads. It labels each item with a risk and shows what your policy allows. It runs on macOS and Linux.
+Raccoon helps you review large personal files and reclaim space from caches, build artifacts, and model downloads. It groups videos, images, audio, installers, archives, documents, disk images, and other large files by category. Each item has a risk label and shows what your policy allows. It runs on macOS and Linux.
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
@@ -62,7 +62,9 @@ Use `raccoon history` to inspect past operations and `raccoon restore` to recove
 
 **Groups.** Python's `__pycache__` folders come one per package, so a project or a virtualenv has dozens. raccoon shows those of one project (the nearest folder with `.git`, `pyproject.toml`, `setup.py`, `setup.cfg` or `pyvenv.cfg`) as one row, in `raccoon scan`, the TUI and the web UI. Use `raccoon scan --show-ids` to display item and group IDs in the text table. A group's ID (`g-…`) works wherever item IDs do, for example `raccoon plan --id g-…`; it selects every member the policy does not refuse. Each member is still checked, removed and journaled on its own, and `--json` lists every item with its `group`.
 
-Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. `~/Pictures`, `~/Movies` and `~/Music` are skipped unless you pass them as roots.
+**General files.** Clean includes visible personal files inside your home, including Downloads, Desktop, Documents, Pictures, Movies, Music, and Videos. Recognized types start at 1 MiB of allocated space; unrecognized types appear under **Other large files** from 100 MiB. Categories include videos, images (including camera RAW), audio, installers (DMG, APK, PKG, EXE and others), archives, documents (including spreadsheets, presentations and ebooks), and disk/VM images. Large does not mean disposable: personal files always require human review and go to Trash, even if a remembered answer, policy override, or deletion setting requests otherwise. `a` / automatic selection leaves them unselected.
+
+Scanning never reads file contents and never descends into cloud-only (iCloud "dataless") directories. General file discovery skips hidden files, application data, app bundles, media libraries, symlinks, and git-tracked files. It does not list individual files inside a matched cache or build artifact, so their space is not counted twice. Explicit scan roots limit the search; general files outside home remain excluded. Permission errors produce partial-scan warnings. Explore can inspect files of any size without marking them as cleanup candidates.
 
 **Docker** keeps its data inside a VM disk or daemon-owned storage, so raccoon cannot clean it as files. `raccoon scan` without roots or `--rule` (in the CLI, MCP, and TUI Clean view) asks a local Docker daemon what `docker system df` reports and shows how much `docker system prune` could free at most (it keeps volumes). raccoon only reads Docker's usage; whether to prune is your call. In TUI Clean, press `D` to inspect Docker usage separately from file cleanup. A remote daemon (`DOCKER_HOST` or a docker context on another machine) is not asked.
 

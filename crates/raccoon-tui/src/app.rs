@@ -1223,7 +1223,7 @@ impl App {
         for mode in [RemoveMode::Delete, RemoveMode::Trash] {
             let group: Vec<&(&Item, String)> = items
                 .iter()
-                .filter(|(i, _)| config.remove_mode(i.risk) == mode)
+                .filter(|(i, _)| config.remove_mode_for(i) == mode)
                 .collect();
             if group.is_empty() {
                 continue;

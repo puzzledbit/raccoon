@@ -167,6 +167,34 @@ fn actions(scan: &Value) -> Vec<(String, String)> {
 }
 
 #[test]
+fn general_file_scan_and_explain_use_review_rules_and_valid_json() {
+    let home = Home::new();
+    home.file("Downloads/setup.apk");
+    let path = home.path().join("Downloads/setup.apk");
+    fs::write(&path, vec![42; 10 * 1024 * 1024]).unwrap();
+    let (scan, code) = home.json(&["scan"]);
+    assert_eq!(code, 0, "{scan}");
+    assert_eq!(scan["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scan["items"][0]["item"]["category"], "installers");
+    assert_eq!(scan["items"][0]["item"]["risk"], "review");
+    assert_eq!(scan["items"][0]["action"], "ask");
+    let (explain, code) = home.json(&["policy", "explain", path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{explain}");
+    assert_eq!(explain["item"]["rule_id"], "personal-installers");
+    assert_eq!(explain["decision"]["action"], "ask");
+    let (rules, code) = home.json(&["rules"]);
+    assert_eq!(code, 0);
+    let general = rules["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|rule| rule["matcher"]["kind"] == "personal-files")
+        .collect::<Vec<_>>();
+    assert_eq!(general.len(), 8);
+    assert!(general.iter().all(|rule| rule["risk"] == "review"));
+}
+
+#[test]
 fn scan_reports_items_with_policy_actions() {
     let home = Home::new();
     home.projects();

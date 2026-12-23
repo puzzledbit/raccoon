@@ -868,9 +868,16 @@ fn render_categories(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .categories()
         .iter()
         .map(|c| {
-            let name = c
-                .category
-                .map_or_else(|| "All".to_owned(), |cat| serde_name(&cat));
+            let name = c.category.map_or_else(
+                || "All".to_owned(),
+                |cat| {
+                    if cat.is_personal() {
+                        serde_name(&cat).replace('-', " ")
+                    } else {
+                        serde_name(&cat)
+                    }
+                },
+            );
             TableRow::new(vec![
                 Cell::from(head(&name, name_width)),
                 right(human_bytes(c.bytes)),
@@ -1237,7 +1244,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App, theme: Theme, narrow
     };
     let item = &row.item;
     let rule = app.session.catalog.get(&item.rule_id);
-    let mode = match app.session.config.remove_mode(item.risk) {
+    let mode = match app.session.config.remove_mode_for(item) {
         RemoveMode::Delete => "deleted permanently",
         RemoveMode::Trash => "moved to Trash",
     };
@@ -1534,7 +1541,7 @@ fn render_pending(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     }
 
     let lines = p.entries.get(p.cursor).map_or_else(Vec::new, |e| {
-        let mode = match app.session.config.remove_mode(e.item.risk) {
+        let mode = match app.session.config.remove_mode_for(&e.item) {
             RemoveMode::Delete => "deleted permanently",
             RemoveMode::Trash => "moved to Trash",
         };

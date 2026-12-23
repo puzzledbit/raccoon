@@ -186,6 +186,40 @@ fn snapshot(name: &str, app: &App) {
     }
 }
 
+#[test]
+fn clean_shows_general_categories_and_auto_selection_skips_personal_files() {
+    use raccoon_core::Category;
+    let mut fixture = fixture_with(&[
+        ("Movies/holiday.mp4", 10 * 1024 * 1024),
+        ("Downloads/setup.apk", 10 * 1024 * 1024),
+    ]);
+    fixture.app.session.config.delete.default = raccoon_core::config::RemoveMode::Delete;
+    let screen = render(&fixture.app, 160, 48);
+    assert!(screen.contains("videos"), "{screen}");
+    assert!(screen.contains("installers"), "{screen}");
+    assert!(screen.contains("moved to Trash"), "{screen}");
+    fixture
+        .app
+        .on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    let confirmation = render(&fixture.app, 160, 48);
+    assert!(confirmation.contains("Move to Trash"), "{confirmation}");
+    assert!(
+        !confirmation.contains("Delete permanently"),
+        "{confirmation}"
+    );
+    fixture
+        .app
+        .on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    fixture
+        .app
+        .on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    for row in &fixture.app.rows {
+        if matches!(row.item.category, Category::Videos | Category::Installers) {
+            assert!(!fixture.app.selected.contains(&row.item.id));
+        }
+    }
+}
+
 fn row_of(app: &App, rule: &str) -> usize {
     app.visible()
         .iter()

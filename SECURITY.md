@@ -22,7 +22,7 @@ These are enforced by the binary, not by documentation or prompts. Each has test
 
    Items whose contents could not be fully inspected (unreadable, or iCloud cloud-only) always need a human.
 
-   In Documents, Desktop, Downloads and the media folders, only rule-matched build artifacts can ever be removed.
+   In Documents, Desktop, Downloads and the media folders, rule-matched build artifacts and individually classified regular personal files can be removed. The personal folders themselves remain protected. General file rules exclude hidden/application data and bundles, always require human approval, and always use Trash regardless of deletion settings or remembered answers. Git-tracked files remain protected. General files outside home are excluded.
 2. **Agents get less authority than a human.** A caller without an interactive terminal is an agent. So is anything using `--as-agent` or a plan piped on stdin. An agent can remove only items whose policy action is `auto`. Approving or rejecting queued items, recording remembered answers, and restoring from the trash need a human. The check is in the core library (`Session`), so every frontend inherits it.
    The TUI accepts a removal only on a plain `y` typed after the confirmation appears: keys typed before it, modifier combinations and pasted text cannot confirm.
 

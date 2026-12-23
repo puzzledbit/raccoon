@@ -297,6 +297,16 @@ impl Config {
             self.delete.default
         }
     }
+
+    /// The effective mode used by plans, confirmations and execution.
+    /// Personal files always go to Trash, independent of risk settings.
+    pub fn remove_mode_for(&self, item: &crate::scan::Item) -> RemoveMode {
+        if item.category.is_personal() {
+            RemoveMode::Trash
+        } else {
+            self.remove_mode(item.risk)
+        }
+    }
 }
 
 const DEFAULT_CONFIG: &str = r#"# raccoon configuration. See `raccoon policy explain PATH` to see how a

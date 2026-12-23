@@ -6,6 +6,7 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 
 use crate::env::Env;
+use crate::rules::Rule;
 
 /// Why a path must not be removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -130,6 +131,47 @@ pub fn check(env: &Env, path: &Path, artifact: bool) -> Result<(), Refusal> {
 
 /// The path-only part of [`check`]: no filesystem access.
 pub fn check_static(env: &Env, path: &Path, artifact: bool) -> Result<(), Refusal> {
+    check_static_inner(env, path, artifact, false)
+}
+
+pub fn check_rule(env: &Env, path: &Path, rule: &Rule) -> Result<(), Refusal> {
+    check_rule_static(env, path, rule)?;
+    check_no_symlinks(path)
+}
+
+pub fn check_rule_static(env: &Env, path: &Path, rule: &Rule) -> Result<(), Refusal> {
+    if rule.is_personal_file() {
+        check_personal_static(env, path)
+    } else {
+        check_static(env, path, rule.is_project_artifact())
+    }
+}
+
+pub fn check_personal_static(env: &Env, path: &Path) -> Result<(), Refusal> {
+    check_static_inner(env, path, false, true)?;
+    if !crate::personal::in_scope(env, path) {
+        return Err(Refusal::ProtectedLocation {
+            location: "application data or hidden files".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Entering a personal folder is allowed; removing that folder is not.
+pub(crate) fn check_walk(env: &Env, path: &Path) -> Result<(), Refusal> {
+    if path == env.home || USER_DATA_ROOTS.iter().any(|p| path == env.home.join(p)) {
+        Ok(())
+    } else {
+        check_static(env, path, true)
+    }
+}
+
+fn check_static_inner(
+    env: &Env,
+    path: &Path,
+    artifact: bool,
+    personal: bool,
+) -> Result<(), Refusal> {
     if !path.is_absolute()
         || path
             .components()
@@ -172,7 +214,7 @@ pub fn check_static(env: &Env, path: &Path, artifact: bool) -> Result<(), Refusa
         });
     }
     if let Some(loc) = USER_DATA_ROOTS.iter().find(|p| rel.starts_with(p))
-        && (rel == Path::new(loc) || !artifact)
+        && (rel == Path::new(loc) || !(artifact || personal))
     {
         return Err(Refusal::UserDataLocation {
             location: format!("~/{loc}"),

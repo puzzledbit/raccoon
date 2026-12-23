@@ -275,8 +275,7 @@ impl Session {
                 .catalog
                 .get(&entry.rule_id)
                 .ok_or_else(|| format!("unknown rule {}", entry.rule_id))?;
-            protect::check_static(&self.env, &entry.path, rule.is_project_artifact())
-                .map_err(|r| r.to_string())?;
+            protect::check_rule_static(&self.env, &entry.path, rule).map_err(|r| r.to_string())?;
             // The checks above read the path as text; a symlinked ancestor
             // would send the item somewhere else.
             let parent = entry.path.parent().ok_or("destination has no parent")?;
@@ -362,6 +361,151 @@ mod tests {
         let applied = s.apply(&plan, &Actor::agent("t"), false, later).unwrap();
         assert_eq!(applied.count(OutcomeKind::NeedsApproval), 1);
         applied.ids(OutcomeKind::NeedsApproval).remove(0)
+    }
+
+    #[test]
+    fn personal_file_apply_refuses_replacements_modified_files_and_tracked_files() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        for change in ["file", "directory", "symlink", "modified", "tracked"] {
+            let (_d, s) = session();
+            let path = s.env.home.join("Downloads/video.mp4");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![42; 10 * 1024 * 1024]).unwrap();
+            let later = util::now() + 7 * 86_400;
+            let scan = s.scan(&ScanOptions::default());
+            let mut plan = Plan::build(
+                &s.env,
+                &s.config,
+                &s.policy().unwrap(),
+                &scan.items,
+                &Selection::All,
+                later,
+            )
+            .unwrap();
+            let expected = match change {
+                "file" | "directory" | "symlink" => {
+                    let old = path.with_extension("previous");
+                    fs::rename(&path, &old).unwrap();
+                    match change {
+                        "file" => fs::write(&path, b"replacement").unwrap(),
+                        "directory" => {
+                            fs::create_dir(&path).unwrap();
+                            // Even a forged identity cannot make a file rule remove a directory.
+                            plan.items[0].item.identity = scan::Identity::of(&path).unwrap();
+                        }
+                        _ => symlink(&old, &path).unwrap(),
+                    }
+                    if change == "symlink" || change == "directory" {
+                        OutcomeKind::Refused
+                    } else {
+                        OutcomeKind::ChangedSincePlan
+                    }
+                }
+                "modified" => {
+                    let mtime = u64::try_from(plan.items[0].item.identity.mtime + 1).unwrap();
+                    fs::File::open(&path)
+                        .unwrap()
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(mtime))
+                        .unwrap();
+                    OutcomeKind::ChangedSincePlan
+                }
+                _ => {
+                    assert!(
+                        Command::new("git")
+                            .args(["init", "--quiet"])
+                            .arg(&s.env.home)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    assert!(
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(&s.env.home)
+                            .args(["add", "--", "Downloads/video.mp4"])
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    assert_eq!(s.scan(&ScanOptions::default()).items, []);
+                    OutcomeKind::Refused
+                }
+            };
+            let result = s.apply(&plan, &Actor::Human, false, later).unwrap();
+            assert_eq!(result.count(expected), 1, "{change}: {result:?}");
+            assert!(fs::symlink_metadata(&path).is_ok());
+        }
+    }
+
+    #[test]
+    fn personal_files_require_human_approval_use_trash_and_restore() {
+        use crate::config::{PathOverride, RemoveMode};
+        use crate::rules::{Category, Risk};
+
+        let (_d, mut s) = session();
+        let path = s.env.home.join("Downloads/video.mp4");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![42; 10 * 1024 * 1024]).unwrap();
+        s.config.policy.profile = Profile::PerDirectory;
+        s.config.policy.paths.push(PathOverride {
+            glob: "**".to_owned(),
+            action: Action::Auto,
+        });
+        s.config.delete.default = RemoveMode::Delete;
+        s.decisions.set(&path, Some(Remembered::Always));
+        let later = util::now() + 7 * 86_400;
+        let report = s.scan(&ScanOptions::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].category, Category::Videos);
+        assert_eq!(report.items[0].risk, Risk::Review);
+        assert_eq!(
+            s.policy().unwrap().decide(&report.items[0], later).action,
+            Action::Ask
+        );
+        let auto = Plan::build(
+            &s.env,
+            &s.config,
+            &s.policy().unwrap(),
+            &report.items,
+            &Selection::Auto,
+            later,
+        )
+        .unwrap();
+        assert_eq!(auto.items, []);
+        let mut plan = Plan::build(
+            &s.env,
+            &s.config,
+            &s.policy().unwrap(),
+            &report.items,
+            &Selection::All,
+            later,
+        )
+        .unwrap();
+        assert_eq!(plan.items[0].mode, RemoveMode::Trash);
+        // Even an edited plan cannot turn a personal file into a permanent delete.
+        plan.items[0].mode = RemoveMode::Delete;
+        let queued = s.apply(&plan, &Actor::agent("test"), false, later).unwrap();
+        assert_eq!(queued.count(OutcomeKind::NeedsApproval), 1);
+        assert!(path.exists());
+        let ids = queued.ids(OutcomeKind::NeedsApproval);
+        let approved = s
+            .approve_pending(&ids, false, &Actor::Human, later)
+            .unwrap();
+        assert_eq!(
+            approved.apply.count(OutcomeKind::Trashed),
+            1,
+            "{approved:?}"
+        );
+        assert!(!path.exists());
+        let restored = s.restore(None, &Actor::Human, later).unwrap();
+        assert_eq!(
+            restored.results[0].outcome,
+            crate::restore::RestoreOutcome::Restored
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), 10 * 1024 * 1024);
     }
 
     #[test]

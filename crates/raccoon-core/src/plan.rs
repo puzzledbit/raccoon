@@ -144,7 +144,7 @@ impl Plan {
             .map(|(item, action)| PlanItem {
                 item: item.clone(),
                 action,
-                mode: config.remove_mode(item.risk),
+                mode: config.remove_mode_for(item),
             })
             .collect();
         let mut plan = Self {

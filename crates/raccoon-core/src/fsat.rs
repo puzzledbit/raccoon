@@ -55,7 +55,7 @@ const MAX_PASSES: usize = 64;
 /// stack of the threads the MCP and web servers run it on.
 pub(crate) const MAX_DEPTH: usize = 512;
 
-/// A directory opened without following symlinks and checked against the
+/// A directory or regular file opened without following symlinks and checked against the
 /// identity raccoon measured, together with the parent it was opened from.
 #[derive(Debug)]
 pub struct Target {
@@ -67,7 +67,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// Opens the directory at `path` and checks it is `expected`.
+    /// Opens the file or directory at `path` and checks it is `expected`.
     ///
     /// Parents are resolved normally; only the opened directory's identity
     /// matters, so a swapped parent leads to [`Replaced`], not elsewhere.
@@ -89,7 +89,15 @@ impl Target {
                 return Err(io::Error::other("directory contents are cloud-only"));
             }
         }
-        let dir = open_child(&parent, name).map_err(|e| match e {
+        // NONBLOCK prevents a raced-in FIFO from blocking. Only regular
+        // files and directories survive the metadata check below.
+        let dir = rustix::fs::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
             // A symlink (ELOOP; EMLINK on some BSDs), a non-directory, or
             // nothing at all where the checked directory was.
             Errno::LOOP | Errno::MLINK | Errno::NOTDIR | Errno::NOENT => replaced(),
@@ -98,6 +106,9 @@ impl Target {
         // std's metadata on a dup of the fd, so the creation time comes
         // from the same call (statx on Linux) as `Identity::of`.
         let metadata = File::from(dir.try_clone()?).metadata()?;
+        if !(metadata.is_dir() || metadata.is_file()) {
+            return Err(replaced());
+        }
         let found = Identity::from_metadata(&metadata);
         if !expected.same_object(&found) {
             return Err(replaced());
@@ -123,6 +134,10 @@ impl Target {
     /// Deletes the directory tree. Everything inside is removed through the
     /// opened directory; symlinks inside are removed, never followed.
     pub fn delete(self) -> io::Result<()> {
+        // General files are Trash-only; this API still deletes trees only.
+        if !File::from(self.dir.try_clone()?).metadata()?.is_dir() {
+            return Err(io::Error::other("regular files must be moved to Trash"));
+        }
         // An open directory can be removed on macOS and Linux; keeping the
         // fd lets the final check compare against the same inode.
         empty(&self.dir, self.dev, 0)?;

@@ -164,7 +164,12 @@ impl<'a> Policy<'a> {
             trace: Vec::new(),
         };
 
-        if let Err(refusal) = protect::check_static(self.env, &item.path, item.artifact) {
+        let protection = if item.category.is_personal() {
+            protect::check_personal_static(self.env, &item.path)
+        } else {
+            protect::check_static(self.env, &item.path, item.artifact)
+        };
+        if let Err(refusal) = protection {
             d.push(Source::Protection, Action::Never, refusal.to_string());
             return d;
         }
@@ -243,6 +248,13 @@ impl<'a> Policy<'a> {
     /// Steps that can only lower the action: risk ceiling, other volumes,
     /// recent changes, and what the directory contains.
     fn apply_limits(&self, d: &mut Decision, item: &Item, now: i64) {
+        if item.category.is_personal() {
+            d.cap(
+                Source::RiskCeiling,
+                Action::Ask,
+                "personal files always require review and go to Trash",
+            );
+        }
         let cap = ceiling(item.risk);
         d.cap(
             Source::RiskCeiling,
