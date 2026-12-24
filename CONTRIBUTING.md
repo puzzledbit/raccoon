@@ -6,7 +6,7 @@ By submitting a contribution for inclusion, you agree to license it under both [
 
 ## Build and check
 
-Rust 1.89 or newer. On Apple silicon the default build includes on-device AI (Apple Foundation Models, macOS 26 SDK, linked weakly so the binary still runs on older macOS); `--no-default-features` builds without it.
+Rust 1.89 or newer. On Apple silicon the default build includes on-device AI and requires the macOS 26 SDK. For a portable CLI/TUI/browser build, use `--no-default-features --features web`; the Homebrew formula uses this configuration. `--no-default-features` alone also omits the browser UI. Runtime support on older macOS versions must be verified separately.
 
 ```bash
 cargo build --workspace --locked
@@ -38,7 +38,7 @@ Release verification runs locally; automatic GitHub CI stays disabled. With Pyth
 python3 scripts/verify-release.py --matrix all
 ```
 
-The runner checks default and minimal builds sequentially, Clippy, tests, browser code, packaging, Rust 1.89, dependency advisories, and Linux installation. Logs and a source-digest receipt go to `dist/verification`. Use `--allow-dirty` during development; its receipt records uncommitted inputs. Docker uses named `raccoon-release-*` work/cache volumes and never prunes unrelated data. See [the release checklist](docs/release-checklist.md).
+The runner checks default and minimal builds sequentially, Clippy, tests, browser code, CLI packaging, Rust 1.89, dependency advisories, and Linux installation. Logs and a source-digest receipt go to `dist/verification`. Use `--allow-dirty` during development; its receipt records uncommitted inputs. Docker uses named `raccoon-release-*` work/cache volumes and never prunes unrelated data. CLI releases use `scripts/package-cli.py --source` and a source-building Homebrew formula. Apple signing identities, notarization profiles and Apple account access are not used. See [the release checklist](docs/release-checklist.md).
 
 ## Rules for changes
 

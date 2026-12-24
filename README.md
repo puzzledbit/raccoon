@@ -20,17 +20,17 @@ These captures use generated files in an isolated home. Disk capacity is read fr
 
 ## Install
 
-Get the latest version from [GitHub Releases](https://github.com/puzzledbit/raccoon/releases). The [distribution guide](docs/distribution.md) covers supported platforms, checksum verification, and Homebrew, Cargo, and APT availability.
+Releases use CLI archives, source archives and checksums, with a source-building Homebrew formula. No Apple Developer account or notarization is used. Downloads and package channels will be listed in [GitHub Releases](https://github.com/puzzledbit/raccoon/releases) when published; the [distribution guide](docs/distribution.md) describes their availability and verification.
 
 To build from source, install Rust 1.89 or newer, check out the release tag, and run from the repository root:
 
 ```bash
-cargo install --locked --path crates/raccoon-cli
+cargo install --locked --path crates/raccoon-cli --no-default-features --features web
 ```
 
 Add `~/.cargo/bin` to your `PATH` if your shell cannot find `raccoon`.
 
-The default build on Apple silicon includes on-device AI and needs the macOS 26 SDK (Xcode 26) to build; the binary still runs on older macOS. Without that SDK, or to leave the feature out, add `--no-default-features`.
+This command includes the CLI, terminal UI and browser UI without requiring the macOS 26 SDK. The default feature set additionally includes experimental on-device AI on Apple silicon and requires that SDK to build. To enable it, omit `--no-default-features --features web`. `--no-default-features` alone omits both on-device AI and the browser UI. Older macOS runtime compatibility remains subject to testing; a build's declared deployment target is not a verified support promise.
 
 ## Quick start
 
@@ -140,7 +140,7 @@ Set `RACCOON_KEYS='up=[,down=],refresh=.,filter=;'` to override view shortcuts. 
 
 Archive copies preserve modification times and extended attributes; macOS uses its native metadata copy API, including resource forks. Cleanup verifies extended attributes as well as file data. Different tags or security metadata prevent duplicate/archive removal. Extended metadata verification is limited to 16 MiB per file; larger metadata or unsupported destination attributes cause a refusal, with originals kept.
 
-**Desktop entry.** `raccoon desktop` opens the browser experience after a native confirmation (macOS dialog; Linux requires Zenity). Build with `cargo build --release --locked -p raccoon-cli`, then `python3 scripts/package-desktop.py`. Local macOS builds are named **Raccoon Preview.app** under `dist/artifacts`; they are ad-hoc signed for development. Public macOS packaging requires Developer ID signing and Apple notarization. Linux desktop archives include an installer that copies the executable to `~/.local/bin` and writes a stable app-menu entry; the extracted folder can then be removed. See the [distribution guide](docs/distribution.md). Preferences links to releases for manual updates; nothing is installed automatically. In the TUI, press `0` for the overview, `p` for Preview, `K` for Keep, or `z` for Snooze.
+**Desktop entry.** An installed CLI can run `raccoon web` from a terminal, or `raccoon desktop` for the browser experience after a native confirmation (macOS dialog; Linux requires Zenity). CLI releases are packaged with `python3 scripts/package-cli.py`; the browser features remain available. `scripts/package-desktop.py` is separate: on macOS it creates only local **Raccoon Preview.app** or fixture-bound **Raccoon QA.app** builds with ad-hoc signatures, with no Apple account, certificate or notarization workflow. These app bundles are excluded from public CLI downloads. Linux desktop archives include an installer that copies the executable to `~/.local/bin` and writes a stable app-menu entry; the extracted folder can then be removed. See the [distribution guide](docs/distribution.md). Preferences links to releases for manual updates; nothing is installed automatically. In the TUI, press `0` for the overview, `p` for Preview, `K` for Keep, or `z` for Snooze.
 
 The desktop/web Home view starts with a folder choice and waits for **Scan selected folder**. Downloads is the initial choice; broader discovery is explicit. Copy and duplicate jobs show progress, allow cancellation, and keep working while you use another view. Cancellation keeps originals and may leave partial destination copies.
 

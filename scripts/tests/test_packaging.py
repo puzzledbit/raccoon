@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
 spec = importlib.util.spec_from_file_location("package_desktop", SCRIPTS / "package-desktop.py")
 package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
@@ -73,22 +74,42 @@ class PackagingTests(unittest.TestCase):
                     module.extract_release(archive, root / "extract")
                 self.assertFalse((root / "outside").exists())
 
-    def test_notarization_rejection_never_reports_success(self):
-        result = subprocess.CompletedProcess([], 0, json.dumps({"status": "Invalid", "id": "test-rejected"}), "")
-        with patch.object(package, "run", return_value=result), self.assertRaisesRegex(ValueError, "did not accept"):
-            package.notarize(Path("local.zip"), "existing-profile")
+    def test_preview_signing_uses_only_an_ad_hoc_identity(self):
+        with patch.object(package, "run") as command:
+            package.ad_hoc_sign(Path("local.app"))
+        self.assertEqual(command.call_args_list[0].args[0], ["codesign", "--force", "--sign", "-", Path("local.app")])
 
-    def test_public_mac_package_requires_both_signing_credentials(self):
-        from argparse import Namespace
-        args = Namespace(release=True, sign_identity=None, notary_profile=None, qa_home=None)
-        with self.assertRaisesRegex(ValueError, "requires"):
-            package.mac_package(args, Path("unused"), "0.3.0", Path("unused"))
+    def test_cli_archive_preserves_binary_without_apple_credentials(self):
+        from contextlib import redirect_stdout
+        spec = importlib.util.spec_from_file_location("package_cli", SCRIPTS / "package-cli.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "raccoon"
+            data = b"\x7fELF\x02\x01" + b"\0" * 12 + (183).to_bytes(2, "little")
+            binary.write_bytes(data)
+            binary.chmod(0o755)
+            output = root / "output"
+            with patch.object(sys, "argv", ["package-cli.py", "--binary", str(binary), "--output", str(output)]), patch.object(sys, "platform", "linux"), patch.object(cli, "version_of", return_value="0.3.0"), patch.object(cli, "run") as command, patch.dict(os.environ, RACCOON_SIGN_IDENTITY="must-not-use", RACCOON_NOTARY_PROFILE="must-not-use"), redirect_stdout(io.StringIO()):
+                cli.main()
+            self.assertEqual(command.call_args_list[0].args[0], [binary.resolve(), "--help"])
+            self.assertEqual(command.call_count, 1)
+            receipt = json.loads((output / "cli-release.json").read_text())
+            self.assertFalse(receipt["apple_account_used"])
+            self.assertFalse(receipt["notarization_requested"])
+            archive = output / "raccoon-0.3.0-linux-arm64.tar.gz"
+            with tarfile.open(archive) as packed:
+                self.assertEqual(set(packed.getnames()), {"raccoon", "LICENSE-MIT", "LICENSE-APACHE"})
+                self.assertEqual(packed.extractfile("raccoon").read(), data)
+            self.assertEqual(binary.read_bytes(), data)
 
-    def test_qa_home_can_never_enter_public_download(self):
-        from argparse import Namespace
-        args = Namespace(release=True, sign_identity="Developer ID Application: Test", notary_profile="test", qa_home=Path("fixture"))
-        with self.assertRaisesRegex(ValueError, "QA home"):
-            package.mac_package(args, Path("unused"), "0.3.0", Path("unused"))
+    def test_source_packaging_refuses_uncommitted_inputs(self):
+        spec = importlib.util.spec_from_file_location("package_cli", SCRIPTS / "package-cli.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with patch.object(cli.subprocess, "check_output", return_value=b" M README.md\n"), self.assertRaisesRegex(ValueError, "clean committed"):
+            cli.source_archive("0.3.0", Path("unused"))
 
     def test_install_update_handles_spaces_without_following_old_temporary_link(self):
         with tempfile.TemporaryDirectory(prefix="raccoon installer ") as directory:

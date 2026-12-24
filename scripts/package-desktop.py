@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Build local desktop downloads. Never publishes or changes a user's install."""
+"""Build local macOS previews or Linux desktop archives; no Apple account is used."""
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
 import plistlib
 import re
@@ -12,69 +10,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
-
-ROOT = Path(__file__).resolve().parents[1]
+from release_artifacts import ROOT, binary_arch, checksum, install_artifact, run, version_of
 
 
-def run(args, capture=False):
-    return subprocess.run([str(arg) for arg in args], check=True, text=True,
-                          capture_output=capture)
-
-
-def checksum(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    path.with_name(path.name + ".sha256").write_text(f"{digest.hexdigest()}  {path.name}\n")
-    return digest.hexdigest()
-
-
-def version_of(binary):
-    output = run([binary, "--version"], capture=True).stdout.strip()
-    match = re.fullmatch(r"raccoon (\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)", output)
-    if not match:
-        raise ValueError("The selected binary does not report a Raccoon version")
-    expected = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    if match[1] != expected:
-        raise ValueError(f"Binary version {match[1]} differs from source {expected}; rebuild first")
-    return expected
-
-
-def available(path, replace):
-    if path.exists() and not replace:
-        raise ValueError(f"Output already exists: {path}; use --replace for generated artifacts")
-
-
-def install_artifact(source, target, replace):
-    available(target, replace)
-    if target.is_dir():
-        shutil.rmtree(target)
-    elif target.exists():
-        target.unlink()
-    shutil.move(str(source), str(target))
-
-
-def notarize(path, profile):
-    reply = run(["xcrun", "notarytool", "submit", path, "--keychain-profile", profile,
-                 "--wait", "--output-format", "json"], capture=True)
-    result = json.loads(reply.stdout)
-    if result.get("status") != "Accepted":
-        raise ValueError(f"Apple did not accept notarization (submission {result.get('id', 'unknown')})")
-    return result["id"]
-
-
-def sign(path, identity, release):
-    command = ["codesign", "--force", "--sign", identity or "-"]
-    if identity:
-        command += ["--options", "runtime", "--timestamp"]
-    run(command + [path])
+def ad_hoc_sign(path):
+    run(["codesign", "--force", "--sign", "-", path])
     run(["codesign", "--verify", "--deep", "--strict", path])
-    if release:
-        details = run(["codesign", "-dv", "--verbose=4", path], capture=True).stderr
-        if "Authority=Developer ID Application:" not in details:
-            raise ValueError("Public downloads require Developer ID Application signing")
 
 
 def minimum_macos(binary):
@@ -85,36 +26,16 @@ def minimum_macos(binary):
     return max(versions, key=lambda value: tuple(map(int, value.split("."))))
 
 
-def binary_arch(binary):
-    if sys.platform == "darwin":
-        arch = run(["lipo", "-archs", binary], capture=True).stdout.strip().replace(" ", "-")
-        if arch not in ("arm64", "x86_64", "arm64-x86_64", "x86_64-arm64"):
-            raise ValueError(f"Unsupported executable architecture: {arch}")
-        return arch
-    with binary.open("rb") as stream:
-        header = stream.read(20)
-    if len(header) < 20 or header[:5] != b"\x7fELF\x02" or header[5] not in (1, 2):
-        raise ValueError("Expected a 64-bit ELF executable")
-    machine = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
-    if machine not in (62, 183):
-        raise ValueError("Unsupported ELF architecture")
-    return {62: "x86_64", 183: "arm64"}[machine]
-
-
 def mac_package(args, binary, version, work):
-    if args.release and (not args.sign_identity or not args.notary_profile):
-        raise ValueError("--release requires --sign-identity and --notary-profile (existing keychain profile)")
-    if args.release and args.qa_home:
-        raise ValueError("A QA home cannot be included in a public release")
     arch = binary_arch(binary)
-    app_name = "Raccoon QA" if args.qa_home else "Raccoon" if args.release else "Raccoon Preview"
+    app_name = "Raccoon QA" if args.qa_home else "Raccoon Preview"
     app = work / (app_name + ".app")
     contents = app / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     executable = contents / "MacOS/raccoon"
     shutil.copy2(binary, executable)
     executable.chmod(0o755)
-    info = {"CFBundleIdentifier": "dev.puzzledbit.raccoon" + (".qa" if args.qa_home else "" if args.release else ".preview"),
+    info = {"CFBundleIdentifier": "dev.puzzledbit.raccoon" + (".qa" if args.qa_home else ".preview"),
             "CFBundleName": app_name, "CFBundleDisplayName": app_name,
             "CFBundleExecutable": "raccoon", "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version, "CFBundleVersion": version.split("-")[0],
@@ -131,17 +52,9 @@ def mac_package(args, binary, version, work):
         info["LSEnvironment"] = {"RACCOON_HOME": str(home)}
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(info, stream)
-    sign(executable, args.sign_identity, args.release)
-    sign(app, args.sign_identity, args.release)
-    submissions = []
-    if args.release:
-        upload = work / "notarize.zip"
-        run(["ditto", "-c", "-k", "--keepParent", app, upload])
-        submissions.append(notarize(upload, args.notary_profile))
-        run(["xcrun", "stapler", "staple", app])
-        run(["xcrun", "stapler", "validate", app])
-        run(["spctl", "--assess", "--type", "execute", "--verbose=2", app])
-    suffix = "" if args.release else "-qa" if args.qa_home else "-preview"
+    ad_hoc_sign(executable)
+    ad_hoc_sign(app)
+    suffix = "-qa" if args.qa_home else "-preview"
     name = f"raccoon-{version}-macos-{arch}{suffix}"
     archive = work / (name + ".zip")
     run(["ditto", "-c", "-k", "--keepParent", app, archive])
@@ -154,16 +67,11 @@ def mac_package(args, binary, version, work):
         dmg = work / (name + ".dmg")
         run(["hdiutil", "create", "-quiet", "-volname", app_name, "-srcfolder", image_root,
              "-format", "UDZO", dmg])
-        if args.release:
-            sign(dmg, args.sign_identity, False)
-            submissions.append(notarize(dmg, args.notary_profile))
-            run(["xcrun", "stapler", "staple", dmg])
-            run(["xcrun", "stapler", "validate", dmg])
         outputs.append(dmg)
     target = args.output / app.name
     install_artifact(app, target, args.replace)
-    return outputs, {"app": target.name, "signed": bool(args.sign_identity),
-                     "notarized": args.release, "notary_submissions": submissions}
+    return outputs, {"app": target.name, "signed": False, "notarized": False,
+                     "kind": "local-preview", "apple_account_used": False}
 
 
 def linux_package(args, binary, version, work):
@@ -182,26 +90,11 @@ def linux_package(args, binary, version, work):
     return [archive], {"signed": False, "notarized": False}
 
 
-def cli_package(binary, version, work, preview):
-    arch = binary_arch(binary)
-    operating_system = "macos" if sys.platform == "darwin" else "linux"
-    suffix = "-preview" if preview and sys.platform == "darwin" else ""
-    archive = work / f"raccoon-{version}-{operating_system}-{arch}{suffix}.tar.gz"
-    with tarfile.open(archive, "w:gz") as output:
-        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-            output.add(ROOT / name, arcname=name)
-        output.add(binary, arcname="raccoon")
-    return archive
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/raccoon")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/artifacts")
-    parser.add_argument("--release", action="store_true", help="Require Developer ID and Apple notarization on macOS")
-    parser.add_argument("--sign-identity", default=os.environ.get("RACCOON_SIGN_IDENTITY"))
-    parser.add_argument("--notary-profile", default=os.environ.get("RACCOON_NOTARY_PROFILE"))
-    parser.add_argument("--qa-home", type=Path, help="Generated fixture home for native UI checks; cannot be released")
+    parser.add_argument("--qa-home", type=Path, help="Generated fixture home for local native UI checks")
     parser.add_argument("--dmg", action="store_true")
     parser.add_argument("--replace", action="store_true", help="Replace previously generated artifacts")
     args = parser.parse_args()
@@ -218,16 +111,12 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".raccoon-package-", dir=args.output) as directory:
             work = Path(directory)
             outputs, receipt = (mac_package if sys.platform == "darwin" else linux_package)(args, binary, version, work)
-            # Reuse the signed app executable on macOS; never sign the build input in place.
-            cli_binary = args.output / receipt["app"] / "Contents/MacOS/raccoon" if sys.platform == "darwin" else binary
-            if not args.qa_home:
-                outputs.append(cli_package(cli_binary, version, work, not args.release))
-            receipt.update(version=version, distribution_checks_passed=args.release, artifacts={})
+            receipt.update(version=version, distribution_checks_passed=False, artifacts={})
             for artifact in outputs:
                 target = args.output / artifact.name
                 install_artifact(artifact, target, args.replace)
                 receipt["artifacts"][target.name] = checksum(target)
-            receipt_path = args.output / ("macos-release.json" if sys.platform == "darwin" else "linux-release.json")
+            receipt_path = args.output / ("macos-preview.json" if sys.platform == "darwin" else "linux-release.json")
             receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
             print(receipt_path)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

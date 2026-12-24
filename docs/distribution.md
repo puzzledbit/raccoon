@@ -4,27 +4,34 @@
 
 | Method | Platform | Requirements |
 | --- | --- | --- |
-| Desktop download, when released | Apple silicon macOS; Linux x86-64 and ARM64 | macOS ZIP/DMG contains the app. Linux `-desktop.tar.gz` includes a stable user-local installer. |
 | CLI archive, when released | Apple silicon macOS; Linux x86-64 and ARM64 | Archive root contains `raccoon` and both licenses. Match OS/architecture. |
+| Homebrew formula, when released | macOS and Linux supported by Homebrew/Rust | Builds from a pinned source archive; includes CLI, TUI and browser UI. |
+| Linux desktop download, when released | Linux x86-64 and ARM64 | `-desktop.tar.gz` includes a stable user-local installer. |
 | Debian package, when released | Linux amd64 and arm64 | Install the matching `.deb`; desktop entry recommends Zenity and xdg-utils. |
-| Source install | macOS and Linux | Rust 1.89 or newer. Default features on Apple silicon require the macOS 26 SDK at build time. Use `--no-default-features` to omit on-device AI and the web UI. |
+| Source install | macOS and Linux | Rust 1.89 or newer. `--no-default-features --features web` keeps the browser UI without the macOS 26 SDK requirement. |
 
 The next release candidate is 0.3.0. Verification and packaging run locally through [the release checklist](release-checklist.md), without GitHub CI. This checkout does not imply that public assets or package channels are already available.
 
-Public macOS desktop downloads require Developer ID Application signing and accepted Apple notarization, with a stapled ticket and Gatekeeper assessment. `Raccoon Preview.app` is an ad-hoc-signed development build; `Raccoon QA.app` uses generated isolated files. Neither is a public release. A checksum verifies download consistency and does not replace code signing. Do not bypass OS security warnings to install a preview.
+Raccoon follows CLI/source distribution: no Apple Developer account, Developer ID certificate, notarization submission or stored Apple credentials are used. Release archives preserve the built executable, including any compiler-generated ad-hoc signature. A checksum verifies download consistency and does not establish an Apple-verified publisher identity. Browser-downloaded binaries may still be subject to macOS security checks; Homebrew source installation is the package-manager route. No release script changes OS security settings or removes quarantine attributes.
 
-## Desktop installation
+## Build release archives locally
 
-For a released macOS ZIP, verify its SHA-256 sidecar, extract it, and move **Raccoon.app** to Applications. A released DMG contains the app and an Applications shortcut. Open the app and confirm the native launch dialog; choose a folder before scanning. On Linux, extract the matching `-desktop.tar.gz`, then run `python3 install-desktop.py` from that folder. It installs `~/.local/bin/raccoon` and a user app-menu entry; the extracted folder can then be removed. Use `--replace` to update, or `--prefix` for a different stable installation directory. Linux desktop launch requires Zenity, and Preview requires xdg-open. No administrator access is needed for the portable installer.
-
-To prepare local development downloads:
+From the clean release revision:
 
 ```sh
-cargo build --release --locked -p raccoon-cli
-python3 scripts/package-desktop.py --dmg
+cargo build --release --locked -p raccoon-cli --no-default-features --features web
+python3 scripts/package-cli.py --source
 ```
 
-Artifacts and checksums are written under `dist/artifacts`. Public macOS packaging adds `--release --sign-identity 'Developer ID Application: …' --notary-profile EXISTING_PROFILE`. These are identity/profile names, not passwords. The script fails if credentials, certificate class, notarization or Gatekeeper checks fail. A generated QA home cannot enter a public build. Packaging receipts describe signing checks, not the complete release gate.
+Artifacts and checksum sidecars are written under `dist/artifacts`. CLI archives contain only the executable and both licenses. `--source` adds `raccoon-0.3.0-source.tar.gz` from the exact Git commit and refuses uncommitted inputs. `cli-release.json` records the source revision, hashes and account-free packaging behavior. No `.app`, DMG or generated QA home enters CLI archives. The local verification runner also packages the CLI on every tested platform.
+
+## Browser and optional launchers
+
+After installing the CLI, run `raccoon` for the TUI or `raccoon web` for the browser dashboard. `raccoon desktop` offers a native confirmation before opening the browser (Linux requires Zenity). These features do not require a packaged macOS app.
+
+On Linux, extract the matching `-desktop.tar.gz`, then run `python3 install-desktop.py` from that folder. It installs `~/.local/bin/raccoon` and a user app-menu entry; the extracted folder can then be removed. Use `--replace` to update, or `--prefix` for a different stable installation directory. Preview requires xdg-open. No administrator access is needed for the portable installer.
+
+`python3 scripts/package-desktop.py` remains an optional launcher packager. On macOS it creates only a local ad-hoc-signed **Raccoon Preview.app**; `--qa-home GENERATED_HOME` creates **Raccoon QA.app**. Optional `--dmg` output is also a local preview. These are excluded from public CLI releases. The previous account-based signing/notarization options have been removed.
 
 ## Verify and install a release archive
 
@@ -43,15 +50,15 @@ Start with `raccoon explore .` to inspect disk usage or `raccoon scan .` to prev
 
 ## Prepare the Homebrew tap
 
-After all three platforms pass local verification, collect their CLI archives and checksum files in one directory. Verify that each runs on its intended platform and reports the expected version. Publication is a separate authorized action. Desktop archives cannot substitute for the CLI archive layout.
+After the local matrix passes, generate the formula from the source archive and its checksum. It pins the source version and hash, builds with Rust, and retains the browser UI through `--no-default-features --features web`. Experimental on-device Apple AI is omitted, so the formula does not require the macOS 26 SDK or any Apple account. It can build on either CPU architecture supported by its Rust/Homebrew environment; this is separate from the available prebuilt release targets.
 
-Generate the formula from those verified archives (requires Python 3.11 or later):
+Generate the formula (requires Python 3.11 or later):
 
 ```sh
-python3 scripts/generate-homebrew-formula.py 0.3.0 ./dist > /tmp/raccoon.rb
+python3 scripts/generate-homebrew-formula.py 0.3.0 ./dist/artifacts > /tmp/raccoon.rb
 ```
 
-Put the generated file in `Formula/raccoon.rb` in the tap repository. The generator checks the archive checksums and layout, and pins each platform URL and hash. Before announcing the tap, run `brew install` and `brew test` on all three platforms.
+Put the generated file in `Formula/raccoon.rb` in the tap repository. The generator checks the source checksum, archive layout and workspace version. Before announcing a platform, run `brew install --build-from-source` and `brew test` there. Package/channel publication is a separate authorized action; no tap is created or pushed by the generator.
 
 When the `puzzledbit/homebrew-tap` repository and its assets are available to the intended users, the install command will be:
 
@@ -61,9 +68,9 @@ brew install puzzledbit/tap/raccoon
 
 ## Install with Cargo
 
-From a checkout of the release tag, run `cargo install --locked --path crates/raccoon-cli`. The crate is named `raccoon-cli` and installs the `raccoon` executable.
+From a checkout or extracted source archive of the release, run `cargo install --locked --path crates/raccoon-cli --no-default-features --features web`. The crate is named `raccoon-cli` and installs the `raccoon` executable. This keeps the browser UI without the experimental Apple AI dependency. To build the default feature set with on-device AI on Apple silicon, omit those feature flags and provide the macOS 26 SDK.
 
-Once the crates are on crates.io, use `cargo install --locked raccoon-cli`. Once GitHub release assets are also accessible, `cargo binstall raccoon-cli` can use the prebuilt archives on the three supported targets.
+Once the crates are on crates.io, use `cargo install --locked raccoon-cli --no-default-features --features web`. Once GitHub release assets are also accessible, `cargo binstall raccoon-cli` can use the prebuilt archives on the three supported targets.
 
 Before publishing, run `cargo package --workspace --locked` on a clean release checkout. Publish workspace crates in dependency order, waiting for each to appear in the registry before publishing its dependents. Publish `raccoon-core` first, then `raccoon-ai`, followed by `raccoon-tui`, `raccoon-mcp` and `raccoon-web`, and finally `raccoon-cli`.
 

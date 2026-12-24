@@ -66,12 +66,15 @@ Linux x86-64 subprocesses use the standard fork/exec error pipe with an empty
 async-signal-safe pre-exec callback. This preserves missing-executable errors
 under user-mode emulation without misclassifying a real program that exits 127.
 
-Public macOS desktop packaging requires Developer ID Application signing,
-accepted Apple notarization, a stapled ticket and Gatekeeper assessment. Preview
-and QA bundles are explicitly named and are not public-release artifacts. A QA
-bundle uses an isolated generated home and cannot pass `--release`. Checksums
-detect download mismatch but do not establish publisher identity. Release scripts
-do not publish or install anything automatically and never persist credentials.
+Releases distribute CLI/source archives and checksums, with a Homebrew formula
+that builds from the pinned source archive. The release scripts do not access
+Apple accounts, use Developer ID certificates, or submit software for notarization.
+They preserve the compiler's executable signature. Checksums detect download
+mismatch but do not establish an Apple-verified publisher identity. Local macOS
+Preview and QA bundles use ad-hoc signatures and are excluded from CLI downloads;
+the QA bundle is bound to an isolated generated home. No script removes quarantine
+attributes or changes Gatekeeper settings. Release scripts do not publish or
+install anything automatically and never persist credentials.
 
 Object identity also records whether an item is a directory, regular file or
 symlink. Plans from before that field was recorded require a fresh scan. Creation

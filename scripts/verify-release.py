@@ -88,7 +88,8 @@ def native(checks, system_trash=False):
         checks.run("test-" + label, ["cargo", "test", "--workspace", "--locked", *flags], env)
     checks.run("browser", ["node", "--test", "crates/raccoon-web/tests/clean-rows.test.cjs"], env)
     checks.run("packaging-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/tests"], env)
-    checks.run("release-build", ["cargo", "build", "--release", "--locked", "-p", "raccoon-cli"], env)
+    checks.run("release-build", ["cargo", "build", "--release", "--locked", "-p", "raccoon-cli", "--no-default-features", "--features", "web"], env)
+    checks.run("cli-package", ["python3", "scripts/package-cli.py", "--output", checks.output / "artifacts", "--replace"], env)
     checks.run("cli-smoke", ["cargo", "run", "--locked", "-p", "raccoon-core", "--example", "release-smoke"], env)
     if system_trash:
         checks.run("system-trash-smoke", ["cargo", "run", "--locked", "-p", "raccoon-core", "--example", "release-smoke", "--", "--system-trash"], env)
@@ -100,7 +101,7 @@ def linux_inside(checks):
     checks.run("dependencies", ["cargo", "deny", "check"])
     artifacts = checks.output / "artifacts"
     artifacts.mkdir(exist_ok=True)
-    checks.run("desktop-package", ["python3", "scripts/package-desktop.py", "--output", artifacts, "--replace"])
+    checks.run("linux-launcher-package", ["python3", "scripts/package-desktop.py", "--output", artifacts, "--replace"])
     checks.run("debian-package", ["bash", "scripts/build-deb.sh", "target/release/raccoon", artifacts])
     checks.run("portable-install", ["python3", "scripts/test-portable-install.py", artifacts])
 
