@@ -2,6 +2,8 @@
 
 raccoon deletes files, so changes are judged first on whether they can delete the wrong thing. Read [SECURITY.md](SECURITY.md) before touching removal, policy or protections.
 
+By submitting a contribution for inclusion, you agree to license it under both [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE), unless you explicitly state otherwise.
+
 ## Build and check
 
 Rust 1.89 or newer. On Apple silicon the default build includes on-device AI (Apple Foundation Models, macOS 26 SDK, linked weakly so the binary still runs on older macOS); `--no-default-features` builds without it.

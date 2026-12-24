@@ -111,4 +111,4 @@ raccoon refuses to run as root, and when the home directory is `/`, a system loc
 
 ## Reporting
 
-Please report vulnerabilities privately through GitHub: the repository's Security tab, "Report a vulnerability". Do not open public issues for them.
+Once private vulnerability reporting is enabled on the public repository, use [GitHub's private report form](https://github.com/puzzledbit/raccoon/security/advisories/new). If the form is unavailable, ask a maintainer for a private contact channel before sharing vulnerability details.
