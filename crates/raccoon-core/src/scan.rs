@@ -32,10 +32,23 @@ pub struct Identity {
     /// Creation time in nanoseconds since the epoch, where the file system
     /// records it (APFS; ext4 and others through statx). A directory
     /// deleted and recreated within a second can get the same inode back
-    /// (common on ext4) but never the same creation time. Absent where the
-    /// file system does not record it.
+    /// (common on ext4) and normally a different creation time. Timestamp
+    /// resolution varies; it is not a uniqueness guarantee. Absent where
+    /// the file system does not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_ns: Option<i64>,
+    /// Old plans omit this and must be refreshed before use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ObjectKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    Directory,
+    RegularFile,
+    Symlink,
+    Other,
 }
 
 impl Identity {
@@ -48,6 +61,15 @@ impl Identity {
             dev: meta.dev(),
             ino: meta.ino(),
             mtime: meta.mtime(),
+            kind: Some(if meta.is_dir() {
+                ObjectKind::Directory
+            } else if meta.is_file() {
+                ObjectKind::RegularFile
+            } else if meta.file_type().is_symlink() {
+                ObjectKind::Symlink
+            } else {
+                ObjectKind::Other
+            }),
             created_ns: meta
                 .created()
                 .ok()
@@ -57,9 +79,12 @@ impl Identity {
     }
 
     /// Whether `now` is the same file system object (device, inode and
-    /// creation time), whatever happened to its contents.
+    /// creation time and object kind), whatever happened to its contents.
     pub fn same_object(&self, now: &Self) -> bool {
-        self.dev == now.dev && self.ino == now.ino && self.created_ns == now.created_ns
+        self.dev == now.dev
+            && self.ino == now.ino
+            && self.created_ns == now.created_ns
+            && self.kind == now.kind
     }
 
     /// Whether `now` (measured again) is still the directory this identity
@@ -73,6 +98,7 @@ impl Identity {
             // is treated as changed, so leaving it out of a plan cannot
             // weaken the check.
             && self.created_ns == now.created_ns
+            && self.kind == now.kind
     }
 }
 
@@ -123,6 +149,7 @@ impl Item {
                 ino: 0,
                 mtime: 0,
                 created_ns: None,
+                kind: Some(ObjectKind::Directory),
             },
             git: artifact.then_some(GitStatus::Untracked),
             contains_git: false,
@@ -648,6 +675,7 @@ mod tests {
             ino: 42,
             mtime: 1_000,
             created_ns: Some(1_000_000_000_123),
+            kind: Some(ObjectKind::Directory),
         };
         // ext4 often hands a deleted directory's inode to the next one
         // created, within the same second.
@@ -677,6 +705,27 @@ mod tests {
             "a plan that omits it is not trusted where it is recorded"
         );
         assert!(without.same_as(&without, 2), "file systems without it");
+    }
+
+    #[test]
+    fn object_kind_blocks_reused_directory_inodes_and_old_plans() {
+        let directory = Identity {
+            dev: 1,
+            ino: 42,
+            mtime: 1000,
+            created_ns: Some(1_000_000_000),
+            kind: Some(ObjectKind::Directory),
+        };
+        for kind in [
+            Some(ObjectKind::RegularFile),
+            Some(ObjectKind::Symlink),
+            None,
+        ] {
+            let replacement = Identity { kind, ..directory };
+            assert!(!directory.same_object(&replacement));
+            assert!(!directory.same_as(&replacement, 2));
+            assert!(!replacement.same_object(&directory));
+        }
     }
 
     #[test]

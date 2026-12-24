@@ -99,6 +99,11 @@
         "created_ns": {
           "type": "integer",
           "description": "creation time in ns since the epoch, where the file system records it"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["directory", "regular_file", "symlink", "other"],
+          "description": "object kind; plans without this field must be refreshed before removal"
         }
       },
       "required": [

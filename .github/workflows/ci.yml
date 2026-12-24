@@ -1,15 +1,9 @@
 name: CI
 
-# While the repository is private, CI runs only when started by hand
-# (Actions tab, or `gh workflow run ci.yml`), and then on Linux only: every
-# job is skipped on pushes and pull requests, and skipped jobs use no
-# runner minutes. Once the repository is public, standard hosted runners
-# (Linux and macOS) are free, and pushes and pull requests run everything,
-# macOS included, with no change here.
+# Retained for optional future manual use. Automatic runs stay disabled even
+# for a public repository. scripts/verify-release.py is the release gate.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Automatic runs are disabled. Release verification uses local scripts.
   workflow_dispatch:
 
 permissions:

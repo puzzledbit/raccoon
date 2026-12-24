@@ -515,6 +515,15 @@ fn pending_and_history_snapshots() {
     keys(&mut f.app, "y");
     key(&mut f.app, KeyCode::Esc);
     keys(&mut f.app, "4");
+    // Rendering uses a fixed journal total: actual allocation includes directory
+    // blocks and differs between APFS and ext4. Core tests cover accounting.
+    for op in &mut f.app.history.ops {
+        op.freed_bytes = if op.actor.is_human() {
+            196 * 1024
+        } else {
+            396 * 1024
+        };
+    }
     // Operation ids depend on the process id; mask them for the snapshot.
     let mut screen = render(&f.app, 160, 48);
     for op in &f.app.history.ops {

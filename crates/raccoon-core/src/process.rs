@@ -185,6 +185,8 @@ fn feed_stdin(writer: &mut Option<impl Write>, input: &mut &[u8]) -> io::Result<
 /// file that was just written can still be open for writing in a child
 /// another thread is forking, which makes `exec` fail with ETXTBSY.
 fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    preserve_exec_errors(cmd);
     let mut tries = 0;
     loop {
         match cmd.spawn() {
@@ -194,6 +196,18 @@ fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
             }
             result => return result,
         }
+    }
+}
+
+/// User-mode x86 emulators can turn `posix_spawn` `ENOENT` into exit 127.
+/// Force the standard fork/exec error pipe without reclassifying real exits.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+fn preserve_exec_errors(cmd: &mut Command) {
+    // SAFETY: this callback does nothing before exec: no allocation, locks,
+    // syscalls, captured references or unwinding. Command handles the error pipe.
+    unsafe {
+        cmd.pre_exec(|| Ok(()));
     }
 }
 
@@ -310,13 +324,20 @@ mod tests {
 
     #[test]
     fn missing_program_is_a_spawn_error() {
-        let err = run(
-            Command::new("raccoon-no-such-program"),
-            None,
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
-        assert!(matches!(err, RunError::Spawn { .. }));
+        for program in ["raccoon-no-such-program", "/nonexistent/raccoon"] {
+            let err = run(Command::new(program), None, Duration::from_secs(1)).unwrap_err();
+            assert!(
+                matches!(err, RunError::Spawn {source, ..} if source.kind() == io::ErrorKind::NotFound)
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_exit_127_remains_a_program_result() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 127"]);
+        let result = run(command, None, Duration::from_secs(1)).unwrap();
+        assert_eq!(result.status.code(), Some(127));
     }
 
     #[test]

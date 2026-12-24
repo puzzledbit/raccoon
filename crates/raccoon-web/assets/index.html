@@ -27,9 +27,11 @@
   <p id="alert" class="alert" role="alert" hidden></p>
   <div id="undo" class="notice" role="status" hidden></div>
   <p id="review-reminder" class="notice" role="status" hidden></p>
+  <div id="operation" class="notice" hidden><p id="operation-status" role="status" aria-live="polite"></p><progress id="operation-progress" aria-label="Copy and verification progress"></progress><button type="button" id="cancel-operation">Cancel operation</button><button type="button" id="dismiss-operation" hidden>Dismiss finished operation</button><p id="operation-note" class="muted"></p></div>
 
   <section id="view-home" class="view" aria-labelledby="h-home">
-    <div class="dashboard-heading"><div><h2 id="h-home">Your storage</h2><p class="muted">Understand your disk. Review what you no longer need.</p></div><button type="button" id="home-scan">Scan again</button></div>
+    <div class="dashboard-heading"><div><h2 id="h-home">Your storage</h2><p class="muted">Understand your disk. Review what you no longer need.</p></div></div>
+    <form id="scope-form" class="notice"><div class="toolbar"><label for="scan-location">Where to scan</label><select id="scan-location"><option value="~/Downloads">Downloads</option><option value="~/Desktop">Desktop</option><option value="~/Documents">Documents</option><option value="~/Pictures">Pictures</option><option value="~/Movies">Movies</option><option value="~/Music">Music</option><option value="">All supported folders and caches</option><option value="custom">Another folder inside home</option></select><label id="custom-scope-label" for="custom-scope" hidden>Folder path</label><input id="custom-scope" type="text" placeholder="~/Documents/Projects" hidden><button type="submit" id="home-scan">Scan selected folder</button></div><p class="muted">Start with a folder you know. Scanning reads names and sizes; removal always has its own review. External drives can be inspected in Explore.</p><p id="scope-current" class="muted"></p></form>
     <div id="dashboard" aria-live="polite"><p class="muted">Reading disk space&#8230;</p></div>
     <h3>Where the scanned space goes</h3><p class="muted">Select a category to review its files. This map covers discovered items, not the entire disk.</p>
     <div id="usage-map" class="usage-map"></div>
@@ -48,7 +50,7 @@
     <div class="toolbar">
       <button type="button" id="scan">Scan</button>
       <button type="button" id="cancel-scan" hidden>Cancel scan</button>
-      <button type="button" id="select-auto">Select all auto</button>
+      <button type="button" id="select-auto">Select policy-approved items</button>
       <button type="button" id="clear-selection">Clear selection</button>
       <button type="button" id="ask-ai">Ask AI</button>
       <button type="button" id="remove" class="danger" disabled>Remove selected</button>
@@ -68,7 +70,7 @@
       <button type="submit">Apply filter</button>
     </form>
     <p id="clean-filter-help" class="muted">Screenshot and recording filters use filenames and folders. Download age uses last modification time. Managed data is read-only.</p>
-    <div id="problems-clean" class="problems" hidden></div>
+    <div id="coverage-clean" class="problems" hidden></div><div id="problems-clean" class="problems" hidden></div>
     <p id="totals" class="muted"></p>
     <p id="category-note" class="notice" hidden></p>
     <div class="split">
@@ -91,7 +93,7 @@
       <aside id="details" class="details" aria-label="Details"><p class="muted">Select a row to see why raccoon decided what it did.</p></aside>
     </div>
     <p id="docker" class="muted" hidden></p>
-    <p class="muted legend"><b>auto</b> removed without asking &middot; <b>ask</b> needs you &middot; <b>never</b> kept. Sizes are estimates; clones and hard links may free less.</p>
+    <p class="muted legend"><b>Allowed by policy</b> eligible for your selection &middot; <b>Review required</b> needs your decision &middot; <b>Keep</b> protected or excluded. The final review states Trash or permanent deletion. Sizes are estimates; clones and hard links may free less.</p>
   </section>
 
   <section id="view-explore" class="view" aria-labelledby="h-explore" hidden>

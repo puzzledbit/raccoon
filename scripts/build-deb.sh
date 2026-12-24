@@ -21,7 +21,7 @@ Maintainer: $maintainer
 
 Package: raccoon
 Architecture: any
-Description: Inspect disk usage and review developer cache cleanup
+Description: Review disk usage, large personal files, and cache cleanup
 EOF
 install -Dm755 "$binary" "$package/usr/bin/raccoon"
 depends=$(dpkg-shlibdeps -O -e"$package/usr/bin/raccoon")
@@ -35,8 +35,21 @@ Homepage: https://github.com/puzzledbit/raccoon
 Section: utils
 Priority: optional
 Depends: ${depends#*=}
-Description: Inspect disk usage and review developer cache cleanup
+Recommends: zenity, xdg-utils
+Description: Review disk usage, large personal files, and cache cleanup
 EOF
+mkdir -p "$package/usr/share/applications"
+cat > "$package/usr/share/applications/raccoon.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Raccoon
+Comment=Review disk usage and clean up personal files
+Exec=/usr/bin/raccoon desktop
+Icon=drive-harddisk
+Terminal=false
+Categories=Utility;System;
+EOF
+desktop-file-validate "$package/usr/share/applications/raccoon.desktop"
 doc=$package/usr/share/doc/raccoon
 install -Dm644 "$repo/LICENSE-MIT" "$doc/LICENSE-MIT"
 install -Dm644 "$repo/LICENSE-APACHE" "$doc/LICENSE-APACHE"

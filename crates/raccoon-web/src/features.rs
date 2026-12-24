@@ -1,21 +1,21 @@
 //! Human-only browser workflows, reached through the same authenticated guard.
 use super::{
-    Actor, Api, AtomicBool, BTreeMap, Deserialize, PathBuf, Reply, document, error, internal, json,
-    now, parse,
+    Actor, Api, BTreeMap, Deserialize, PathBuf, Reply, document, error, internal, json, now, parse,
 };
 use raccoon_core::{
     scan::Identity,
     workflows::{Archive, CopyProof},
 };
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    duplicates: Option<(
+    pub(super) duplicates: Option<(
         raccoon_core::duplicates::Report,
         BTreeMap<PathBuf, Identity>,
     )>,
-    duplicate_busy: bool,
-    archive: Option<Archive>,
+    pub(super) operation: Option<Arc<super::jobs::Operation>>,
+    pub(super) archive: Option<Archive>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,33 +105,23 @@ impl Api {
         if !root.starts_with(&self.env.home) {
             return Err(error(400, "usage", "Choose a folder inside your home"));
         }
-        if self.with_state(|s| {
-            if s.features.duplicate_busy {
-                true
-            } else {
-                s.features.duplicate_busy = true;
-                false
-            }
-        }) {
-            return Err(error(409, "usage", "A duplicate scan is already running"));
-        }
-        let report = raccoon_core::duplicates::discover(
-            &root,
-            1024 * 1024,
-            &AtomicBool::new(false),
-            &std::sync::atomic::AtomicUsize::new(0),
-        );
-        self.with_state(|s| s.features.duplicate_busy = false);
-        let report = report.map_err(|e| internal(&e))?;
-        let identities = report
-            .groups
-            .iter()
-            .flat_map(|g| &g.paths)
-            .filter_map(|p| Identity::of(p).ok().map(|identity| (p.clone(), identity)))
-            .collect();
-        let reply = json!({"partial":report.incomplete(), "report":report});
-        self.with_state(|s| s.features.duplicates = Some((report, identities)));
-        Ok((200, reply))
+        self.start_operation("duplicates", move |operation| {
+            let report = raccoon_core::duplicates::discover_with_progress(
+                &root,
+                1024 * 1024,
+                &operation.cancel,
+                &operation.files,
+                Some(&operation.bytes),
+            )
+            .map_err(|e| e.to_string())?;
+            let identities = report
+                .groups
+                .iter()
+                .flat_map(|g| &g.paths)
+                .filter_map(|p| Identity::of(p).ok().map(|identity| (p.clone(), identity)))
+                .collect();
+            Ok(super::jobs::Completed::Duplicates(report, identities))
+        })
     }
     pub(super) fn duplicates_remove(&self, body: &[u8]) -> Result<Reply, Reply> {
         let request: Copies = parse(body)?;
@@ -195,12 +185,19 @@ impl Api {
                     .collect::<Option<Vec<_>>>()
             })
             .ok_or_else(|| error(409, "usage", "Choose personal files from the current scan"))?;
-        let archive =
-            raccoon_core::workflows::archive(&self.session()?, &paths, &destination, &Actor::Human)
-                .map_err(|e| error(409, "error", &e.to_string()))?;
-        let reply = json!(archive);
-        self.with_state(|s| s.features.archive = Some(archive));
-        Ok((200, reply))
+        let session = self.session()?;
+        self.start_operation("archive", move |operation| {
+            let archive = raccoon_core::workflows::archive_with_progress(
+                &session,
+                &paths,
+                &destination,
+                &Actor::Human,
+                &operation.cancel,
+                &operation.transfer,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(super::jobs::Completed::Archive(archive))
+        })
     }
     pub(super) fn archive_trash(&self, body: &[u8]) -> Result<Reply, Reply> {
         let request: Root = parse(body)?;
@@ -242,7 +239,19 @@ mod tests {
         (temp, api, source)
     }
     fn post(api: &Api, path: &str, value: &Value) -> Reply {
-        api.handle("POST", path, &serde_json::to_vec(value).unwrap())
+        let reply = api.handle("POST", path, &serde_json::to_vec(value).unwrap());
+        if reply.0 != 202 {
+            return reply;
+        }
+        let id = reply.1["operation"]["id"].as_str().unwrap();
+        for _ in 0..1000 {
+            let status = api.operation_status().1;
+            if status["operation"]["state"] != "running" {
+                return api.handle("GET", &format!("/api/operations/result?id={id}"), b"");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Background operation did not finish");
     }
     #[test]
     fn duplicate_review_requires_latest_group_and_returns_restore_accounting() {

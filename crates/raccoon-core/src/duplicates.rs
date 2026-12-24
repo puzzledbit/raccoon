@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,25 @@ pub fn verify_copy(
     right: &Path,
     expected_right: &crate::scan::Identity,
 ) -> io::Result<()> {
+    verify_copy_with_progress(
+        left,
+        expected_left,
+        right,
+        expected_right,
+        &AtomicBool::new(false),
+        None,
+    )
+}
+
+pub fn verify_copy_with_progress(
+    left: &Path,
+    expected_left: &crate::scan::Identity,
+    right: &Path,
+    expected_right: &crate::scan::Identity,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicU64>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     if crate::scan::Identity::of(left)? != *expected_left
         || crate::scan::Identity::of(right)? != *expected_right
         || expected_left.same_object(expected_right)
@@ -54,12 +73,12 @@ pub fn verify_copy(
     }
     let a = inspect(left, expected_left.dev)?;
     let b = inspect(right, expected_right.dev)?;
-    let cancel = AtomicBool::new(false);
     let mut reader = Reader {
         remaining: u64::MAX,
-        cancel: &cancel,
+        cancel,
         bytes_read: 0,
         limit_hit: false,
+        progress,
     };
     if a.stamp.length != b.stamp.length || !reader.equal(&a, &b)? {
         return Err(io::Error::other("Files are no longer byte-identical"));
@@ -181,6 +200,7 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 struct Reader<'a> {
+    progress: Option<&'a AtomicU64>,
     remaining: u64,
     cancel: &'a AtomicBool,
     bytes_read: u64,
@@ -205,6 +225,9 @@ impl Reader<'_> {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(count) => {
                     self.bytes_read += count as u64;
+                    if let Some(progress) = self.progress {
+                        progress.fetch_add(count as u64, Ordering::Relaxed);
+                    }
                     rest = &mut rest[count..];
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -255,6 +278,16 @@ pub fn discover(
     cancel: &AtomicBool,
     progress: &AtomicUsize,
 ) -> io::Result<Report> {
+    discover_with_progress(root, min_size, cancel, progress, None)
+}
+
+pub fn discover_with_progress(
+    root: &Path,
+    min_size: u64,
+    cancel: &AtomicBool,
+    progress: &AtomicUsize,
+    bytes: Option<&AtomicU64>,
+) -> io::Result<Report> {
     let (root_fd, identity) = explore::open_directory(root, None)?;
     let device = fsat::key(&fstat(&root_fd)?).0;
     let listing = explore::largest_files(root, None, MAX_CANDIDATES, cancel)?;
@@ -282,6 +315,7 @@ pub fn discover(
         }
     }
     let mut reader = Reader {
+        progress: bytes,
         remaining: READ_BUDGET,
         cancel,
         bytes_read: 0,

@@ -2,6 +2,12 @@
 use crate::{fsat::Target, scan::Identity};
 use std::{io, path::Path, process::Command};
 
+/// Finder launches the bundle's native executable without CLI arguments.
+/// Human authority still requires `confirm_launch`; this is only entry routing.
+pub fn is_bundle_executable(path: &Path) -> bool {
+    path.ends_with(Path::new("Contents/MacOS/raccoon"))
+}
+
 pub fn preview(path: &Path, expected: &Identity) -> io::Result<()> {
     let target = Target::open(path, expected)?;
     let extension = path

@@ -40,6 +40,7 @@ pub mod session;
 pub mod size;
 pub mod snapshot;
 pub mod time;
+pub mod transfer;
 pub mod util;
 pub mod workflows;
 

@@ -15,6 +15,75 @@ struct Fixture {
     source: PathBuf,
     keeper: PathBuf,
 }
+
+#[test]
+fn cancelled_archive_never_removes_originals_or_returns_verification() {
+    let f = Fixture::new();
+    let drive = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let progress = raccoon_core::transfer::Progress::default();
+    let error = workflows::archive_with_progress(
+        &f.session,
+        std::slice::from_ref(&f.source),
+        drive.path(),
+        &Actor::Human,
+        &cancel,
+        &progress,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(f.source.exists());
+    assert_eq!(fs::read_dir(drive.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn archive_progress_counts_copy_and_verification_work() {
+    let f = Fixture::new();
+    let drive = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = raccoon_core::transfer::Progress::default();
+    workflows::archive_with_progress(
+        &f.session,
+        std::slice::from_ref(&f.source),
+        drive.path(),
+        &Actor::Human,
+        &cancel,
+        &progress,
+    )
+    .unwrap();
+    let snapshot = progress.snapshot();
+    assert_eq!(snapshot.files, 1);
+    assert_eq!(snapshot.phase, "complete");
+    assert_eq!(snapshot.bytes, fs::metadata(&f.source).unwrap().len());
+    assert!(snapshot.verified_bytes >= snapshot.bytes * 2);
+    assert!(f.source.exists());
+}
+
+#[test]
+fn legacy_snooze_preserves_its_restrictive_effect_but_not_plan_authority() {
+    let f = Fixture::new();
+    let scan = f.scan();
+    let item = scan
+        .items
+        .iter()
+        .find(|item| item.path == f.source)
+        .unwrap();
+    let now = raccoon_core::util::now();
+    let mut preferences = Preferences::default();
+    preferences.set(item, ExclusionKind::Snooze, now);
+    preferences.exclusions[0].identity.as_mut().unwrap().kind = None;
+    let preferences: Preferences =
+        serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
+    assert!(preferences.reason(item, now).is_some());
+    preferences.save(&f.session.env, &Actor::Human).unwrap();
+    assert_eq!(
+        f.session.policy().unwrap().decide(item, now).action,
+        raccoon_core::config::Action::Never
+    );
+    let legacy = preferences.exclusions[0].identity.unwrap();
+    assert!(!legacy.same_object(&item.identity));
+    assert!(f.source.exists());
+}
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();

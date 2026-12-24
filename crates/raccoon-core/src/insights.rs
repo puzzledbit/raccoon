@@ -86,7 +86,12 @@ impl Preferences {
             ExclusionKind::Snooze
                 if e.path == item.path
                     && e.until.is_some_and(|t| t > now)
-                    && e.identity == Some(item.identity)
+                    && e.identity.is_some_and(|mut saved| {
+                        // Legacy exclusions may only keep more, never grant
+                        // removal authority. Old plans still require a rescan.
+                        saved.kind = saved.kind.or(item.identity.kind);
+                        saved == item.identity
+                    })
                     && e.bytes == item.bytes
                     && e.newest_mtime == item.newest_mtime
                     && e.modified_ns.is_some()

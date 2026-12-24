@@ -12,9 +12,11 @@ Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your optio
 
 ## Demo
 
-![Raccoon walkthrough showing cleanup review, Explore, AI suggestions, duplicate detection, History restore, and CLI commands](docs/media/raccoon-demo.gif)
+![Raccoon dashboard with folder choice, disk figures, and general file categories](docs/media/release-03/dashboard.jpg)
 
-The walkthrough uses synthetic Node.js, Python, and Rust projects. A local demo adapter supplies the AI suggestions.
+![Reviewing generated documents, installers, archives, videos, and screenshots](docs/media/release-03/clean.jpg)
+
+These captures use generated files in an isolated home. Disk capacity is read from the real filesystem; discovered file totals describe only the fixture. The [earlier terminal walkthrough](docs/media/raccoon-demo.gif) shows synthetic developer projects and a local AI demo adapter.
 
 ## Install
 
@@ -138,7 +140,9 @@ Set `RACCOON_KEYS='up=[,down=],refresh=.,filter=;'` to override view shortcuts. 
 
 Archive copies preserve modification times and extended attributes; macOS uses its native metadata copy API, including resource forks. Cleanup verifies extended attributes as well as file data. Different tags or security metadata prevent duplicate/archive removal. Extended metadata verification is limited to 16 MiB per file; larger metadata or unsupported destination attributes cause a refusal, with originals kept.
 
-**Desktop entry.** `raccoon desktop` opens the browser experience after a native confirmation (macOS dialog; Linux requires Zenity). It does not synthesize a terminal. Build a local launcher with `cargo build --release --locked -p raccoon-cli` then `python3 scripts/package-desktop.py`. On macOS, drag `dist/Raccoon.app` into Applications; on Linux the generated desktop entry refers to the binary in `dist`, which must stay there. These locally built bundles are unsigned. Preferences links to releases for manual install/update checks; no update is downloaded or installed automatically. In the TUI, press `0` for the storage overview, `p` to preview a selected personal file, `K` to Keep, or `z` to Snooze.
+**Desktop entry.** `raccoon desktop` opens the browser experience after a native confirmation (macOS dialog; Linux requires Zenity). Build with `cargo build --release --locked -p raccoon-cli`, then `python3 scripts/package-desktop.py`. Local macOS builds are named **Raccoon Preview.app** under `dist/artifacts`; they are ad-hoc signed for development. Public macOS packaging requires Developer ID signing and Apple notarization. Linux desktop archives include an installer that copies the executable to `~/.local/bin` and writes a stable app-menu entry; the extracted folder can then be removed. See the [distribution guide](docs/distribution.md). Preferences links to releases for manual updates; nothing is installed automatically. In the TUI, press `0` for the overview, `p` for Preview, `K` for Keep, or `z` for Snooze.
+
+The desktop/web Home view starts with a folder choice and waits for **Scan selected folder**. Downloads is the initial choice; broader discovery is explicit. Copy and duplicate jobs show progress, allow cancellation, and keep working while you use another view. Cancellation keeps originals and may leave partial destination copies.
 
 ## AI suggestions
 

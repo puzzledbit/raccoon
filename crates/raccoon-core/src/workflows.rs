@@ -14,7 +14,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 fn failure(error: impl std::fmt::Display) -> io::Error {
@@ -144,6 +144,25 @@ pub fn archive(
     destination: &Path,
     actor: &Actor,
 ) -> io::Result<Archive> {
+    archive_with_progress(
+        session,
+        paths,
+        destination,
+        actor,
+        &AtomicBool::new(false),
+        &crate::transfer::Progress::default(),
+    )
+}
+
+pub fn archive_with_progress(
+    session: &Session,
+    paths: &[PathBuf],
+    destination: &Path,
+    actor: &Actor,
+    cancel: &AtomicBool,
+    progress: &crate::transfer::Progress,
+) -> io::Result<Archive> {
+    crate::transfer::check_cancelled(cancel)?;
     if !actor.is_human() {
         return Err(failure("Archiving requires a human"));
     }
@@ -157,22 +176,40 @@ pub fn archive(
         .iter()
         .map(|p| personal(session, p))
         .collect::<io::Result<Vec<_>>>()?;
+    progress
+        .total_files
+        .store(items.len() as u64, Ordering::Relaxed);
+    let total = items.iter().try_fold(0u64, |sum, item| {
+        crate::transfer::check_cancelled(cancel)?;
+        Ok::<_, io::Error>(sum.saturating_add(fs::symlink_metadata(&item.path)?.len()))
+    })?;
+    progress.total_bytes.store(total, Ordering::Relaxed);
     if items.iter().any(|i| destination.starts_with(&i.path)) {
         return Err(failure("Destination is inside a selected source"));
     }
     let name = format!(
-        "Raccoon archive {}-{}",
+        "Raccoon archive {}-{}-{}",
         crate::util::now(),
-        std::process::id()
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
     );
     let directory = destination.join(name);
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    *progress
+        .directory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(directory.clone());
     let mut archive = Archive {
         directory,
         same_filesystem,
         copies: Vec::new(),
     };
     for (index, item) in items.iter().enumerate() {
+        crate::transfer::check_cancelled(cancel)?;
+        progress.phase(1);
         let source = Target::open(&item.path, &item.identity)?;
         let mut input = File::from(source.directory().try_clone_to_owned()?);
         let copy = archive.directory.join(format!(
@@ -188,7 +225,7 @@ pub fn archive(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&copy)?;
-        crate::file_copy::copy(&mut input, &mut output)?;
+        crate::file_copy::copy(&mut input, &mut output, cancel, &progress.bytes)?;
         output.sync_all()?;
         if !source.is_at(&item.path) {
             return Err(crate::fsat::replaced());
@@ -199,13 +236,17 @@ pub fn archive(
             copy: copy.clone(),
             copy_identity: Identity::of(&copy)?,
         };
-        crate::duplicates::verify_copy(
+        progress.phase(2);
+        crate::duplicates::verify_copy_with_progress(
             &proof.source,
             &proof.source_identity,
             &proof.copy,
             &proof.copy_identity,
+            cancel,
+            Some(&progress.verified_bytes),
         )?;
         archive.copies.push(proof);
+        progress.files.fetch_add(1, Ordering::Relaxed);
     }
     let manifest = archive.directory.join("raccoon-manifest.json");
     crate::util::write_private_atomic(
@@ -214,5 +255,7 @@ pub fn archive(
     )?;
     File::open(&archive.directory)?.sync_all()?;
     File::open(&destination)?.sync_all()?;
+    crate::transfer::check_cancelled(cancel)?;
+    progress.phase(3);
     Ok(archive)
 }

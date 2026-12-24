@@ -28,6 +28,8 @@ use serde_json::{Value, json};
 
 #[path = "features.rs"]
 mod features;
+#[path = "jobs.rs"]
+mod jobs;
 
 /// A response: HTTP status and JSON body.
 pub type Reply = (u16, Value);
@@ -45,6 +47,9 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/duplicates/remove"),
     ("POST", "/api/archive/copy"),
     ("POST", "/api/archive/trash"),
+    ("GET", "/api/operations/status"),
+    ("GET", "/api/operations/result"),
+    ("POST", "/api/operations/cancel"),
     ("GET", "/api/insights"),
     ("POST", "/api/preferences"),
     ("POST", "/api/alerts"),
@@ -73,6 +78,7 @@ struct State {
     generation: u64,
     /// Whether a scan was ever started; the page starts the first one.
     started: bool,
+    roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +146,13 @@ struct Suggest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanRequest {
+    #[serde(default)]
+    roots: Vec<String>,
+}
 
 fn document(kind: &str, body: &impl serde::Serialize) -> Reply {
     match schema::wrap(kind, body) {
@@ -236,7 +249,13 @@ impl Api {
 
     /// Whether a scan is running; the server does not stop while one is.
     pub fn scanning(&self) -> bool {
-        self.with_state(|s| s.job.is_some())
+        self.with_state(|s| {
+            s.job.is_some()
+                || s.features
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.running())
+        })
     }
 
     fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
@@ -273,6 +292,23 @@ impl Api {
     /// query string.
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> Reply {
         let route = path.split('?').next().unwrap_or_default();
+        if method == "POST"
+            && matches!(
+                route,
+                "/api/remove"
+                    | "/api/restore"
+                    | "/api/pending/approve"
+                    | "/api/duplicates/remove"
+                    | "/api/archive/trash"
+            )
+            && self.operation_running()
+        {
+            return error(
+                409,
+                "usage",
+                "Wait for the copy or comparison to finish, or cancel it first",
+            );
+        }
         let result = match (method, route) {
             ("GET", "/api/status") => Ok(self.status()),
             ("GET", "/api/dashboard") => self.dashboard(),
@@ -282,10 +318,17 @@ impl Api {
             ("POST", "/api/duplicates/remove") => self.duplicates_remove(body),
             ("POST", "/api/archive/copy") => self.archive_copy(body),
             ("POST", "/api/archive/trash") => self.archive_trash(body),
+            ("GET", "/api/operations/status") => Ok(self.operation_status()),
+            ("GET", "/api/operations/result") => {
+                self.operation_result(query(path, "id").as_deref())
+            }
+            ("POST", "/api/operations/cancel") => self.operation_cancel(body),
             ("GET", "/api/insights") => self.insights(),
             ("POST", "/api/preferences") => self.preferences(body),
             ("POST", "/api/alerts") => self.alerts(body),
-            ("POST", "/api/scan/start") => parse::<Empty>(body).map(|_| self.start_scan()),
+            ("POST", "/api/scan/start") => {
+                parse::<ScanRequest>(body).map(|request| self.start_scan(&request.roots))
+            }
             ("POST", "/api/scan/cancel") => parse::<Empty>(body).map(|_| self.cancel_scan()),
             ("GET", "/api/scan") => self.scan(query(path, "filter")),
             ("GET", "/api/explore") => self.explore(
@@ -328,10 +371,12 @@ impl Api {
                 200,
                 json!({
                     "home": self.env.home,
+                    "platform":self.env.platform,
                     "scanning": s.job.is_some(),
                     "progress": progress,
                     "has_scan": s.scan.is_some(),
                     "started": s.started,
+                    "roots":s.roots,
                 }),
             )
         })
@@ -371,7 +416,35 @@ impl Api {
     }
 
     /// Starts a full scan in the background; the page polls `status`.
-    fn start_scan(&self) -> Reply {
+    fn scan_roots(&self, raw_roots: &[String]) -> Result<Vec<PathBuf>, Reply> {
+        if raw_roots.len() > 32 {
+            return Err(error(400, "usage", "Choose at most 32 folders"));
+        }
+        let mut roots = Vec::new();
+        for raw in raw_roots {
+            let root = self.resolve(raw)?;
+            if !root.starts_with(&self.env.home) {
+                return Err(error(
+                    400,
+                    "usage",
+                    "Choose a folder inside home. Use Explore to inspect external drives",
+                ));
+            }
+            if let Err(e) = raccoon_core::explore::validate_directory(&root, None) {
+                return Err(error(400, "usage", &e.to_string()));
+            }
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        Ok(roots)
+    }
+
+    fn start_scan(&self, raw_roots: &[String]) -> Reply {
+        let roots = match self.scan_roots(raw_roots) {
+            Ok(roots) => roots,
+            Err(reply) => return reply,
+        };
         let session = match self.session() {
             Ok(s) => s,
             Err(reply) => return reply,
@@ -400,9 +473,12 @@ impl Api {
             let host = std::env::var("DOCKER_HOST").ok();
             let probe_cancel = Arc::clone(&job.cancel);
             let (report, usage) = raccoon_core::docker::alongside(
-                Some(|| raccoon_core::docker::usage_with(&docker, host.as_deref(), &probe_cancel)),
+                roots.is_empty().then_some(|| {
+                    raccoon_core::docker::usage_with(&docker, host.as_deref(), &probe_cancel)
+                }),
                 || {
                     session.scan(&ScanOptions {
+                        roots: roots.clone(),
                         cancel: Arc::clone(&job.cancel),
                         progress: Arc::clone(&job.progress),
                         ..ScanOptions::default()
@@ -416,6 +492,7 @@ impl Api {
             // neither replaces what the page shows.
             let cancelled = report.cancelled || job.cancel.load(Ordering::Relaxed);
             if !cancelled && s.generation == generation {
+                s.roots = roots;
                 // History failures do not discard a valid scan. The insights
                 // endpoint reports unreadable state rather than inventing data.
                 if let Err(e) = raccoon_core::insights::History::record(&session, &report, now()) {

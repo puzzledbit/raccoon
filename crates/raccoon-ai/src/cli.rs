@@ -355,82 +355,6 @@ impl Advisor for CliAdapter {
     }
 }
 
-#[cfg(test)]
-mod adapter_tests {
-    use super::*;
-
-    fn fixture(body: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mock");
-        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        (dir, path)
-    }
-
-    #[test]
-    fn gemini_blocks_tools_and_escapes_path_expansion() {
-        let (_dir, program) = fixture(
-            r#"
-            test "$GEMINI_CLI_HOME" -ef .
-            test "$GEMINI_CLI_TRUST_WORKSPACE" = true
-            test -f .gemini/settings.json
-            test "$3 $4 $5 $6" = '--approval-mode plan --admin-policy deny-tools.toml'
-            grep -q 'decision = "deny"' deny-tools.toml
-            payload=$(cat)
-            case "$payload" in *'\u0040private'*) ;; *) exit 1 ;; esac
-            printf '%s' '{"response":"{\"suggestions\":[]}"}'
-        "#,
-        );
-        let mut adapter = CliAdapter::builtin(AdapterKind::Gemini, None);
-        adapter.program = program;
-        let result = adapter
-            .ask("Test", r#"["@private"]"#, &AtomicBool::new(false))
-            .unwrap();
-        assert_eq!(result, r#"{"suggestions":[]}"#);
-    }
-
-    #[test]
-    fn pi_uses_an_isolated_non_persistent_tool_free_session() {
-        let (_dir, program) = fixture(
-            r#"
-            test "$PI_CODING_AGENT_DIR" -ef .
-            test "$1 $2 $3 $4" = '--print --no-session --no-tools --no-extensions'
-            test "$8 $9 ${10}" = '--no-context-files --model test/model'
-            cat >/dev/null
-            printf '%s' '{"suggestions":[]}'
-        "#,
-        );
-        let mut adapter = CliAdapter::builtin(AdapterKind::Pi, Some("test/model"));
-        adapter.program = program;
-        assert_eq!(
-            adapter.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
-            r#"{"suggestions":[]}"#
-        );
-    }
-
-    #[test]
-    fn configured_adapter_uses_literal_arguments_and_stdin() {
-        let (_dir, program) = fixture(
-            r#"
-            test "$1" = 'two words; literal'
-            grep -q 'Items (JSON):'
-            printf '%s' '{"suggestions":[]}'
-        "#,
-        );
-        let input = format!(
-            "[ai]\nbackend = 'fixture'\n[ai.adapters.fixture]\nprogram = {:?}\nargs = ['two words; literal']",
-            program.to_str().unwrap(),
-        );
-        let config = raccoon_core::Config::parse(&input).unwrap();
-        let advisor = crate::advisor_for(&config.ai, None).unwrap();
-        assert!(advisor.remote());
-        assert_eq!(
-            advisor.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
-            r#"{"suggestions":[]}"#
-        );
-    }
-}
-
 fn scratch(backend: &'static str) -> Result<tempfile::TempDir, AiError> {
     tempfile::Builder::new()
         .prefix("raccoon-ai-")
@@ -845,5 +769,81 @@ impl Advisor for CodexCli {
             backend: self.name(),
             message: "codex finished without writing an answer".to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    fn fixture(body: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock");
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn gemini_blocks_tools_and_escapes_path_expansion() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$GEMINI_CLI_HOME" -ef .
+            test "$GEMINI_CLI_TRUST_WORKSPACE" = true
+            test -f .gemini/settings.json
+            test "$3 $4 $5 $6" = '--approval-mode plan --admin-policy deny-tools.toml'
+            grep -q 'decision = "deny"' deny-tools.toml
+            payload=$(cat)
+            case "$payload" in *'\u0040private'*) ;; *) exit 1 ;; esac
+            printf '%s' '{"response":"{\"suggestions\":[]}"}'
+        "#,
+        );
+        let mut adapter = CliAdapter::builtin(AdapterKind::Gemini, None);
+        adapter.program = program;
+        let result = adapter
+            .ask("Test", r#"["@private"]"#, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(result, r#"{"suggestions":[]}"#);
+    }
+
+    #[test]
+    fn pi_uses_an_isolated_non_persistent_tool_free_session() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$PI_CODING_AGENT_DIR" -ef .
+            test "$1 $2 $3 $4" = '--print --no-session --no-tools --no-extensions'
+            test "$8 $9 ${10}" = '--no-context-files --model test/model'
+            cat >/dev/null
+            printf '%s' '{"suggestions":[]}'
+        "#,
+        );
+        let mut adapter = CliAdapter::builtin(AdapterKind::Pi, Some("test/model"));
+        adapter.program = program;
+        assert_eq!(
+            adapter.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
+            r#"{"suggestions":[]}"#
+        );
+    }
+
+    #[test]
+    fn configured_adapter_uses_literal_arguments_and_stdin() {
+        let (_dir, program) = fixture(
+            r#"
+            test "$1" = 'two words; literal'
+            grep -q 'Items (JSON):'
+            printf '%s' '{"suggestions":[]}'
+        "#,
+        );
+        let input = format!(
+            "[ai]\nbackend = 'fixture'\n[ai.adapters.fixture]\nprogram = {:?}\nargs = ['two words; literal']",
+            program.to_str().unwrap(),
+        );
+        let config = raccoon_core::Config::parse(&input).unwrap();
+        let advisor = crate::advisor_for(&config.ai, None).unwrap();
+        assert!(advisor.remote());
+        assert_eq!(
+            advisor.ask("Test", "[]", &AtomicBool::new(false)).unwrap(),
+            r#"{"suggestions":[]}"#
+        );
     }
 }

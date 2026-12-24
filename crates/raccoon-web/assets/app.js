@@ -20,6 +20,12 @@ const token = (() => {
 addEventListener("hashchange", () => location.reload());
 
 let serverGone = false;
+let activeOperation = null;
+let operationPending = false;
+let operationPoll = 0;
+let deliveredOperation = null;
+let dismissedOperation = null;
+let hostPlatform = "";
 
 /// Calls the API. When the server cannot be reached (it stops after a
 /// while without use, or on Ctrl-C) the page says so and stays put.
@@ -73,6 +79,9 @@ function bytes(n) {
   return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
 
+const actionLabel = value => ({auto:"Allowed by policy",ask:"Review required",never:"Keep",mixed:"Mixed choices"})[value] || value;
+const riskLabel = value => ({regenerable:"Can be recreated",redownloadable:"Can be downloaded again",review:"Your files",protected:"Managed data"})[value] || value;
+
 const plural = (n, word, many) => `${n} ${n === 1 ? word : (many || `${word}s`)}`;
 
 let home = "";
@@ -102,7 +111,7 @@ function showError(data, fallback) {
 function clearAlert() {
   if (serverGone) return;
   alertText("");
-  for (const box of document.querySelectorAll(".problems")) box.hidden = true;
+  for (const box of document.querySelectorAll("[id^=problems-]")) box.hidden = true;
 }
 
 /// Asks with the confirm dialog; resolves true only for the OK button.
@@ -188,8 +197,9 @@ let focusedId = null;      // an item or group id
 const expanded = new Set(); // group ids whose items are listed
 
 async function startScan() {
+  if (!$("scope-form").reportValidity()) return;
   clearAlert();
-  const { status: code, data } = await api("POST", "/api/scan/start", {});
+  const { status: code, data } = await api("POST", "/api/scan/start", {roots: scanRoots()});
   if (code !== 202) return showError(data, "could not start a scan");
   // Already running (another tab, or a reload): follow that one.
   pollScan();
@@ -201,6 +211,7 @@ async function pollScan() {
   home = data.home || home;
   $("cancel-scan").hidden = !data.scanning;
   $("scan").disabled = Boolean(data.scanning);
+  $("home-scan").disabled = Boolean(data.scanning);
   if (data.scanning) {
     const p = data.progress || {};
     status(`Scanning\u2026 ${plural(p.files || 0, "file")}, ${bytes(p.bytes || 0)}. Cancel keeps the previous results.`);
@@ -223,6 +234,7 @@ async function loadScan() {
   for (const id of [...selected]) if (!ids.has(id)) selected.delete(id);
   if (focusedId && !ids.has(focusedId)) focusedId = null;
   renderClean();
+  renderCoverage();
   loadDashboard();
   if (reviewActive) await refreshReview();
   if (!scan) return status("No scan yet.");
@@ -312,14 +324,14 @@ function renderClean() {
     pick.append(box);
     const ai = advice[d.item.id];
     const pathCell=el("td",display(d.item.path),"path");
-    pathCell.append(el("span",`${bytes(d.item.bytes)} \u00b7 ${d.item.category.replaceAll("-"," ")} \u00b7 ${d.item.risk} \u00b7 ${d.action}${ai?` \u00b7 AI: ${ai.verdict || "no answer"}`:""}`,"mobile-summary"));
+    pathCell.append(el("span",`${bytes(d.item.bytes)} \u00b7 ${d.item.category.replaceAll("-"," ")} \u00b7 ${riskLabel(d.item.risk)} \u00b7 ${actionLabel(d.action)}${ai?` \u00b7 AI: ${ai.verdict || "no answer"}`:""}`,"mobile-summary"));
     row.append(
       pick,
       pathCell,
       el("td", d.item.category.replaceAll("-", " ")),
       el("td", bytes(d.item.bytes), "num"),
-      el("td", d.item.risk, `risk risk-${d.item.risk}`),
-      el("td", d.action, `action action-${d.action}`),
+      el("td", riskLabel(d.item.risk), `risk risk-${d.item.risk}`),
+      el("td", actionLabel(d.action), `action action-${d.action}`),
       el("td", ai ? (ai.verdict || "no answer") : "", ai && ai.verdict ? `ai ai-${ai.verdict}` : "ai"),
     );
     focusable(row, () => {
@@ -374,8 +386,8 @@ function renderClean() {
       path,
       el("td", members[0].item.category.replaceAll("-", " ")),
       el("td", bytes(members.reduce((sum, d) => sum + d.item.bytes, 0)), "num"),
-      el("td", members[0].item.risk, `risk risk-${members[0].item.risk}`),
-      el("td", action, `action action-${action}`),
+      el("td", riskLabel(members[0].item.risk), `risk risk-${members[0].item.risk}`),
+      el("td", actionLabel(action), `action action-${action}`),
       el("td", "", "ai"),
     );
     focusable(row, () => {
@@ -426,7 +438,7 @@ function renderDetails(d) {
   const removal = d.action === "never" ? "kept" : (modes[d.item.id] === "delete" ? "would be deleted permanently" : "would be moved to Trash");
   const lines = [
     el("p", display(d.item.path), "path strong"),
-    el("p", `Action: ${d.action} \u00b7 ${d.reason}`),
+    el("p", `${actionLabel(d.action)} \u00b7 ${d.reason}`),
     el("p", `${bytes(d.item.bytes)} \u00b7 ${plural(d.item.files, "file")} \u00b7 ${age(d.item.newest_mtime)} \u00b7 ${removal}`),
     el("p", `Risk: ${d.item.risk} \u00b7 rule ${d.item.rule_id}`),
   ];
@@ -458,7 +470,8 @@ function updateTotals() {
   $("totals").textContent = scan
     ? `About ${bytes(scan.totals.bytes)} in ${plural(scan.items.length, "item")} \u00b7 selected ${bytes(size)} (${picks.length})`
     : "";
-  $("remove").disabled = serverGone || picks.length === 0;
+  $("remove").disabled = serverGone || operationBusy() || picks.length === 0;
+  $("archive").disabled = serverGone || operationBusy() || picks.length === 0;
   $("remove").textContent = picks.length ? `Remove ${plural(picks.length, "item")} (${bytes(size)})` : "Remove selected";
   const note=$("category-note");note.hidden=!categoryFocus;
   if(categoryFocus)note.replaceChildren(el("span",`Showing ${categoryFocus.replaceAll("-"," ")}. `),actionButton("Show all categories",()=>{categoryFocus=null;renderClean();}));
@@ -848,51 +861,161 @@ async function loadInsights(settings, volume) {
   if(!prefs.exclusions.length)list.append(el("p","No saved Keep, Ignore or Snooze preferences.","muted"));
 }
 
-async function findDuplicates(event){
-  event.preventDefault();$("duplicates-scan").disabled=true;$("duplicates-status").textContent="Comparing files locally\u2026 Large folders can take a while. Limits: 25,000 files and 8 GiB of reads.";
-  try {
-    const {status:code,data}=await api("POST","/api/duplicates/scan",{path:$("duplicates-root").value});
-    if(code!==200)return showError(data,"duplicate scan failed");
-    $("duplicates-status").textContent=`${data.report.groups.length} groups found. ${data.partial?"Partial coverage: some files changed, were unavailable, or a scan limit was reached. Choose a smaller folder for another scan.":"Completed."} Files under 1 MiB and hard links are excluded.`;
-    const box=$("duplicate-groups");box.replaceChildren();
-    data.report.groups.forEach((group,index)=>{
-      const section=el("section","","details duplicate-group");section.append(el("h3",`${group.paths.length} copies \u00b7 ${bytes(group.logical_bytes)} each`));
-      let keeper=null; const copies=new Set(); const inputs=[];
-      for(const path of group.paths){
-        const row=el("div","","duplicate-row");const label=el("label");const radio=el("input");radio.type="radio";radio.name=`keeper-${index}`;
-        label.append(radio,document.createTextNode(` Keep ${display(path)}`));
-        const copyLabel=el("label");const copy=el("input");copy.type="checkbox";copy.disabled=true;copyLabel.append(copy,document.createTextNode(" Move this copy to Trash"));
-        copy.addEventListener("change",()=>{if(copy.checked)copies.add(path);else copies.delete(path);remove.disabled=!copies.size;});
-        radio.addEventListener("change",()=>{keeper=path;copies.clear();for(const [p,input] of inputs){input.disabled=p===keeper;input.checked=p!==keeper;if(input.checked)copies.add(p);}remove.disabled=!copies.size;});
-        inputs.push([path,copy]);row.append(label,copyLabel);section.append(row);
-      }
-      const remove=actionButton("Review selected copies",async()=>{
-        if(!keeper||!copies.size)return;
-        const list=el("ul");for(const path of copies)list.append(el("li",display(path)));
-        if(!await confirmDialog("Move duplicate copies to Trash?",[el("p",`Keeper: ${display(keeper)}`),list,el("p","Contents are verified again. Protected, changed or kept files are refused. Trash still occupies disk space.")],"Move copies to Trash"))return;
-        const {status:code,data}=await api("POST","/api/duplicates/remove",{keeper,copies:[...copies]});
-        if(code!==200)return showError(data,"could not remove duplicates");offerUndo(data);status(outcome(data));
-        const failures=data.results.filter(r=>problem(r.outcome));if(failures.length)alertText(failures.map(r=>`${display(r.path)}: ${problem(r.outcome)}`).join("; "));
-        box.replaceChildren(el("p","Review finished. Scan again before choosing another group."));startScan();
-      });remove.disabled=true;section.append(remove);box.append(section);
-    });
-  } finally {$("duplicates-scan").disabled=false;}
+function scanRoots() {
+  const value = $("scan-location").value;
+  return value === "custom" ? [$("custom-scope").value.trim()] : value ? [value] : [];
 }
-
-async function archiveSelected(){
-  const picks=chosen();if(!picks.length)return status("Select personal files in Clean first.");
-  if(picks.some(d=>!["videos","images","audio","installers","archives","documents","disk-images","other-large-files","backups","logs","incomplete-downloads"].includes(d.item.category)))return alertText("Archive supports personal files. Select them without caches, apps or managed libraries.");
-  const label=el("label","Existing destination folder on your drive");const input=el("input");input.type="text";input.id="archive-destination";input.placeholder="/Volumes/External/Archive";label.htmlFor=input.id;
-  const list=el("ul");for(const d of picks)list.append(el("li",display(d.item.path)));
-  if(!await confirmDialog("Copy files to your archive drive?",[label,input,list,el("p","Copies are verified byte for byte. Originals stay in place. No existing files are overwritten. If copying fails, partial copies may remain; originals stay untouched.")],"Copy and verify",false))return;
-  const {status:code,data}=await api("POST","/api/archive/copy",{ids:picks.map(d=>d.item.id),destination:input.value});
-  if(code!==200)return showError(data,"copy or verification failed; originals were not removed");
-  const box=$("undo");box.hidden=false;box.replaceChildren(el("p",`Verified ${data.copies.length} copies in ${data.directory}. ${data.same_filesystem?"This destination is on the same filesystem; archiving here will not recover space on that filesystem.":"Originals are still in place."}`));
-  box.append(actionButton("Review moving originals to Trash",async()=>{
-    const list=el("ul");for(const copy of data.copies)list.append(el("li",display(copy.source)));
-    if(!await confirmDialog("Move archived originals to Trash?",[el("p",`Verified archive: ${data.directory}`),list,el("p","Every copy is verified again. Disconnecting the drive or changing any file stops removal. Trash still occupies space until you empty it in your file manager.")],"Move originals to Trash"))return;
-    const {status:code,data:report}=await api("POST","/api/archive/trash",{path:data.directory});
-    if(code!==200)return showError(report,"could not verify or remove originals");offerUndo(report);status(outcome(report));startScan();
+function updateScopeControl() {
+  const custom = $("scan-location").value === "custom";
+  $("custom-scope").hidden = !custom;
+  $("custom-scope-label").hidden = !custom;
+  $("custom-scope").required = custom;
+}
+function restoreScope(roots) {
+  const options = [...$("scan-location").options].map(option => option.value);
+  const root = roots.length === 1 ? display(roots[0]) : "";
+  $("scan-location").value = options.includes(root) ? root : "custom";
+  if (!options.includes(root)) $("custom-scope").value = roots[0] || "";
+}
+function renderCoverage() {
+  const warnings = scan ? scan.warnings || [] : [];
+  const box = $("coverage-clean"); box.hidden = !warnings.length; box.replaceChildren();
+  $("scope-current").textContent = scan ? `Last completed scan: ${(scan.roots || []).map(display).join(", ")}.` : "Choose a folder to begin.";
+  if (!warnings.length) return;
+  box.append(el("p", `Partial scan: ${plural(warnings.length, "location")} could not be fully read. Sizes cover only what was found.`));
+  if (warnings.some(warning => /permission|denied|not permitted/i.test(warning.message))) {
+    box.append(el("p", hostPlatform === "macos" ? "For folders you want to scan, check System Settings > Privacy & Security > Files and Folders or Full Disk Access. Grant only the access you want, then scan again. You can also choose a smaller folder." : "Check folder read permissions, or choose a smaller folder you can access. Raccoon does not need administrator access."));
+  }
+  const list = el("ul");
+  for (const warning of warnings.slice(0, 20)) list.append(el("li", `${display(warning.path)}: ${warning.message}`));
+  box.append(list);
+}
+function operationBusy() { return operationPending || Boolean(activeOperation && activeOperation.state === "running"); }
+function operationControls() {
+  const busy = operationBusy();
+  $("duplicates-scan").disabled = busy;
+  for (const button of document.querySelectorAll("#guided-review button")) button.disabled = busy;
+  if (busy) $("approve").disabled = true;
+  updateTotals();
+}
+async function beginOperation(path, body) {
+  if (operationBusy()) return status("A copy or comparison is already running.");
+  operationPending = true; operationControls();
+  try {
+    const {status: code, data} = await api("POST", path, body);
+    if (code !== 202) return showError(data, "could not start the operation");
+    activeOperation = data.operation;
+    deliveredOperation = null;
+    pollOperation();
+  } finally { operationPending = false; operationControls(); }
+}
+async function cancelOperation() {
+  if (!activeOperation || activeOperation.state !== "running") return;
+  $("cancel-operation").disabled = true;
+  const {status: code, data} = await api("POST", "/api/operations/cancel", {id: activeOperation.id});
+  if (code !== 200 && code !== 409) showError(data, "could not request cancellation");
+  pollOperation();
+}
+async function pollOperation() {
+  const request = ++operationPoll;
+  const {status: code, data} = await api("GET", "/api/operations/status");
+  if (request !== operationPoll || code !== 200) return;
+  activeOperation = data.operation;
+  operationControls();
+  const box = $("operation"); box.hidden = !activeOperation || activeOperation.id === dismissedOperation;
+  if (!activeOperation) return;
+  const op = activeOperation, progress = op.progress || {};
+  const meter = $("operation-progress");
+  if (op.kind === "archive" && progress.total_bytes > 0) {meter.max = progress.total_bytes * 3; meter.value = (progress.bytes || 0) + (progress.verified_bytes || 0);}
+  else meter.removeAttribute("value");
+  const detail = op.kind === "archive"
+    ? `${progress.phase || "preparing"}: ${progress.files || 0}/${progress.total_files || 0} files verified; ${bytes(progress.bytes || 0)} of ${bytes(progress.total_bytes || 0)} copied; ${bytes(progress.verified_bytes || 0)} read for verification.`
+    : `Comparing locally: ${progress.files || 0} files processed; ${bytes(progress.bytes || 0)} read.`;
+  $("operation-status").textContent = `${op.kind === "archive" ? "Archive" : "Duplicate scan"} - ${op.state}. ${detail}`;
+  $("cancel-operation").hidden = op.state !== "running";
+  $("dismiss-operation").hidden = op.state === "running";
+  $("cancel-operation").disabled = Boolean(op.cancel_requested);
+  $("operation-note").textContent = op.state === "running"
+    ? op.cancel_requested ? "Cancellation requested. Originals stay in place; the current step is stopping." : "You can use the other views while this runs. Originals stay in place during copying and comparison."
+    : `${op.error || "Completed."}${progress.directory ? ` Destination: ${display(progress.directory)}.` : ""}`;
+  if (op.state === "running") { setTimeout(() => {if (request === operationPoll) pollOperation();}, 750); return; }
+  if (op.state !== "complete" || deliveredOperation === op.id) return;
+  deliveredOperation = op.id;
+  const result = await api("GET", `/api/operations/result?id=${encodeURIComponent(op.id)}`);
+  if (result.status !== 200) return showError(result.data, "could not read the completed operation");
+  if (op.kind === "archive") renderArchiveResult(result.data);
+  else renderDuplicateResults(result.data);
+}
+async function findDuplicates(event) {
+  event.preventDefault();
+  clearAlert();
+  await beginOperation("/api/duplicates/scan", {path: $("duplicates-root").value});
+}
+function renderDuplicateResults(data) {
+  $("duplicates-status").textContent = `${plural(data.report.groups.length, "group")} found. ${data.partial ? "Partial coverage: choose a smaller folder to retry unavailable files or scan limits." : "Completed."} Files under 1 MiB and hard links are excluded.`;
+  const box = $("duplicate-groups"); box.replaceChildren();
+  let shown = 0;
+  const more = actionButton("Show more groups", addGroups);
+  function addGroups() {
+    const end = Math.min(shown + 50, data.report.groups.length);
+    for (; shown < end; shown += 1) box.insertBefore(duplicateGroup(data.report.groups[shown], shown), more);
+    more.hidden = shown >= data.report.groups.length;
+  }
+  box.append(more); addGroups();
+}
+function duplicateGroup(group, index) {
+  const section = el("section", "", "details duplicate-group");
+  section.append(el("h3", `${plural(group.paths.length, "copy", "copies")} - ${bytes(group.logical_bytes)} each`));
+  let keeper = null, shown = 0;
+  const copies = new Set(), inputs = new Map(), rows = el("div");
+  const remove = actionButton("Review selected copies", async () => {
+    if (!keeper || !copies.size) return;
+    if (copies.size > 1000) return alertText("Choose at most 1000 copies per review.");
+    const list = el("ul"); for (const path of copies) list.append(el("li", display(path)));
+    if (!await confirmDialog("Move duplicate copies to Trash?", [el("p", `Keeper: ${display(keeper)}`), list, el("p", "Contents and extended metadata are verified again. Protected, changed or kept files are refused. Trash still occupies disk space.")], "Move copies to Trash")) return;
+    const {status: code, data} = await api("POST", "/api/duplicates/remove", {keeper, copies: [...copies]});
+    if (code !== 200) return showError(data, "could not remove duplicates");
+    offerUndo(data); status(outcome(data));
+    const failed = data.results.filter(result => problem(result.outcome));
+    if (failed.length) alertText(failed.map(result => `${display(result.path)}: ${problem(result.outcome)}`).join("; "));
+    $("duplicate-groups").replaceChildren(el("p", "Review finished. Scan again before choosing another group.")); startScan();
+  });
+  const more = actionButton("Show more copies", addRows);
+  function addRows() {
+    const end = Math.min(shown + 50, group.paths.length);
+    for (; shown < end; shown += 1) {
+      const path = group.paths[shown], row = el("div", "", "duplicate-row"), label = el("label"), radio = el("input"), copyLabel = el("label"), copy = el("input");
+      radio.type = "radio"; radio.name = `keeper-${index}`;
+      label.append(radio, document.createTextNode(` Keep ${display(path)}`));
+      if (group.modified[shown]) label.append(el("span", ` - modified ${new Date(group.modified[shown]*1000).toLocaleString()}`, "muted"));
+      copy.type = "checkbox"; copy.disabled = !keeper || path === keeper; copy.setAttribute("aria-label", `Move ${display(path)} to Trash`);
+      copyLabel.append(copy, document.createTextNode(" Move this copy to Trash")); inputs.set(path, copy);
+      copy.addEventListener("change", () => {if (copy.checked) copies.add(path); else copies.delete(path); remove.disabled = !copies.size;});
+      radio.addEventListener("change", () => {keeper = path; copies.clear(); for (const [name, input] of inputs) {input.disabled = name === keeper; input.checked = name !== keeper; if (input.checked) copies.add(name);} remove.disabled = !copies.size;});
+      row.append(label, copyLabel); rows.append(row);
+    }
+    more.hidden = shown >= group.paths.length;
+  }
+  section.append(rows, more, el("p", "Only displayed copies can be selected. Review the full list before confirming.", "muted"), remove);
+  remove.disabled = true; addRows(); return section;
+}
+async function archiveSelected() {
+  if (operationBusy()) return status("Wait for the active operation or cancel it first.");
+  const picks = chosen(); if (!picks.length) return status("Select personal files in Clean first.");
+  if (picks.some(d => !["videos","images","audio","installers","archives","documents","disk-images","other-large-files","backups","logs","incomplete-downloads"].includes(d.item.category))) return alertText("Archive supports personal files. Select them without caches, apps or managed libraries.");
+  const label = el("label", "Existing destination folder on your drive"), input = el("input"); input.type = "text"; input.id = "archive-destination"; input.placeholder = "/Volumes/External/Archive"; label.htmlFor = input.id;
+  const list = el("ul"); for (const d of picks) list.append(el("li", display(d.item.path)));
+  if (!await confirmDialog("Copy files to your archive drive?", [label, input, list, el("p", "Copies are verified byte for byte, including extended metadata. Originals stay in place. You can cancel while copying; partial copies may remain. Existing files are never overwritten.")], "Copy and verify", false)) return;
+  await beginOperation("/api/archive/copy", {ids: picks.map(d => d.item.id), destination: input.value});
+}
+function renderArchiveResult(data) {
+  const box = $("undo"); box.hidden = false;
+  box.replaceChildren(el("p", `Verified ${plural(data.copies.length, "copy", "copies")} in ${display(data.directory)}. ${data.same_filesystem ? "This destination is on the same filesystem; archiving here will not recover space on that filesystem." : "Originals are still in place."}`));
+  box.append(actionButton("Review moving originals to Trash", async () => {
+    const list = el("ul"); for (const copy of data.copies) list.append(el("li", display(copy.source)));
+    if (!await confirmDialog("Move archived originals to Trash?", [el("p", `Verified archive: ${display(data.directory)}`), list, el("p", "Every copy is verified again. Disconnecting the drive or changing a file prevents that file's removal. Trash still occupies space until you empty it in your file manager.")], "Move originals to Trash")) return;
+    const {status: code, data: report} = await api("POST", "/api/archive/trash", {path: data.directory});
+    if (code !== 200) return showError(report, "could not verify or remove originals"); offerUndo(report); status(outcome(report)); startScan();
   }));
 }
 
@@ -906,7 +1029,15 @@ async function init() {
   }
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => show(tab.dataset.view));
   $("scan").addEventListener("click", startScan);
-  $("home-scan").addEventListener("click", startScan);
+  $("scope-form").addEventListener("submit", event => {event.preventDefault();startScan();});
+  $("scan-location").addEventListener("change", updateScopeControl);
+  $("cancel-operation").addEventListener("click", cancelOperation);
+  $("dismiss-operation").addEventListener("click", () => {
+    if (activeOperation && activeOperation.state !== "running") {
+      dismissedOperation = activeOperation.id;
+      $("operation").hidden = true;
+    }
+  });
   $("duplicates-form").addEventListener("submit",findDuplicates);
   $("archive").addEventListener("click",archiveSelected);
   $("alerts-form").addEventListener("submit",async event=>{
@@ -962,10 +1093,13 @@ async function init() {
   if (code !== 200) return;
   home = data.home || "";
   loadDashboard();
-  // Only the very first visit scans by itself; a reload keeps what the
-  // user chose (e.g. a cancelled scan stays cancelled).
+  hostPlatform = data.platform || "";
+  if (data.has_scan) restoreScope(data.roots || []);
+  updateScopeControl();
+  pollOperation();
+  // Scanning begins only after the person chooses a scope and presses Scan.
   if (data.scanning) pollScan();
-  else if (!data.started) startScan();
+  else if (!data.started) status("Choose a folder and press Scan. Nothing has been removed.");
   else loadScan();
 }
 

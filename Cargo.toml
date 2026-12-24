@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/raccoon-core", "crates/raccoon-ai", "crates/raccoon-cli", "crates/raccoon-tui", "crates/raccoon-mcp", "crates/raccoon-web"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -11,8 +11,8 @@ repository = "https://github.com/puzzledbit/raccoon"
 authors = ["Vadim Smal <puzzledbit@gmail.com>"]
 
 [workspace.dependencies]
-raccoon-core = { path = "crates/raccoon-core", version = "0.2.0" }
-raccoon-ai = { path = "crates/raccoon-ai", version = "0.2.0", default-features = false }
+raccoon-core = { path = "crates/raccoon-core", version = "0.3.0" }
+raccoon-ai = { path = "crates/raccoon-ai", version = "0.3.0", default-features = false }
 anyhow = "1.0.104"
 clap = { version = "4.6", features = ["derive"] }
 globset = "0.4.21"

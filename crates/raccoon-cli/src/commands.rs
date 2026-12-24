@@ -77,6 +77,13 @@ pub fn run(cli: Cli) -> anyhow::Result<Exit> {
         // an agent can relay, rather than failing before the handshake.
         Some(Command::Mcp) => return mcp_cmd(Env::from_process()?),
         Some(command) => command,
+        #[cfg(feature = "web")]
+        None if !cli.json
+            && std::env::current_exe()
+                .is_ok_and(|path| raccoon_core::desktop::is_bundle_executable(&path)) =>
+        {
+            Command::Desktop
+        }
         None if !cli.json && io::stdin().is_terminal() && io::stdout().is_terminal() => {
             Command::Tui(ScanArgs::defaults())
         }

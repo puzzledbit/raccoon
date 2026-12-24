@@ -43,7 +43,7 @@ def main() -> None:
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f'''class Raccoon < Formula
-  desc "Inspect disk usage and review developer cache cleanup"
+  desc "Review disk usage, large personal files, and cache cleanup"
   homepage "https://github.com/puzzledbit/raccoon"
   version "{args.version}"
   license any_of: ["MIT", "Apache-2.0"]

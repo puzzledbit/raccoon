@@ -12,97 +12,6 @@ enum Kind {
     RecentDownloads,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const NOW: i64 = 1_800_000_000;
-
-    fn matches(query: &str, relative: &str, age_days: i64) -> bool {
-        let home = Path::new("/fixture/home");
-        Filter::parse(query.to_owned(), NOW)
-            .unwrap()
-            .in_home(home)
-            .matches(
-                &home.join(relative),
-                false,
-                2 * 1024 * 1024,
-                NOW - age_days * 86_400,
-            )
-    }
-
-    #[test]
-    fn capture_filters_check_type_and_filename_or_folder_without_reading_contents() {
-        for name in [
-            "Desktop/Screenshot 2026-12-23.png",
-            "Pictures/Screen Shot 2026.jpg",
-            "Pictures/Screenshots/renamed.HEIC",
-        ] {
-            assert!(matches("kind:screenshots", name, 1), "{name}");
-        }
-        for name in [
-            "Desktop/Screenshot.txt",
-            "Pictures/holiday.jpg",
-            "Movies/Screen Recording.mov",
-        ] {
-            assert!(!matches("kind:screenshots", name, 1), "{name}");
-        }
-        for name in [
-            "Desktop/Screen Recording 2026.mov",
-            "Movies/Screencasts/demo.mp4",
-            "Desktop/screen_recording_2026.MP4",
-        ] {
-            assert!(matches("kind:screen-recordings", name, 1), "{name}");
-        }
-        assert!(!matches("kind:screen-recordings", "Movies/holiday.mp4", 1));
-        assert!(!matches(
-            "kind:screen-recordings",
-            "Desktop/Screen Recording.txt",
-            1
-        ));
-    }
-
-    #[test]
-    fn download_filters_use_only_home_downloads_and_have_complementary_age_boundaries() {
-        for (age, old, recent) in [(29, false, true), (30, true, false), (31, true, false)] {
-            assert_eq!(
-                matches("kind:old-downloads", "Downloads/setup.dmg", age),
-                old
-            );
-            assert_eq!(
-                matches("kind:recent-downloads", "Downloads/setup.dmg", age),
-                recent
-            );
-        }
-        assert!(!matches("kind:old-downloads", "Documents/setup.dmg", 60));
-        assert!(!matches(
-            "kind:old-downloads",
-            "Repositories/demo/Downloads/setup.dmg",
-            60
-        ));
-        let filter = Filter::parse("kind:old-downloads".to_owned(), NOW)
-            .unwrap()
-            .in_home(Path::new("/fixture/home"));
-        assert!(!filter.matches(Path::new("/fixture/home/Downloads/folder"), true, 10, 0));
-    }
-
-    #[test]
-    fn typed_filters_combine_and_invalid_syntax_is_reported() {
-        assert!(matches(
-            "kind:screenshots ext:png older:30d min:1",
-            "Desktop/Screenshot.png",
-            31
-        ));
-        assert!(!matches(
-            "kind:screenshots ext:png older:30d min:3",
-            "Desktop/Screenshot.png",
-            31
-        ));
-        for query in ["kind:unknown", "min:huge", "older:forever", "ext:"] {
-            assert!(Filter::parse(query.to_owned(), NOW).is_err(), "{query}");
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub text: String,
@@ -233,6 +142,97 @@ impl Filter {
                         modified > cutoff
                     }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const NOW: i64 = 1_800_000_000;
+
+    fn matches(query: &str, relative: &str, age_days: i64) -> bool {
+        let home = Path::new("/fixture/home");
+        Filter::parse(query.to_owned(), NOW)
+            .unwrap()
+            .in_home(home)
+            .matches(
+                &home.join(relative),
+                false,
+                2 * 1024 * 1024,
+                NOW - age_days * 86_400,
+            )
+    }
+
+    #[test]
+    fn capture_filters_check_type_and_filename_or_folder_without_reading_contents() {
+        for name in [
+            "Desktop/Screenshot 2026-12-23.png",
+            "Pictures/Screen Shot 2026.jpg",
+            "Pictures/Screenshots/renamed.HEIC",
+        ] {
+            assert!(matches("kind:screenshots", name, 1), "{name}");
+        }
+        for name in [
+            "Desktop/Screenshot.txt",
+            "Pictures/holiday.jpg",
+            "Movies/Screen Recording.mov",
+        ] {
+            assert!(!matches("kind:screenshots", name, 1), "{name}");
+        }
+        for name in [
+            "Desktop/Screen Recording 2026.mov",
+            "Movies/Screencasts/demo.mp4",
+            "Desktop/screen_recording_2026.MP4",
+        ] {
+            assert!(matches("kind:screen-recordings", name, 1), "{name}");
+        }
+        assert!(!matches("kind:screen-recordings", "Movies/holiday.mp4", 1));
+        assert!(!matches(
+            "kind:screen-recordings",
+            "Desktop/Screen Recording.txt",
+            1
+        ));
+    }
+
+    #[test]
+    fn download_filters_use_only_home_downloads_and_have_complementary_age_boundaries() {
+        for (age, old, recent) in [(29, false, true), (30, true, false), (31, true, false)] {
+            assert_eq!(
+                matches("kind:old-downloads", "Downloads/setup.dmg", age),
+                old
+            );
+            assert_eq!(
+                matches("kind:recent-downloads", "Downloads/setup.dmg", age),
+                recent
+            );
+        }
+        assert!(!matches("kind:old-downloads", "Documents/setup.dmg", 60));
+        assert!(!matches(
+            "kind:old-downloads",
+            "Repositories/demo/Downloads/setup.dmg",
+            60
+        ));
+        let filter = Filter::parse("kind:old-downloads".to_owned(), NOW)
+            .unwrap()
+            .in_home(Path::new("/fixture/home"));
+        assert!(!filter.matches(Path::new("/fixture/home/Downloads/folder"), true, 10, 0));
+    }
+
+    #[test]
+    fn typed_filters_combine_and_invalid_syntax_is_reported() {
+        assert!(matches(
+            "kind:screenshots ext:png older:30d min:1",
+            "Desktop/Screenshot.png",
+            31
+        ));
+        assert!(!matches(
+            "kind:screenshots ext:png older:30d min:3",
+            "Desktop/Screenshot.png",
+            31
+        ));
+        for query in ["kind:unknown", "min:huge", "older:forever", "ext:"] {
+            assert!(Filter::parse(query.to_owned(), NOW).is_err(), "{query}");
         }
     }
 }
