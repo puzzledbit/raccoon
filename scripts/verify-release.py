@@ -48,7 +48,7 @@ class Checks:
 def source_files():
     result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                             cwd=ROOT, check=True, capture_output=True).stdout
-    allowed = {"Cargo.toml", "Cargo.lock", "deny.toml", "README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE"}
+    allowed = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "deny.toml", "README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE"}
     files = []
     for raw in result.split(b"\0"):
         if not raw:

@@ -1,0 +1,3 @@
+# Internal planning is retained in Git but is not needed to build release source.
+/docs/product export-ignore
+/docs/product/** export-ignore
