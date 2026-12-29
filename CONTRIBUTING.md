@@ -56,3 +56,6 @@ The runner checks default and minimal builds sequentially, Clippy, tests, browse
 ## Commits
 
 Small, focused commits with a one-line imperative message (e.g. `Add rule for Bazel output`).
+
+If you have a checkout from before the pre-release history cleanup, follow the
+[history cleanup notice](docs/history-redaction.md) before contributing.

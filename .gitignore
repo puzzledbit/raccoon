@@ -3,3 +3,5 @@
 .DS_Store
 /dist/
 __pycache__/
+# Keep local planning notes out of repository history.
+/docs/product/
