@@ -22,6 +22,20 @@ These captures use generated files in an isolated home. Disk capacity is read fr
 
 Releases use CLI archives, source archives and checksums, with a source-building Homebrew formula. No Apple Developer account or notarization is used. Downloads and package channels will be listed in [GitHub Releases](https://github.com/puzzledbit/raccoon/releases) when published; the [distribution guide](docs/distribution.md) describes their availability and verification.
 
+### Homebrew
+
+For the published v0.3.0 release and [Raccoon tap](https://github.com/puzzledbit/homebrew-tap):
+
+```sh
+brew tap puzzledbit/tap
+brew install puzzledbit/tap/raccoon
+raccoon --version
+```
+
+The tap launches with the v0.3.0 release. Homebrew builds the pinned release source and installs Rust as a build dependency. The formula includes the CLI, terminal UI and browser UI without experimental on-device AI or the macOS 26 SDK requirement. Run `raccoon` for the terminal UI or `raccoon web` for the browser dashboard.
+
+### Build from source
+
 To build from source, install Rust 1.89 or newer, check out the release tag, and run from the repository root:
 
 ```bash

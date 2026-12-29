@@ -14,6 +14,18 @@ The next release candidate is 0.3.0. Verification and packaging run locally thro
 
 Raccoon follows CLI/source distribution: no Apple Developer account, Developer ID certificate, notarization submission or stored Apple credentials are used. Release archives preserve the built executable, including any compiler-generated ad-hoc signature. A checksum verifies download consistency and does not establish an Apple-verified publisher identity. Browser-downloaded binaries may still be subject to macOS security checks; Homebrew source installation is the package-manager route. No release script changes OS security settings or removes quarantine attributes.
 
+## Install with Homebrew
+
+The v0.3.0 release and [Raccoon tap](https://github.com/puzzledbit/homebrew-tap) launch together. Once both are published:
+
+```sh
+brew tap puzzledbit/tap
+brew install puzzledbit/tap/raccoon
+raccoon --version
+```
+
+The formula builds a pinned source archive and installs Rust as a build dependency. It includes the CLI, terminal UI and browser UI, without experimental on-device Apple AI or the macOS 26 SDK requirement. Run `raccoon` for the terminal UI or `raccoon web` for the browser dashboard. Source installation takes a build step; prebuilt CLI archives are the alternative.
+
 ## Build release archives locally
 
 From the clean release revision:
@@ -58,13 +70,16 @@ Generate the formula (requires Python 3.11 or later):
 python3 scripts/generate-homebrew-formula.py 0.3.0 ./dist/artifacts > /tmp/raccoon.rb
 ```
 
-Put the generated file in `Formula/raccoon.rb` in the tap repository. The generator checks the source checksum, archive layout and workspace version. Before announcing a platform, run `brew install --build-from-source` and `brew test` there. Package/channel publication is a separate authorized action; no tap is created or pushed by the generator.
+Put the generated file in `Formula/raccoon.rb` in the tap repository. The generator checks the source checksum, archive layout and workspace version. Freeze the release commit before creating its source archive: a new commit requires a new archive and formula checksum. Stage the release and tap together, then publish the versioned source asset before making the tap available so its download URL resolves. Package/channel publication is a separate authorized action; no tap is created or pushed by the generator.
 
-When the `puzzledbit/homebrew-tap` repository and its assets are available to the intended users, the install command will be:
+Before announcing support for a platform, test installation from the actual published tap and source URL on that platform:
 
 ```sh
-brew install puzzledbit/tap/raccoon
+brew install --build-from-source puzzledbit/tap/raccoon
+brew test puzzledbit/tap/raccoon
 ```
+
+Confirm `raccoon --version` reports `raccoon 0.3.0` and that `raccoon web --help` is available. Keep untested Homebrew platforms explicitly labeled as unverified. All release verification stays local; GitHub CI is not required.
 
 ## Install with Cargo
 
