@@ -1,0 +1,68 @@
+name: First-use and usability feedback
+description: Tell us where a workflow was clear, confusing, or unsuccessful.
+title: "[Usability] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You do not need to be a programmer to report feedback.
+        You can use the [generated-file walkthrough](https://github.com/puzzledbit/raccoon/blob/main/docs/user-testing.md).
+        Issues are public. Do not share your name, personal files, full paths or browser access token.
+        Report security issues [privately](https://github.com/puzzledbit/raccoon/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: Raccoon version, OS and installation method
+      description: For browser use, include browser/version. Include assistive technology/version if relevant.
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: What kind of session was this?
+      options:
+        - Independent first use (no coaching)
+        - First use with help
+        - Regular use
+        - Maintainer or agent walkthrough
+    validations:
+      required: true
+  - type: textarea
+    id: task
+    attributes:
+      label: What were you trying to do?
+      description: For example, review old downloads, restore a generated file, or use the dashboard with a keyboard.
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How did it go?
+      options:
+        - Completed without help
+        - Completed with help
+        - Could not complete
+        - Stopped because the action was unclear
+        - Not tried yet
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What happened, and what did you expect?
+      description: Mention confusing wording, missing feedback, keyboard/focus issues or anything that worked well. Approximate time and the point where help was needed are useful.
+    validations:
+      required: true
+  - type: textarea
+    id: recovery
+    attributes:
+      label: If you tried Trash or Undo, what happened?
+      description: Optional. Use generated files only. Describe whether the file returned and whether the space figures made sense.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I have removed personal data, credentials and browser access tokens from this feedback.
+          required: true

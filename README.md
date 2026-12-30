@@ -20,7 +20,7 @@ These captures use generated files in an isolated home. Disk capacity is read fr
 
 ## Install
 
-Releases use CLI archives, source archives and checksums, with a source-building Homebrew formula. No Apple Developer account or notarization is used. Downloads and package channels will be listed in [GitHub Releases](https://github.com/puzzledbit/raccoon/releases) when published; the [distribution guide](docs/distribution.md) describes their availability and verification.
+Raccoon v0.3.0 is available through [GitHub Releases](https://github.com/puzzledbit/raccoon/releases/tag/v0.3.0) and the Homebrew tap below. Downloads include CLI archives, Linux desktop archives, Debian packages, source and checksums. No Apple Developer account or notarization is used. The [distribution guide](docs/distribution.md) covers installation, verification and tested platforms.
 
 ### Homebrew
 
@@ -32,7 +32,7 @@ brew install puzzledbit/tap/raccoon
 raccoon --version
 ```
 
-The tap launches with the v0.3.0 release. Homebrew builds the pinned release source and installs Rust as a build dependency. The formula includes the CLI, terminal UI and browser UI without experimental on-device AI or the macOS 26 SDK requirement. Run `raccoon` for the terminal UI or `raccoon web` for the browser dashboard.
+Homebrew builds the pinned v0.3.0 release source and installs Rust as a build dependency. The formula includes the CLI, terminal UI and browser UI without experimental on-device AI or the macOS 26 SDK requirement. Run `raccoon` for the terminal UI or `raccoon web` for the browser dashboard.
 
 ### Build from source
 
@@ -47,6 +47,16 @@ Add `~/.cargo/bin` to your `PATH` if your shell cannot find `raccoon`.
 This command includes the CLI, terminal UI and browser UI without requiring the macOS 26 SDK. The default feature set additionally includes experimental on-device AI on Apple silicon and requires that SDK to build. To enable it, omit `--no-default-features --features web`. `--no-default-features` alone omits both on-device AI and the browser UI. Older macOS runtime compatibility remains subject to testing; a build's declared deployment target is not a verified support promise.
 
 ## Quick start
+
+For the browser dashboard, run:
+
+```sh
+raccoon web
+```
+
+Choose Downloads or another folder, then select **Scan selected folder**. Review the files and proposed action before removing anything. Personal files go to Trash; **Undo** restores them. Moving a file to Trash still uses disk space. Caches marked for permanent deletion cannot be restored.
+
+New to Raccoon? Follow the [first-use walkthrough](docs/user-testing.md) with generated files, or [share usability feedback](https://github.com/puzzledbit/raccoon/issues/new?template=usability_feedback.yml). Use the [bug report](https://github.com/puzzledbit/raccoon/issues/new?template=bug_report.yml) for a reproducible problem.
 
 Start with a read-only look at the current folder:
 

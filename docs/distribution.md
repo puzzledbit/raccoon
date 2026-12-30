@@ -4,19 +4,21 @@
 
 | Method | Platform | Requirements |
 | --- | --- | --- |
-| CLI archive, when released | Apple silicon macOS; Linux x86-64 and ARM64 | Archive root contains `raccoon` and both licenses. Match OS/architecture. |
-| Homebrew formula, when released | macOS and Linux supported by Homebrew/Rust | Builds from a pinned source archive; includes CLI, TUI and browser UI. |
-| Linux desktop download, when released | Linux x86-64 and ARM64 | `-desktop.tar.gz` includes a stable user-local installer. |
-| Debian package, when released | Linux amd64 and arm64 | Install the matching `.deb`; desktop entry recommends Zenity and xdg-utils. |
+| CLI archive | Apple silicon macOS; Linux x86-64 and ARM64 | Archive root contains `raccoon` and both licenses. Match OS/architecture. |
+| Homebrew formula | macOS and Linux supported by Homebrew/Rust | Builds from a pinned source archive; includes CLI, TUI and browser UI. |
+| Linux desktop download | Linux x86-64 and ARM64 | `-desktop.tar.gz` includes a stable user-local installer. |
+| Debian package | Linux amd64 and arm64 | Install the matching `.deb`; desktop entry recommends Zenity and xdg-utils. |
 | Source install | macOS and Linux | Rust 1.89 or newer. `--no-default-features --features web` keeps the browser UI without the macOS 26 SDK requirement. |
 
-The next release candidate is 0.3.0. Verification and packaging run locally through [the release checklist](release-checklist.md), without GitHub CI. This checkout does not imply that public assets or package channels are already available.
+The stable [v0.3.0 release](https://github.com/puzzledbit/raccoon/releases/tag/v0.3.0) and [Homebrew tap](https://github.com/puzzledbit/homebrew-tap) are public. Verification and packaging run locally through [the release checklist](release-checklist.md), without GitHub CI. A hosted APT repository and crates.io publication are separate channels and are not part of this launch.
+
+Public downloads were checked against all 18 published asset checksums. Homebrew builds and formula tests passed on macOS 26.6.2 ARM64 and Linux ARM64/x86-64 in local containers. The Mac check reused its installed Rust toolchain with a temporary local build-environment override; the published formula was unchanged. Debian packages were installed in clean Ubuntu 24.04 and Debian 13 containers on both Linux architectures. These checks do not establish older macOS, Intel Mac, Linux desktop-session or screen-reader compatibility; see the [user testing guide](user-testing.md).
 
 Raccoon follows CLI/source distribution: no Apple Developer account, Developer ID certificate, notarization submission or stored Apple credentials are used. Release archives preserve the built executable, including any compiler-generated ad-hoc signature. A checksum verifies download consistency and does not establish an Apple-verified publisher identity. Browser-downloaded binaries may still be subject to macOS security checks; Homebrew source installation is the package-manager route. No release script changes OS security settings or removes quarantine attributes.
 
 ## Install with Homebrew
 
-The v0.3.0 release and [Raccoon tap](https://github.com/puzzledbit/homebrew-tap) launch together. Once both are published:
+Install v0.3.0 from the public [Raccoon tap](https://github.com/puzzledbit/homebrew-tap):
 
 ```sh
 brew tap puzzledbit/tap

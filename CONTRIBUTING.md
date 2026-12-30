@@ -57,5 +57,20 @@ The runner checks default and minimal builds sequentially, Clippy, tests, browse
 
 Small, focused commits with a one-line imperative message (e.g. `Add rule for Bazel output`).
 
+## Feedback and first-use testing
+
+Use the [bug report form](https://github.com/puzzledbit/raccoon/issues/new?template=bug_report.yml)
+for reproducible problems, the [feature request form](https://github.com/puzzledbit/raccoon/issues/new?template=feature_request.yml)
+for a task Raccoon should help with, or the [usability feedback form](https://github.com/puzzledbit/raccoon/issues/new?template=usability_feedback.yml)
+for confusing or unsuccessful first-use steps. Include the Raccoon version, OS
+version, installation method and the smallest generated example that reproduces
+the problem. Redact personal paths, file contents and browser access tokens.
+Security issues belong in the [private report form](https://github.com/puzzledbit/raccoon/security/advisories/new).
+
+The [user testing guide](docs/user-testing.md) provides an isolated generated-home
+walkthrough, platform and accessibility checks, and a result format. Report
+automated/agent checks separately from independent user sessions. Do not put
+participants' names, recordings or private environment logs in Git history.
+
 If you have a checkout from before the pre-release history cleanup, follow the
 [history cleanup notice](docs/history-redaction.md) before contributing.

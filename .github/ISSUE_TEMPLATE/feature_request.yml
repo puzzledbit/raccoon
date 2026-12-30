@@ -1,0 +1,39 @@
+name: Feature request
+description: Describe a task you would like Raccoon to help with.
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the task in your own words; technical implementation details are optional.
+        Issues are public. Use made-up filenames and redact personal information.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do?
+      description: Explain the situation and what makes it difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a useful result look like?
+      description: Include an example using generated filenames or folders if helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do instead today?
+      description: Optional. Mention any workaround or alternative you have tried.
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and Raccoon version
+      description: Optional; useful for platform-specific requests.
+  - type: textarea
+    id: safety
+    attributes:
+      label: Files that should stay untouched
+      description: Optional. Describe any permissions, review steps or recovery behavior this task needs.

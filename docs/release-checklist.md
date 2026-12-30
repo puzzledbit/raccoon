@@ -7,7 +7,8 @@ Actions, replace existing tags, make the repository public or publish downloads
 as part of verification.
 
 1. Select a clean exact revision. Workspace crates and path dependencies must
-   report the same version; the next release is 0.3.0.
+   report the same intended version. The published stable release is 0.3.0;
+   select a new version for a future release and leave published tags/assets intact.
 2. Run `python3 scripts/verify-release.py --matrix all --system-trash` on macOS
    with Rust, Python 3.11+, Node.js, the SDK for the default Apple AI feature,
    and local Docker. This checks default/minimal configurations sequentially,

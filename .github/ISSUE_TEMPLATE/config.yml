@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/puzzledbit/raccoon/security/advisories/new
+    about: Do not disclose security vulnerabilities in a public issue.
+  - name: First-use walkthrough and testing guide
+    url: https://github.com/puzzledbit/raccoon/blob/main/docs/user-testing.md
+    about: Try generated files and learn how to report useful feedback.
+  - name: Installation and tested platforms
+    url: https://github.com/puzzledbit/raccoon/blob/main/docs/distribution.md
+    about: Choose a download, verify checksums, or install with Homebrew.

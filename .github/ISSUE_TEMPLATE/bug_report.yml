@@ -1,0 +1,89 @@
+name: Bug report
+description: Report an installation problem, incorrect result, or broken workflow.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, use the [private report form](https://github.com/puzzledbit/raccoon/security/advisories/new).
+        Issues are public. Redact personal paths, file contents and credentials.
+        Never share a Raccoon browser URL containing an access token.
+  - type: input
+    id: version
+    attributes:
+      label: Raccoon version
+      description: Run raccoon --version. For a source build, include the commit if known.
+      placeholder: raccoon 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and architecture
+      placeholder: macOS 26.6.2, Apple silicon; or Ubuntu 24.04, x86-64
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation method
+      options:
+        - Homebrew tap
+        - Release CLI archive
+        - Linux desktop archive
+        - Debian package
+        - Built from source
+        - Other (describe below)
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Where did the problem occur?
+      options:
+        - Installation or startup
+        - Browser dashboard
+        - Terminal interface
+        - Command line
+        - Desktop launcher
+        - MCP integration
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the command or clicks and a small generated example if possible. For browser problems, include the browser/version.
+      placeholder: |
+        1. Start Raccoon with ...
+        2. Choose ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include error text. For removal or restore problems, describe what remains in place without attaching personal files.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Redacted output or additional context
+      description: Optional. Remove personal paths, tokens and private file contents before posting. Screenshots are public too.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I have removed personal data, credentials and browser access tokens from this report.
+          required: true
